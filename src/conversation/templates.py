@@ -56,10 +56,18 @@ CANCELLED: Final = (
 #: Offered times are appended by `render_offer`, because the count varies.
 OFFER_INTRO: Final = "Estos son los horarios disponibles con {doctor}:"
 
-OFFER_FOOTER: Final = (
-    "Responda con el número del horario que prefiera, NINGUNA si ninguno le sirve, "
-    "o CANCELAR si desea cancelar la cita."
-)
+#: The two numbered choices that follow the dates (the client's request of 29
+#: November), so a patient answers with one number and types no word. They
+#: take the next two numbers after the last date, wherever that is: 6 and 7
+#: after five dates. `classify.offer_option` reads the reply against exactly
+#: this numbering.
+OFFER_OTHER_DATES: Final = "Quiero otras fechas"
+#: In the last group there is no third one to ask for, so the first option
+#: says what choosing it does instead of promising dates that are not there.
+OFFER_NONE_FIT: Final = "Ninguna de estas fechas"
+OFFER_CANCEL: Final = "Cancelar la cita"
+
+OFFER_FOOTER: Final = "Responda con el número de la opción que prefiera."
 
 #: The client's closing message once both rounds of dates are turned down.
 NO_MORE_OFFERS: Final = (
@@ -195,7 +203,8 @@ def render(template: str, facts: VerifiedFacts) -> str:
 
 
 def render_offer(facts: VerifiedFacts) -> str:
-    """The slot offer, numbered so a reply of "2" is unambiguous.
+    """The slot offer, numbered so a reply of "2" is unambiguous: the dates,
+    then "other dates" and "cancel" as the next two numbers.
 
     Numbered rather than relying on the patient retyping a date: a reply of
     "2" is a choice this code can resolve against the offer it sent, while
@@ -208,5 +217,8 @@ def render_offer(facts: VerifiedFacts) -> str:
         f"{index}. {slot.date_text} a las {slot.time_text}"
         for index, slot in enumerate(facts.offered_slots, start=1)
     )
+    dates = len(facts.offered_slots)
+    lines.append(f"{dates + 1}. {OFFER_NONE_FIT if facts.last_offer else OFFER_OTHER_DATES}")
+    lines.append(f"{dates + 2}. {OFFER_CANCEL}")
     lines.append(OFFER_FOOTER)
     return "\n".join(lines)

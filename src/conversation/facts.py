@@ -136,6 +136,11 @@ class VerifiedFacts:
     #: Clinic configuration, not patient or model text, and checked against the
     #: medical-advice rules when it is loaded.
     clinic_note: str | None = None
+    #: True when the offered dates are the last group the patient will be
+    #: shown: after them comes the closing message, not a third group. Only
+    #: the wording of the second numbered option depends on it; it states no
+    #: fact and contributes no token.
+    last_offer: bool = False
 
     def tokens(self) -> frozenset[str]:
         """Every value a draft may contain, normalised.

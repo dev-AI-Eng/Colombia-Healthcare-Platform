@@ -23,6 +23,7 @@ clinical to a human and a confirmation is not worth missing that.
 from __future__ import annotations
 
 import re
+from enum import StrEnum
 from typing import Final
 
 from src.conversation.facts import normalise
@@ -81,8 +82,8 @@ _OPT_OUT: Final[tuple[str, ...]] = (
 )
 
 _CANCEL: Final[tuple[str, ...]] = (
-    r"\bcancel(ar|o|en|e|ada|ado)\b",
-    r"\banul(ar|o|e)\b",
+    r"\bcancel(ar|o|en|e|a|ada|ado)\b",
+    r"\banul(ar|o|e|a)\b",
     r"\bno (voy|podre|puedo) (a )?(ir|asistir)\b",
     r"\bno asistir(e)?\b",
     r"\bya no\b.{0,15}\bcita\b",
@@ -92,8 +93,8 @@ _CANCEL: Final[tuple[str, ...]] = (
 _RESCHEDULE: Final[tuple[str, ...]] = (
     r"\breprogram(ar|e|en)\b",
     r"\bcambiar\b.{0,20}\b(cita|fecha|hora|dia)\b",
-    r"\botra (fecha|hora|cita|dia)\b",
-    r"\botro (dia|horario)\b",
+    r"\botras? (fechas?|horas?|citas?|dias?)\b",
+    r"\botros? (dias?|horarios?)\b",
     r"\bmover\b.{0,15}\bcita\b",
     r"\bmas tarde\b",
     r"\bmas temprano\b",
@@ -105,6 +106,7 @@ _RESCHEDULE: Final[tuple[str, ...]] = (
 _CONFIRM: Final[tuple[str, ...]] = (
     r"\bconfirm(ar|o|ado|ada|e)\b",
     r"\bsi,? (asisto|voy|confirmo)\b",
+    r"\bclaro que si\b",
     r"\bahi (estare|voy)\b",
     r"\bde acuerdo\b",
     r"\bperfecto\b",
@@ -158,6 +160,7 @@ _DECLINES_OFFER: Final[tuple[str, ...]] = (
     # "ninguno" and "ninguna".
     r"\bningun[oa]?s?\b",
     r"\botras? (fechas?|opciones|horas|dias)\b",
+    r"\botros? horarios?\b",
     r"\bno me (sirve|sirven|queda|quedan)\b",
 )
 
@@ -167,32 +170,158 @@ def declines_offer(inbound: str) -> bool:
     return _matches(normalise(inbound), _DECLINES_OFFER)
 
 
-def chosen_slot(inbound: str, offered: int) -> int | None:
-    """Which numbered slot the patient picked, or None.
+class OfferOption(StrEnum):
+    """What a number after the dates in an offer means (`templates.render_offer`)."""
 
-    An offer is numbered (`templates.render_offer`) precisely so this is a
-    resolvable choice rather than a sentence to interpret: "2" resolves against
-    the offer we sent, while "el martes" would not when two Tuesdays were
-    offered.
+    OTHER_DATES = "other_dates"
+    CANCEL = "cancel"
 
-    **A pick is one clear number, or nothing.** Booking is the one action here
-    that moves a patient's appointment, so a reply that could mean two things
-    is not read as either. Reading the first number in "el 2 no" or "ni el 2
-    ni el 3" booked the very date the patient had just refused, and "1 hora
-    antes" booked option 1. Anything with a negation, with more than one
-    number, or with a number that is a quantity or a date is not a pick; the
-    patient is asked again and answers with the number alone.
+
+#: A number written as a word or as an ordinal, the forms a patient uses as often
+#: as the digit. `una` is left out on purpose: it is the article ("una cita") and
+#: the hour ("la una"), and no offer is long enough to need an "una" option.
+_NUMBER_WORDS: Final[dict[str, int]] = {
+    **{
+        word: value
+        for value, word in enumerate(
+            ("uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez"),
+            start=1,
+        )
+    },
+    **{
+        word: value
+        for value, words in enumerate(
+            (
+                ("primero", "primera"),
+                ("segundo", "segunda"),
+                ("tercero", "tercera"),
+                ("cuarto", "cuarta"),
+                ("quinto", "quinta"),
+                ("sexto", "sexta"),
+                ("septimo", "septima"),
+                ("octavo", "octava"),
+                ("noveno", "novena"),
+                ("decimo", "decima"),
+            ),
+            start=1,
+        )
+        for word in words
+    },
+}
+_NUMBER_WORD: Final = re.compile(
+    r"\b(" + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True)) + r")\b"
+)
+
+#: The only words that may surround a number written in words and still leave the
+#: reply a choice: "la segunda", "opcion tres", "quiero la cuarta, por favor".
+#: Anything else ("a las tres", "dos horas antes", "la primera hora", "uno o dos")
+#: is a sentence about something else, and a pick books an appointment.
+_CHOICE_FILLER: Final = frozenset(
+    {
+        # what a patient says before the number
+        "si",
+        "ok",
+        "vale",
+        "listo",
+        "quiero",
+        "prefiero",
+        "elijo",
+        "escojo",
+        "selecciono",
+        "tomo",
+        "me",
+        "quedo",
+        "con",
+        "sirve",
+        "queda",
+        "dame",
+        "deme",
+        "seria",
+        "es",
+        # the words that name what is being chosen
+        "la",
+        "el",
+        "lo",
+        "opcion",
+        "numero",
+        "num",
+        "fecha",
+        "horario",
+        "cita",
+        "alternativa",
+        # politeness
+        "por",
+        "favor",
+        "porfa",
+        "gracias",
+    }
+)
+_GREETING: Final = re.compile(r"^(hola|buenas|buenos dias|buenas tardes|buenas noches)\b[ ,.!]*")
+
+
+def _only_filler_around(text: str, word: str) -> bool:
+    words = _GREETING.sub("", re.sub(r"[^\w\s]", " ", text)).split()
+    words.remove(word)
+    return all(other in _CHOICE_FILLER for other in words)
+
+
+def _option_number(inbound: str) -> int | None:
+    """The one option number a reply names, in digits or in words, or None.
+
+    **One clear number, or nothing.** Booking is the one action here that moves a
+    patient's appointment, so a reply that could mean two things is not read as
+    either. Reading the first number in "el 2 no" or "ni el 2 ni el 3" booked the
+    very date the patient had just refused, and "1 hora antes" booked option 1.
+    Anything with a negation, with more than one number, or with a number that is
+    a quantity, a time or a date is not a choice; the patient is asked again and
+    answers with the number alone.
+
+    A digit is read from any sentence that names exactly one. A number in words is
+    stricter, because the words are also ordinary Spanish: it counts only when
+    nothing but filler surrounds it (`_CHOICE_FILLER`).
     """
-    if offered <= 0:
-        return None
     text = normalise(inbound)
     if _NOT_A_PICK.search(text):
         return None
-    numbers = {int(n) for n in re.findall(r"(?<![\w-])(\d{1,2})(?!\w)", text)}
-    if len(numbers) != 1:
+    digits = {int(n) for n in re.findall(r"(?<![\w-])(\d{1,2})(?!\w)", text)}
+    words = _NUMBER_WORD.findall(text)
+    if len(digits) + len(words) != 1:
         return None
-    index = numbers.pop()
-    return index if 1 <= index <= offered else None
+    if digits:
+        return digits.pop()
+    return _NUMBER_WORDS[words[0]] if _only_filler_around(text, words[0]) else None
+
+
+def chosen_slot(inbound: str, offered: int) -> int | None:
+    """Which numbered date the patient picked, or None.
+
+    An offer is numbered (`templates.render_offer`) precisely so this is a
+    resolvable choice rather than a sentence to interpret: "2", "la segunda" and
+    "opcion dos" resolve against the offer we sent, while "el martes" would not
+    when two Tuesdays were offered.
+    """
+    if offered <= 0:
+        return None
+    index = _option_number(inbound)
+    return index if index is not None and 1 <= index <= offered else None
+
+
+def offer_option(inbound: str, shown: int) -> OfferOption | None:
+    """Whether the reply picked "other dates" or "cancel", the two numbers that
+    follow the `shown` dates of an offer, or neither.
+
+    Numbered after the last date, wherever that is: 6 and 7 after five dates, 4
+    and 5 after three. The same clear-number rule as a pick, so "no la 6" and "6
+    y 7" are neither.
+    """
+    if shown <= 0:
+        return None
+    number = _option_number(inbound)
+    if number == shown + 1:
+        return OfferOption.OTHER_DATES
+    if number == shown + 2:
+        return OfferOption.CANCEL
+    return None
 
 
 #: What makes a reply containing a number something other than a choice: a
@@ -201,6 +330,7 @@ def chosen_slot(inbound: str, offered: int) -> int | None:
 _NOT_A_PICK: Final = re.compile(
     r"\b(no|ni|tampoco|nunca|jamas|nada)\b"
     r"|-\s*\d"
+    r"|\blas\s+\d"
     r"|\d:\d"
     r"|\d+\s*(horas?|hrs?|minutos?|mins?|dias?|semanas?|meses|mes|am|pm|a\.m\.?|p\.m\.?)\b"
     r"|\d+\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b"

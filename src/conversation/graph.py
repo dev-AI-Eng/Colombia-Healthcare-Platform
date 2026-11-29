@@ -64,7 +64,13 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.conversation import templates as T
 from src.conversation import tools
-from src.conversation.classify import chosen_slot, classify_intent, declines_offer
+from src.conversation.classify import (
+    OfferOption,
+    chosen_slot,
+    classify_intent,
+    declines_offer,
+    offer_option,
+)
 from src.conversation.facts import FactsBuilder, VerifiedFacts
 from src.conversation.state import (
     ConversationState,
@@ -319,12 +325,25 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
 
     offers = await _offers(state, deps, appointment) if appointment else []
     rounds = await _rounds(state, deps, appointment) if appointment else []
-    if appointment is not None and (offers or rounds) and declines_offer(state["inbound_text"]):
-        # An answer to an open offer that turns every date down: the next
-        # round, never a cancellation of the appointment it would replace.
-        # Checked before a number is read, so "el 3 no me sirve" is a refusal
-        # rather than a pick of the third date.
-        intent = Intent.RESCHEDULE
+    #: How many dates the open offer showed, which is what numbers its two options.
+    shown = len(offers) or (len(rounds[-1].offered_dates) if rounds else 0)
+    option = (
+        offer_option(state["inbound_text"], shown)
+        if appointment is not None and (offers or rounds)
+        else None
+    )
+    if appointment is not None and (offers or rounds):
+        if option is OfferOption.OTHER_DATES or declines_offer(state["inbound_text"]):
+            # An answer to an open offer that turns every date down, by words or
+            # by the "other dates" number: the next round, never a cancellation
+            # of the appointment it would replace. Checked before a number is
+            # read as a date, so "el 3 no me sirve" is a refusal rather than a
+            # pick of the third date.
+            intent = Intent.RESCHEDULE
+        elif option is OfferOption.CANCEL:
+            # The "cancel" number: the real appointment, which the cancel branch
+            # below acts on after giving the held times back.
+            intent = Intent.CANCEL
     live = [o for o in offers if o.expires_at is not None and o.expires_at > state["now"]]
     #: The dates of an offer the patient picked from too late, to offer again.
     again: tuple[dt.date, ...] = ()
@@ -350,7 +369,6 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                     "appointment_id": live[index - 1].id,
                     "verified_facts": _merge(facts, moved.facts),
                 }
-        shown = len(offers) or (len(rounds[-1].offered_dates) if rounds else 0)
         if chosen_slot(state["inbound_text"], shown) is not None:
             # A pick of a time no longer held: expired, swept, or taken
             # between the read and the lock. ADR-17: offer again rather than
@@ -388,7 +406,11 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 appointment_id=appointment.id,
                 reason_code="patient_request",
             )
+        # The intent acted on, not the one classified: the "cancel" number of an
+        # open offer classifies as unclear and is turned into a cancellation
+        # above, and the reply is composed from what was done.
         return {
+            "intent": intent,
             "appointment_id": appointment.id,
             "verified_facts": _merge(facts, result.facts),
         }
@@ -468,6 +490,9 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 offered_dates=tuple(slot.starts_at.astimezone(BOGOTA).date() for slot in offered),
                 now=state["now"],
             )
+        # The group just offered is the last one when no further round is left:
+        # its "other dates" option then says so instead of promising more.
+        facts.set(last_offer=(len(rounds) if again else len(rounds) + 1) >= MAX_OFFER_ROUNDS)
         return {
             **acted,
             "appointment_id": appointment.id,
