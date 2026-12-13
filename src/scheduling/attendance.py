@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
-from src.scheduling.events import ACTOR_STAFF, record_event
+from src.scheduling.events import ACTOR_STAFF, CHANNEL_STAFF_WEB, record_event
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -169,7 +169,12 @@ async def record(
 
     await session.flush()
     await record_event(
-        session, appointment=found, kind=_EVENT[step], actor=ACTOR_STAFF, occurred_at=now
+        session,
+        appointment=found,
+        kind=_EVENT[step],
+        actor=ACTOR_STAFF,
+        channel=CHANNEL_STAFF_WEB,
+        occurred_at=now,
     )
     await record_access(
         session,

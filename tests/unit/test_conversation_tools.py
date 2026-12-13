@@ -30,6 +30,10 @@ ALLOWED_STRINGS = {
     # A key the graph derives from thread and attempt, so a resumed node does
     # not double-book. Not patient-supplied.
     "idempotency_key",
+    # Which door the conversation came through. Set from the graph's own
+    # dependencies, never from a message, and checked against a closed set
+    # (`events.VALID_CHANNELS`) before it is stored.
+    "channel",
 }
 
 

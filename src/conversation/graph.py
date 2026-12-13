@@ -95,6 +95,7 @@ from src.identity.models import Consent, ConsentPurpose, PhoneBinding
 from src.registry import repository as registry
 from src.registry.models import Clinic, Doctor, Location
 from src.scheduling import booking, offers
+from src.scheduling.events import CHANNEL_SIMULATOR
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -156,6 +157,9 @@ class Dependencies:
     generate: Callable[[ConversationState], Draft]
     #: Stage 4. Returns a verdict and can only withhold approval.
     judge: Callable[[str], Verdict]
+    #: The door this conversation came through, recorded on every event it causes. The
+    #: review screen's simulator is the default; the webhook route sets `whatsapp`.
+    channel: str = CHANNEL_SIMULATOR
 
 
 # ------------------------------------------------------------------- identify
@@ -362,6 +366,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 clinic_id=state["clinic_id"],
                 hold_id=live[index - 1].id,
                 now=state["now"],
+                channel=deps.channel,
             )
             if moved.ok:
                 return {
@@ -396,6 +401,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 clinic_id=state["clinic_id"],
                 appointment_id=appointment.id,
                 now=state["now"],
+                channel=deps.channel,
             )
             if not result.ok:
                 return {"stop": Stop.NO_APPOINTMENT, "verified_facts": facts.build()}
@@ -405,6 +411,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 clinic_id=state["clinic_id"],
                 appointment_id=appointment.id,
                 reason_code="patient_request",
+                channel=deps.channel,
             )
         # The intent acted on, not the one classified: the "cancel" number of an
         # open offer classifies as unclear and is turned into a cancellation
@@ -489,6 +496,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 patient_id=patient_id,
                 offered_dates=tuple(slot.starts_at.astimezone(BOGOTA).date() for slot in offered),
                 now=state["now"],
+                channel=deps.channel,
             )
         # The group just offered is the last one when no further round is left:
         # its "other dates" option then says so instead of promising more.

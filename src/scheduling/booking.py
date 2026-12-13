@@ -44,7 +44,12 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
 from src.scheduling.availability import Exception_, Rule, open_windows
-from src.scheduling.events import ACTOR_STAFF, record_event
+from src.scheduling.events import (
+    ACTOR_PATIENT,
+    ACTOR_STAFF,
+    CHANNEL_STAFF_WEB,
+    record_event,
+)
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -730,6 +735,7 @@ async def move_into_hold(
     clinic_id: uuid.UUID,
     hold_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> BookingResult:
     """Complete a reschedule onto a slot that was held as an offer.
 
@@ -783,6 +789,23 @@ async def move_into_hold(
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
     await session.flush()
+    # ADR-14, in this transaction. The move is the patient's own choice, and the two
+    # rows tell the story the funnel counts: the original was moved, the new one is
+    # confirmed. Before this the conversation's reschedule left no event at all.
+    await record_event(
+        session,
+        appointment=original,
+        kind=AppointmentEventKind.RESCHEDULED,
+        actor=ACTOR_PATIENT,
+        channel=channel,
+    )
+    await record_event(
+        session,
+        appointment=held,
+        kind=AppointmentEventKind.CONFIRMED,
+        actor=ACTOR_PATIENT,
+        channel=channel,
+    )
     for row in (held, original):
         await record_access(
             session,
@@ -827,6 +850,7 @@ async def cancel(
     appointment_id: uuid.UUID,
     reason: str | None = None,
     actor: str = ACTOR_STAFF,
+    channel: str = CHANNEL_STAFF_WEB,
 ) -> bool:
     """Cancel a booking, freeing the doctor's time.
 
@@ -856,6 +880,7 @@ async def cancel(
         appointment=found,
         kind=AppointmentEventKind.CANCELLED,
         actor=actor,
+        channel=channel,
         reason=reason,
     )
     await record_access(
@@ -875,6 +900,7 @@ async def reschedule(
     end: dt.datetime,
     idempotency_key: str | None = None,
     actor: str = ACTOR_STAFF,
+    channel: str = CHANNEL_STAFF_WEB,
     now: dt.datetime | None = None,
     override_reason: str | None = None,
 ) -> BookingResult:
@@ -982,6 +1008,7 @@ async def reschedule(
         appointment=original,
         kind=AppointmentEventKind.RESCHEDULED,
         actor=actor,
+        channel=channel,
     )
     # QA finding 11: both halves of the move, not only the new row. An auditor
     # reading the log saw an appointment appear and nothing explaining where

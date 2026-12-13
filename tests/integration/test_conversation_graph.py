@@ -2148,3 +2148,46 @@ async def test_an_ambiguous_or_negative_reply_books_and_cancels_nothing(
     await session.refresh(original)
     assert original.status is AppointmentStatus.SCHEDULED
     assert {h.id for h in await _offer_holds(session, original)} == held
+
+
+# ------------- the funnel sees what the conversation does (ADR-14, M4)
+
+
+async def _events_of(session: AsyncSession) -> list[tuple[str, str, str | None]]:
+    from src.scheduling.models import AppointmentEvent
+
+    rows = (await session.execute(select(AppointmentEvent).order_by(AppointmentEvent.id))).scalars()
+    return [(e.kind.value, e.actor, e.channel) for e in rows]
+
+
+async def test_offering_dates_records_an_offered_event_on_the_conversations_channel(
+    session: AsyncSession,
+) -> None:
+    """`offered` is the funnel's denominator, and nothing wrote it before."""
+    await _after_the_first_group(session)
+
+    assert ("offered", "system", "simulator") in await _events_of(session)
+
+
+async def test_a_patient_moving_an_appointment_leaves_the_events_the_funnel_counts(
+    session: AsyncSession,
+) -> None:
+    """The conversation's reschedule marked the original `rescheduled` and wrote no
+    event, so a patient moving an appointment never reached the report."""
+    graph, _, deps, now, _ = await _after_the_first_group(session)
+
+    await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    events = await _events_of(session)
+    assert ("rescheduled", "patient", "simulator") in events
+    assert ("confirmed", "patient", "simulator") in events
+
+
+async def test_cancelling_through_the_graph_records_the_patient_and_the_channel(
+    session: AsyncSession,
+) -> None:
+    graph, _, deps, now, _ = await _after_the_first_group(session)
+
+    await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert ("cancelled", "patient", "simulator") in await _events_of(session)

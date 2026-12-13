@@ -187,7 +187,54 @@ async def test_an_unknown_actor_is_refused_rather_than_defaulted(
             appointment=row,
             kind=AppointmentEventKind.CANCELLED,
             actor="receptionist",
+            channel="staff_web",
         )
+
+
+async def test_an_unknown_channel_is_refused_rather_than_defaulted(
+    session: AsyncSession,
+) -> None:
+    """The same reasoning as the actor: a channel filed under another makes the
+    by-channel numbers wrong, and wrong quietly."""
+    graph = await create_graph(session)
+    row = await _booked(session, graph)
+
+    with pytest.raises(ValueError, match="channel must be one of"):
+        await record_event(
+            session,
+            appointment=row,
+            kind=AppointmentEventKind.CANCELLED,
+            actor="staff",
+            channel="telegram",
+        )
+
+
+async def test_the_staff_route_records_the_staff_web_channel(session: AsyncSession) -> None:
+    graph = await create_graph(session)
+    row = await _booked(session, graph)
+
+    await booking.cancel(session, clinic_id=graph.clinic_id, appointment_id=row.id)
+
+    [event] = await _events(session)
+    assert (event.actor, event.channel) == ("staff", "staff_web")
+
+
+async def test_a_patient_cancelling_by_whatsapp_records_that_channel(
+    session: AsyncSession,
+) -> None:
+    graph = await create_graph(session)
+    row = await _booked(session, graph)
+
+    await booking.cancel(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=row.id,
+        actor="patient",
+        channel="whatsapp",
+    )
+
+    [event] = await _events(session)
+    assert (event.actor, event.channel) == ("patient", "whatsapp")
 
 
 # --------------------------------------------------------- append-only

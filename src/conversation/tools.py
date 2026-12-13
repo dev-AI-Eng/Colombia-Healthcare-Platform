@@ -39,7 +39,7 @@ from src.identity import repository as identity
 from src.identity.models import ConsentPurpose
 from src.scheduling import booking, offers
 from src.scheduling.availability import MAX_HORIZON_DAYS
-from src.scheduling.events import ACTOR_PATIENT, record_event
+from src.scheduling.events import ACTOR_PATIENT, record_event, record_offer
 from src.scheduling.models import AppointmentEventKind, AppointmentStatus
 
 
@@ -97,6 +97,7 @@ async def confirm_appointment(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Record that the patient says they will attend.
 
@@ -150,6 +151,7 @@ async def confirm_appointment(
             appointment=found,
             kind=AppointmentEventKind.CONFIRMED,
             actor=ACTOR_PATIENT,
+            channel=channel,
         )
         # Rule 8: every patient-data write is audited. `confirm_hold` records
         # its own update; this second transition is ours, so it records its
@@ -182,6 +184,7 @@ async def cancel_appointment(
     *,
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
+    channel: str,
     reason_code: str | None = None,
 ) -> ToolResult:
     """Cancel, freeing the doctor's time immediately.
@@ -201,6 +204,7 @@ async def cancel_appointment(
         # "patients cancel 30% of appointments" and "staff cancel 30%" are
         # different problems with different answers.
         actor=ACTOR_PATIENT,
+        channel=channel,
     )
     if not cancelled:
         # Already cancelled, or never active. Not an error: the patient's
@@ -307,6 +311,7 @@ async def move_to_offered_slot(
     clinic_id: uuid.UUID,
     hold_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Move the appointment into the offered slot the patient picked.
 
@@ -315,7 +320,9 @@ async def move_to_offered_slot(
     An expired or released offer is `ok=False`, and the conversation offers
     again rather than reporting a fault.
     """
-    result = await booking.move_into_hold(session, clinic_id=clinic_id, hold_id=hold_id, now=now)
+    result = await booking.move_into_hold(
+        session, clinic_id=clinic_id, hold_id=hold_id, now=now, channel=channel
+    )
     facts = FactsBuilder()
     if result.appointment is None:
         return ToolResult(ok=False, facts=facts, detail="expired_or_taken")
@@ -335,9 +342,32 @@ async def record_offer_round(
     patient_id: uuid.UUID,
     offered_dates: tuple[dt.date, ...],
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Remember the dates this round offered, so the next round offers others
-    and the conversation can count its rounds."""
+    and the conversation can count its rounds, and record the offer for the funnel."""
+    from sqlalchemy import select
+
+    from src.scheduling.models import Appointment
+
+    original = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.clinic_id == clinic_id, Appointment.id == appointment_id
+            )
+        )
+    ).scalar_one_or_none()
+    if original is None:
+        raise ToolError(f"appointment {appointment_id} not found in clinic {clinic_id}")
+    await record_offer(
+        session,
+        clinic_id=clinic_id,
+        doctor_id=original.doctor_id,
+        location_id=original.location_id,
+        appointment_id=appointment_id,
+        count=len(offered_dates),
+        channel=channel,
+    )
     await offers.record_round(
         session,
         clinic_id=clinic_id,

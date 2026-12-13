@@ -116,6 +116,7 @@ def upgrade() -> None:
         # is a real difference, not a harmless one.
         sa.Column("kind", sa.String(length=11), nullable=False),
         sa.Column("actor", sa.String(length=16), nullable=False),
+        sa.Column("channel", sa.String(length=16), nullable=True),
         sa.Column("reason", sa.String(length=200), nullable=True),
         sa.Column(
             "occurred_at",

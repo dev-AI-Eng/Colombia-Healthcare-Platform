@@ -389,6 +389,9 @@ class AppointmentEvent(Base):
         string_enum(AppointmentEventKind, "kind_valid")
     )
     actor: Mapped[str] = mapped_column(String(16))
+    # Through which door: whatsapp, sms, email, staff_web, simulator or system. Null only
+    # for rows written before this column existed; every new event states one.
+    channel: Mapped[str | None] = mapped_column(String(16))
     # The clinic's own reason code where there is one, so the funnel can break
     # cancellations down without re-reading the appointment.
     reason: Mapped[str | None] = mapped_column(String(200))

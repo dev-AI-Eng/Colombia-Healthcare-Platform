@@ -42,6 +42,35 @@ ACTOR_SYSTEM: Final = "system"
 
 VALID_ACTORS: Final[frozenset[str]] = frozenset({ACTOR_PATIENT, ACTOR_STAFF, ACTOR_SYSTEM})
 
+#: Through which door it happened. Actor says who, channel says where: a patient
+#: cancelling on WhatsApp and one phoning the front desk are different facts about
+#: a clinic. `simulator` is the review screen that drives the real graph; it is
+#: kept apart so a demo never counts as WhatsApp in a report.
+CHANNEL_WHATSAPP: Final = "whatsapp"
+CHANNEL_SMS: Final = "sms"
+CHANNEL_EMAIL: Final = "email"
+CHANNEL_STAFF_WEB: Final = "staff_web"
+CHANNEL_SIMULATOR: Final = "simulator"
+CHANNEL_SYSTEM: Final = "system"
+
+VALID_CHANNELS: Final[frozenset[str]] = frozenset(
+    {
+        CHANNEL_WHATSAPP,
+        CHANNEL_SMS,
+        CHANNEL_EMAIL,
+        CHANNEL_STAFF_WEB,
+        CHANNEL_SIMULATOR,
+        CHANNEL_SYSTEM,
+    }
+)
+
+
+def _check_channel(channel: str) -> None:
+    # Raised rather than defaulted, for the reason the actor is: a channel silently
+    # filed under another makes the by-channel numbers wrong, and wrong quietly.
+    if channel not in VALID_CHANNELS:
+        raise ValueError(f"channel must be one of {sorted(VALID_CHANNELS)}, got {channel!r}")
+
 
 async def record_event(
     session: AsyncSession,
@@ -49,6 +78,7 @@ async def record_event(
     appointment: Appointment,
     kind: AppointmentEventKind,
     actor: str,
+    channel: str,
     reason: str | None = None,
     occurred_at: dt.datetime | None = None,
 ) -> AppointmentEvent:
@@ -67,6 +97,7 @@ async def record_event(
         # `system` would make the patient-versus-staff split in the funnel
         # wrong, and wrong quietly.
         raise ValueError(f"actor must be one of {sorted(VALID_ACTORS)}, got {actor!r}")
+    _check_channel(channel)
 
     event = AppointmentEvent(
         clinic_id=appointment.clinic_id,
@@ -75,6 +106,7 @@ async def record_event(
         location_id=appointment.location_id,
         kind=kind,
         actor=actor,
+        channel=channel,
         reason=reason,
     )
     if occurred_at is not None:
@@ -95,6 +127,7 @@ async def record_offer(
     location_id: uuid.UUID,
     appointment_id: uuid.UUID,
     count: int,
+    channel: str,
 ) -> AppointmentEvent:
     """Record that slots were proposed to a patient.
 
@@ -108,6 +141,7 @@ async def record_offer(
     separate integer column would be dead weight on every other kind. Stored
     as a plain number so a report can read it back.
     """
+    _check_channel(channel)
     event = AppointmentEvent(
         clinic_id=clinic_id,
         appointment_id=appointment_id,
@@ -115,6 +149,7 @@ async def record_offer(
         location_id=location_id,
         kind=AppointmentEventKind.OFFERED,
         actor=ACTOR_SYSTEM,
+        channel=channel,
         reason=str(count),
     )
     session.add(event)
