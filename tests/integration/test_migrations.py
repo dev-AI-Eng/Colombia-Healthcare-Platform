@@ -26,6 +26,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateTable
 
 import src.audit.models
+import src.channels.models
 import src.identity.models
 import src.registry.models
 import src.scheduling.models  # noqa: F401

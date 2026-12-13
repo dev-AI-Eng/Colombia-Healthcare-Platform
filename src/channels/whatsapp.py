@@ -45,6 +45,8 @@ class Inbound:
     media_id: str | None = None
     mime_type: str | None = None
     choice_id: str | None = None
+    #: Meta's id of the business number that received it: how the webhook finds the clinic.
+    phone_number_id: str | None = None
 
 
 def verify_signature(body: bytes, header: str | None, app_secret: str) -> bool:
@@ -65,7 +67,7 @@ def _phone(wa_id: str) -> str:
     return f"+{digits}"
 
 
-def _one(message: dict[str, Any]) -> Inbound | None:
+def _one(message: dict[str, Any], phone_number_id: str | None) -> Inbound | None:
     message_id, sender, stamp = message.get("id"), message.get("from"), message.get("timestamp")
     if not (isinstance(message_id, str) and isinstance(sender, str) and isinstance(stamp, str)):
         return None
@@ -76,7 +78,12 @@ def _one(message: dict[str, Any]) -> Inbound | None:
 
     def make(kind: InboundKind, **fields: str | None) -> Inbound:
         return Inbound(
-            message_id=message_id, sender_phone=phone, kind=kind, sent_at=sent_at, **fields
+            message_id=message_id,
+            sender_phone=phone,
+            kind=kind,
+            sent_at=sent_at,
+            phone_number_id=phone_number_id,
+            **fields,
         )
 
     kind = message.get("type")
@@ -102,7 +109,9 @@ def parse(payload: dict[str, Any]) -> list[Inbound]:
     for entry in payload.get("entry") or []:
         for change in (entry or {}).get("changes") or []:
             value = (change or {}).get("value") or {}
+            number_id = (value.get("metadata") or {}).get("phone_number_id")
+            number_id = number_id if isinstance(number_id, str) else None
             for message in value.get("messages") or []:
-                if isinstance(message, dict) and (inbound := _one(message)) is not None:
+                if isinstance(message, dict) and (inbound := _one(message, number_id)) is not None:
                     found.append(inbound)
     return found

@@ -119,6 +119,15 @@ class Settings(BaseSettings):
     #: A patient is waiting on this, so it is far tighter than the import's.
     conversation_timeout_seconds: float = Field(default=12.0, gt=0)
 
+    # M4's WhatsApp channel (Meta Cloud API). All three are secrets and arrive like every
+    # other one: the environment, `.env`, or a file in SECRETS_DIR (rule 6). With no app
+    # secret the webhook refuses every request rather than accept unsigned traffic. The
+    # API version is a setting because Meta retires versions: re-check it at deploy.
+    whatsapp_app_secret: SecretStr = SecretStr("")
+    whatsapp_verify_token: SecretStr = SecretStr("")
+    whatsapp_access_token: SecretStr = SecretStr("")
+    whatsapp_api_version: str = "v23.0"
+
     @property
     def mapping_llm_available(self) -> bool:
         """Whether a model can be asked about an ambiguous column at all."""

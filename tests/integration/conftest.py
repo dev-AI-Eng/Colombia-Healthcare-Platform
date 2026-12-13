@@ -36,6 +36,7 @@ _TABLES = (
     # refuses a table that another still points at.
     "app.escalations",
     "app.appointment_events",
+    "app.inbound_messages",
     "app.offer_rounds",
     "app.appointments",
     "app.availability_exceptions",
