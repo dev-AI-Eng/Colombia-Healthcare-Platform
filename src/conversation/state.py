@@ -39,6 +39,12 @@ class Intent(StrEnum):
     CONFIRM = "confirm"
     CANCEL = "cancel"
     RESCHEDULE = "reschedule"
+    #: Picked one of the times offered in an earlier turn. Never produced by
+    #: `classify`: `act` sets it once the reply's number resolves against
+    #: offers this system holds for the patient, because "1" alone means
+    #: "confirm" when nothing was offered and "the first time" when something
+    #: was, and only the database knows which.
+    CHOOSE = "choose"
     OPT_OUT = "opt_out"
     HUMAN = "human"
     #: Understood as a question the bot must not answer: anything clinical.
@@ -62,6 +68,10 @@ class Stop(StrEnum):
     CLINICAL_CONCERN = "clinical_concern"
     ASKED_FOR_HUMAN = "asked_for_human"
     GATE_EXHAUSTED = "gate_exhausted"
+    #: The patient asked for no more messages, now or in an earlier turn.
+    OPTED_OUT = "opted_out"
+    #: Both rounds of offered dates turned down (the client's reschedule rule).
+    OFFER_ROUNDS_EXHAUSTED = "offer_rounds_exhausted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +90,10 @@ class PatientContext:
     patient_id: uuid.UUID | None = None
     given_name: str | None = None
     candidates: tuple[uuid.UUID, ...] = ()
+    #: Set by `consent` when the patient withdrew their consent to messages.
+    #: Kept here rather than as its own channel because it is patient data,
+    #: and a bare boolean channel is stored unencrypted (§9).
+    consent_withdrawn: bool = False
 
     @property
     def is_resolved(self) -> bool:
@@ -104,9 +118,18 @@ class Draft:
     findings: tuple[Finding, ...] = ()
     approved: bool = False
     #: True when the text came from a pre-approved template rather than a
-    #: model. Templated text still passes provenance (ADR-13), but never the
+    #: model. Templated text still passes provenance (ADR-01a), but never the
     #: model judge: there is no generated wording for it to judge.
     templated: bool = False
+    #: The words a model wrote, when one did -- `text` minus the facts block
+    #: code appended (ADR-02). The gate checks this part on its own: it must
+    #: state no fact at all, and it is the only part the judge reads.
+    authored: str | None = None
+    #: True when the generator failed and `text` is only a marker saying why.
+    #: Such a draft is never approvable: whether a stage happens to refuse a
+    #: marker depends on which facts the message kind requires, and a
+    #: cancellation requires none.
+    refused: bool = False
 
 
 class ConversationState(TypedDict, total=False):

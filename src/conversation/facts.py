@@ -52,10 +52,10 @@ MONTHS_ES: Final[tuple[str, ...]] = (
 WEEKDAYS_ES: Final[tuple[str, ...]] = (
     "lunes",
     "martes",
-    "miercoles",
+    "miércoles",
     "jueves",
     "viernes",
-    "sabado",
+    "sábado",
     "domingo",
 )
 
@@ -132,6 +132,15 @@ class VerifiedFacts:
     #: Arrival advice and similar clinic policy: a number a message may state
     #: only because a tool put it here, not because a model knew it.
     arrive_minutes_early: int | None = None
+    #: A sentence the clinic wrote for its confirmations ("bring your exams").
+    #: Clinic configuration, not patient or model text, and checked against the
+    #: medical-advice rules when it is loaded.
+    clinic_note: str | None = None
+    #: True when the offered dates are the last group the patient will be
+    #: shown: after them comes the closing message, not a third group. Only
+    #: the wording of the second numbered option depends on it; it states no
+    #: fact and contributes no token.
+    last_offer: bool = False
 
     def tokens(self) -> frozenset[str]:
         """Every value a draft may contain, normalised.
@@ -154,6 +163,7 @@ class VerifiedFacts:
             self.specialty,
             self.location_name,
             self.location_address,
+            self.clinic_note,
             self.clinic_name,
             self.clinic_phone,
         ):
@@ -165,6 +175,30 @@ class VerifiedFacts:
             for part in (compound or "").split():
                 if len(part) > 2:
                     add(part)
+
+        # And by the titled forms a message actually prints. The database holds
+        # the name as the clinic wrote it -- "Ana Restrepo", or the seeder's own
+        # "Dr(a). Ana Restrepo Gomez" -- while a patient-facing draft says
+        # "Dra. Ana Restrepo". Without these the two never met: a confirmation
+        # could not satisfy its required `doctor_name` fact unless the database
+        # value happened to carry a bare "Dra. " prefix, which is the one shape
+        # the test fixtures used and the shape no clinic stores. Measured: the
+        # seeder's format was refused as `missing_required_fact`, and a name
+        # with a particle was refused as a *fabrication*.
+        if self.doctor_name:
+            bare = re.sub(
+                r"^\s*(?:dr|dra|drs|doctor|doctora)\s*\(?a?\)?\s*\.?\s*",
+                "",
+                self.doctor_name,
+                flags=re.IGNORECASE,
+            ).strip()
+            if bare:
+                add(bare)
+                for title in ("Dr.", "Dra.", "Doctor", "Doctora"):
+                    add(f"{title} {bare}")
+                for part in bare.split():
+                    if len(part) > 2:
+                        add(part)
 
         if self.clinic_phone:
             digits = re.sub(r"\D", "", self.clinic_phone)
@@ -184,6 +218,16 @@ class VerifiedFacts:
 
         if self.arrive_minutes_early is not None:
             add(str(self.arrive_minutes_early))
+
+        # What the clinic wrote in its address and note is a set of facts too:
+        # "Calle 100 # 15-20" is read by the provenance stage as the numbers
+        # 100 and 15-20, and they resolve because the clinic's record holds
+        # them. Imported here, not at the top: the validator imports this module.
+        from src.conversation.validator import fact_spans
+
+        for written in (self.location_address, self.clinic_note):
+            for span in fact_spans(written or ""):
+                add(span)
 
         for slot in self.all_times():
             local = slot.starts_at.astimezone(BOGOTA)

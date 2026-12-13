@@ -1,19 +1,20 @@
 """M4 reporting capture: appointment events, actual times, patient zone.
 
-Numbered 0011, after M2's `0010_doctor_contact`. This file was written as 0009
+Numbered 0012, after M3's `0011_offer_rounds`. This file was written as 0009
 on this branch while M2's `0009_qa_integrity` was written as 0009 on that one,
-then renumbered 0010 -- and M2's doctor-contact migration took 0010 in turn.
+then renumbered 0010 and 0011 -- and M2's doctor-contact migration and M3's
+offer-rounds migration took those numbers in turn.
 Two files declaring the same revision is not something Alembic tolerates
 quietly: with both present `alembic heads` reports two heads behind a
 UserWarning and `alembic upgrade head` fails outright with "Multiple head
 revisions are present". `main.py` and CI both run `upgrade head`, so whoever
 merged second could not deploy.
 
-Chained after 0010, and so after 0009, because 0009 adds the composite
+Chained after 0011, and so after 0009, because 0009 adds the composite
 foreign keys on `appointments` that the events table here references.
 
-Revision ID: 0011
-Revises: 0010
+Revision ID: 0012
+Revises: 0011
 Create Date: 2026-10-17
 
 ADR-14: management reporting is computed from an append-only
@@ -53,8 +54,8 @@ from alembic import op
 
 from src.core.config import get_settings
 
-revision: str = "0011"
-down_revision: str | None = "0010"
+revision: str = "0012"
+down_revision: str | None = "0011"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
