@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final
 
@@ -52,12 +53,21 @@ from src.scheduling.models import (
     AvailabilityRule,
     Escalation,
     EscalationReason,
+    OfferRound,
 )
 
 #: How many slots to offer at once. Three is enough to feel like a choice and
 #: few enough to read on a phone; every one offered is also a slot held away
 #: from somebody else, so more is not better.
 DEFAULT_OFFER_COUNT: Final = 3
+
+#: How far through a day's free times each successive date's offer falls, when an
+#: offer spreads its times: the first date gets the day's earliest time, the next
+#: a late one, then an early-middle one, and so on. A fraction of the day's own
+#: free times rather than a fixed hour, so it fits a doctor who works only
+#: mornings as well as one who works a split day. Fixed, not random: the same
+#: search gives the same offer.
+TIME_OF_DAY_SPREAD: Final = (0.0, 0.7, 0.35, 0.9, 0.5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +90,18 @@ class SlotSearch:
     latest: dt.time | None = None
     #: Clinic-local weekdays the patient can manage; empty means any.
     weekdays: frozenset[int] = frozenset()
+    #: Clinic-local dates already offered and turned down; never offered again.
+    excluded_dates: frozenset[dt.date] = frozenset()
+    #: Clinic-local dates to search on; empty means any. An offer repeated
+    #: after its holds expired keeps to the dates the patient was shown.
+    only_dates: frozenset[dt.date] = frozenset()
+    #: At most one slot per clinic-local day, so an offer is a choice between
+    #: dates rather than five times on the same morning.
+    one_per_day: bool = False
+    #: With `one_per_day`, vary where in the day each date's slot falls (see
+    #: `TIME_OF_DAY_SPREAD`) instead of always taking the earliest. The client's
+    #: condition on the date offer: every date at 8:00 a.m. is not a choice of times.
+    spread_times: bool = False
 
 
 async def _load_rules(
@@ -174,6 +196,10 @@ def _acceptable(slot: Slot, search: SlotSearch) -> bool:
     where the patient lives, not in UTC.
     """
     local = slot.local_start
+    if local.date() in search.excluded_dates:
+        return False
+    if search.only_dates and local.date() not in search.only_dates:
+        return False
     if search.weekdays and local.weekday() not in search.weekdays:
         return False
     if search.earliest is not None and local.time() < search.earliest:
@@ -238,7 +264,107 @@ async def find_slots(
         buffer_minutes=appointment_type.buffer_minutes,
         now=now,
     )
-    return [slot for slot in slots if _acceptable(slot, search)][:limit]
+    if search.one_per_day:
+        return _one_per_day(slots, search, limit)
+    chosen: list[Slot] = []
+    for slot in slots:
+        if not _acceptable(slot, search):
+            continue
+        chosen.append(slot)
+        if len(chosen) == limit:
+            break
+    return chosen
+
+
+def _one_per_day(slots: Iterable[Slot], search: SlotSearch, limit: int) -> list[Slot]:
+    """One slot on each of the first `limit` acceptable dates, soonest date first.
+
+    The slots arrive in time order, so a date's slots are complete as soon as the
+    next date starts, and the walk stops there rather than reading the whole range.
+    """
+    by_day: dict[dt.date, list[Slot]] = {}
+    for slot in slots:
+        if not _acceptable(slot, search):
+            continue
+        day = slot.local_start.date()
+        if day not in by_day and len(by_day) == limit:
+            break
+        by_day.setdefault(day, []).append(slot)
+    return [
+        _spread(day_slots, position) if search.spread_times else day_slots[0]
+        for position, day_slots in enumerate(by_day.values())
+    ]
+
+
+def _spread(day_slots: list[Slot], position: int) -> Slot:
+    """The slot that fraction of the way through this date's free times that
+    `TIME_OF_DAY_SPREAD` gives the `position`-th date of the offer."""
+    fraction = TIME_OF_DAY_SPREAD[position % len(TIME_OF_DAY_SPREAD)]
+    return day_slots[round(fraction * (len(day_slots) - 1))]
+
+
+async def recent_rounds(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    appointment_id: uuid.UUID,
+    since: dt.datetime,
+) -> list[OfferRound]:
+    """The rounds of dates offered to move this appointment since `since`,
+    oldest first. Each is patient data read, so each is recorded (rule 8)."""
+    rows = list(
+        (
+            await session.scalars(
+                select(OfferRound)
+                .where(
+                    OfferRound.clinic_id == clinic_id,
+                    OfferRound.appointment_id == appointment_id,
+                    OfferRound.offered_at > since,
+                )
+                .order_by(OfferRound.offered_at)
+            )
+        ).all()
+    )
+    for row in rows:
+        await record_access(
+            session,
+            AccessAction.READ,
+            Access(resource="offer_rounds", resource_id=str(row.id), patient_id=row.patient_id),
+        )
+    return rows
+
+
+async def record_round(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    appointment_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    offered_dates: tuple[dt.date, ...],
+    now: dt.datetime,
+) -> OfferRound:
+    """Remember which dates one round offered, so the next round offers
+    others and the conversation knows how many rounds it has made.
+
+    Kept apart from the holds on purpose: a hold is deleted when released and
+    swept when it expires, and a patient who answers "ninguna" twenty minutes
+    later must still get dates they have not already turned down.
+    """
+    row = OfferRound(
+        clinic_id=clinic_id,
+        appointment_id=appointment_id,
+        patient_id=patient_id,
+        offered_dates=list(offered_dates),
+        offered_at=now,
+    )
+    session.add(row)
+    await session.flush()
+    await record_access(
+        session,
+        AccessAction.CREATE,
+        Access(resource="offer_rounds", resource_id=str(row.id), patient_id=patient_id),
+    )
+    return row
 
 
 async def escalate(

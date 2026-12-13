@@ -102,13 +102,19 @@ def test_every_tool_returns_a_tool_result(name: str, func: object) -> None:
 
 
 def test_the_registry_is_the_whole_reach() -> None:
-    """Exactly the four tools ADR-02 names, so adding a fifth is a visible
-    change rather than an import somewhere."""
+    """Exactly these tools, so adding one is a visible change rather than an
+    import somewhere. `move_to_offered_slot` is the fifth: it completes the
+    reschedule a patient starts by picking one of the times `hold_slot` held,
+    which Rev3's M3 exit criterion requires end to end. The sixth,
+    `withdraw_messaging_consent`, is the write behind a patient's opt-out."""
     assert set(tools.REGISTRY) == {
         "confirm_appointment",
         "cancel_appointment",
         "find_slots",
         "hold_slot",
+        "move_to_offered_slot",
+        "record_offer_round",
+        "withdraw_messaging_consent",
     }
 
 
@@ -124,6 +130,22 @@ def test_an_offer_is_bounded() -> None:
     """A message listing ten times is one nobody reads, and a template allows
     ten buttons at most anyway (§9a)."""
     assert 1 <= tools.MAX_OFFERED_SLOTS <= 10
+
+
+@pytest.mark.parametrize(
+    ("today", "last"),
+    [
+        (dt.date(2026, 11, 18), dt.date(2026, 12, 31)),
+        (dt.date(2026, 12, 20), dt.date(2027, 1, 31)),
+        (dt.date(2027, 1, 31), dt.date(2027, 2, 28)),
+        (dt.date(2028, 1, 1), dt.date(2028, 2, 29)),
+    ],
+)
+def test_the_search_covers_the_rest_of_this_month_and_all_of_the_next(
+    today: dt.date, last: dt.date
+) -> None:
+    """The client's window, across a year end, a short month and a leap year."""
+    assert tools.offer_window(today) == (today, last)
 
 
 def test_tool_results_carry_facts_not_sentences() -> None:
@@ -161,3 +183,25 @@ def test_the_retry_budget_matches_adr_23() -> None:
 
     assert MAX_RETRIES == 2
     assert MAX_ATTEMPTS == MAX_RETRIES + 1 == 3
+
+
+@pytest.mark.parametrize(
+    ("today", "months", "last"),
+    [
+        (dt.date(2027, 3, 10), 0, dt.date(2027, 3, 31)),
+        (dt.date(2027, 3, 10), 1, dt.date(2027, 4, 30)),
+        (dt.date(2027, 3, 10), 2, dt.date(2027, 5, 31)),
+        (dt.date(2027, 3, 10), 3, dt.date(2027, 6, 30)),
+        (dt.date(2027, 11, 20), 3, dt.date(2028, 2, 29)),
+        # 1 Jan 2027 + 3 months ends on day 120, the longest range the engine allows.
+        (dt.date(2027, 1, 1), 3, dt.date(2027, 4, 30)),
+        # In a leap year the same wish is day 121, so the end is held at the limit.
+        (dt.date(2028, 1, 1), 3, dt.date(2028, 4, 29)),
+    ],
+)
+def test_a_clinic_can_choose_how_many_months_ahead_the_search_reaches(
+    today: dt.date, months: int, last: dt.date
+) -> None:
+    """The window is a clinic setting: its doctors open their agendas as far
+    ahead as they like. It never exceeds what the availability engine accepts."""
+    assert tools.offer_window(today, months_ahead=months) == (today, last)

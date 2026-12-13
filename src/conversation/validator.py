@@ -42,6 +42,9 @@ class Reason(StrEnum):
     MISSING_REQUIRED_FACT = "missing_required_fact"
     #: Stage 4's code, raised by the model judge rather than here.
     TONE = "tone"
+    #: The generator produced no message (provider down, key rejected, empty
+    #: reply). Raised by the gate, never by a stage: there is no text to read.
+    GENERATOR_UNAVAILABLE = "generator_unavailable"
 
 
 class MessageKind(StrEnum):
@@ -147,14 +150,17 @@ _UNVERIFIABLE_PATTERNS: Final[tuple[tuple[str, str], ...]] = (
     # A precondition on attending. The clinic's own policy may require one, but
     # it reaches the patient through an approved template, never a generated
     # sentence, because an invented one sends them away or has them fast for
-    # nothing.
-    (r"\ben ayunas\b", "precondition"),
+    # nothing. "preparation" is clinical (fasting, eating, drinking); "paperwork"
+    # is administrative (the order, the authorisation). The wording a clinic
+    # configures itself is a verified fact and is exempt from this group, but
+    # not from "preparation", which stays clinical whoever writes it (rule 5).
+    (r"\ben ayunas\b", "preparation"),
     (
         r"\b(?:traiga|traer|debe traer|lleve|llevar)\b.{0,40}"
         r"\b(?:orden|autorizacion|autorización|remision|remisión|formula|fórmula|carta)\b",
-        "precondition",
+        "paperwork",
     ),
-    (r"\b(?:no )?(?:puede|podra|podrá) (?:comer|beber|tomar agua|desayunar)\b", "precondition"),
+    (r"\b(?:no )?(?:puede|podra|podrá) (?:comer|beber|tomar agua|desayunar)\b", "preparation"),
 )
 
 _COMPILED_UNVERIFIABLE: Final[tuple[tuple[re.Pattern[str], str], ...]] = tuple(
@@ -315,6 +321,13 @@ def _fact_tokens(draft: str) -> list[str]:
     return spans
 
 
+def fact_spans(text: str) -> list[str]:
+    """The fact-shaped spans in some text: what the provenance stage would ask
+    a fact to resolve. Used to register what a clinic's own configured wording
+    contains (its address, its note) as verified, since the clinic wrote it."""
+    return _fact_tokens(text)
+
+
 def check_provenance(draft: str, facts: VerifiedFacts) -> list[Finding]:
     """Stage 1. Every fact-shaped token resolves to `verified_facts`."""
     allowed = facts.tokens()
@@ -327,7 +340,85 @@ def check_provenance(draft: str, facts: VerifiedFacts) -> list[Finding]:
     return findings
 
 
-def check_forbidden(draft: str) -> list[Finding]:
+#: What a model may never write, because ADR-02 gives it no facts to write.
+#: Stricter than provenance on purpose: provenance asks "does this resolve to
+#: a verified fact", which a model *copying* the right date would pass. The
+#: model is handed no date, so any date, time, number or name it writes is one
+#: it made up -- even a correct-looking one.
+_ANY_DIGIT = re.compile(r"\d")
+_MONTH = re.compile(
+    r"\b(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|"
+    r"octubre|noviembre|diciembre)\b"
+)
+_RELATIVE_DAY = re.compile(r"\b(?:hoy|manana|ayer|anoche|pasado manana)\b")
+_SPELLED_NUMBER = re.compile(
+    r"\b(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|"
+    r"quince|dieciseis|diecisiete|dieciocho|diecinueve|veinte|veinti\w+|treinta|"
+    r"cuarenta|cincuenta|sesenta|media hora)\b"
+)
+_CONTACT = re.compile(r"@|https?:|www\.")
+
+
+def check_authored(authored: str) -> list[Finding]:
+    """Stage 0, for model-written wording only: it states no fact at all.
+
+    ADR-02: "a deterministic validator rejects any draft whose free text
+    contains a date, time, number or doctor name." Facts are appended by code
+    after this check, so anything fact-shaped here came from the model.
+    """
+    lowered = normalise(authored)
+    spans = list(_fact_tokens(authored))
+    for pattern in (_ANY_DIGIT, _MONTH, _RELATIVE_DAY, _SPELLED_NUMBER, _CONTACT):
+        spans.extend(match.group(0) for match in pattern.finditer(lowered))
+    return [
+        Finding(Reason.FABRICATED_FACT, span, "model-written text may state no fact (ADR-02)")
+        for span in dict.fromkeys(spans)
+    ]
+
+
+def check_clinic_text(text: str) -> list[Finding]:
+    """What a clinic may not configure into its own messages: medical advice
+    (rule 5) and clinical preparation. Its address, its requirements and its
+    prices are its own to state, so the claims-no-fact-supports group does not
+    apply to them; that group exists for text a model wrote."""
+    lowered = normalise(text)
+    findings = [
+        Finding(Reason.MEDICAL_ADVICE, match.group(0), label)
+        for pattern, label in _COMPILED
+        if (match := pattern.search(lowered))
+    ]
+    findings.extend(
+        Finding(Reason.MEDICAL_ADVICE, match.group(0), label)
+        for pattern, label in _COMPILED_UNVERIFIABLE
+        if label == "preparation" and (match := pattern.search(lowered))
+    )
+    return findings
+
+
+def _without_clinic_wording(text: str, facts: VerifiedFacts) -> str:
+    """The text with the clinic's own configured wording blanked out.
+
+    The address and the note are verified facts: what they say is the clinic's
+    statement, not a claim somebody invented. Removing them before the
+    claims-no-fact-supports patterns run is what keeps "Traiga su orden médica"
+    from being refused as an invented precondition, while the same sentence
+    anywhere else in a message still is.
+    """
+    owned = {
+        normalise(written)
+        for written in (
+            facts.clinic_note,
+            facts.location_address,
+            (facts.location_address or "").rstrip(". "),
+        )
+        if written
+    }
+    for wording in sorted(owned, key=len, reverse=True):
+        text = text.replace(wording, " ")
+    return text
+
+
+def check_forbidden(draft: str, facts: VerifiedFacts | None = None) -> list[Finding]:
     """Stage 2. Medical advice, dosage, diagnosis (rule 5), and claims no fact
     could support.
 
@@ -345,10 +436,16 @@ def check_forbidden(draft: str) -> list[Finding]:
         for pattern, label in _COMPILED
         if (match := pattern.search(text))
     ]
+    unverifiable_text = _without_clinic_wording(text, facts) if facts is not None else text
     findings.extend(
         Finding(Reason.FABRICATED_FACT, match.group(0), label)
         for pattern, label in _COMPILED_UNVERIFIABLE
-        if (match := pattern.search(text))
+        if label == "preparation" and (match := pattern.search(text))
+    )
+    findings.extend(
+        Finding(Reason.FABRICATED_FACT, match.group(0), label)
+        for pattern, label in _COMPILED_UNVERIFIABLE
+        if label != "preparation" and (match := pattern.search(unverifiable_text))
     )
     return findings
 
@@ -415,7 +512,7 @@ def validate(draft: str, facts: VerifiedFacts, kind: MessageKind) -> Verdict:
     # add a stage with a cost would not notice.
     if findings := check_provenance(draft, facts):
         return Verdict(approved=False, findings=tuple(findings))
-    if findings := check_forbidden(draft):
+    if findings := check_forbidden(draft, facts):
         return Verdict(approved=False, findings=tuple(findings))
     if findings := check_omission(draft, facts, kind):
         return Verdict(approved=False, findings=tuple(findings))
