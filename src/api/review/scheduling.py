@@ -44,7 +44,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
 from src.api.dependencies import ClinicScopeDep, PageDep, SessionDep, require_found
-from src.api.review.live import TOPIC_APPOINTMENTS, notify
+from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
 from src.api.review.patient_auth import CallerPatientDep, require_owns
 from src.api.review.scheduling_schemas import (
     BookIn,
@@ -55,8 +55,14 @@ from src.api.review.scheduling_schemas import (
 from src.api.review.schemas import AppointmentOut, EscalationOut, Page, SlotOut, to_page
 from src.core.timezones import BOGOTA
 from src.scheduling import booking, offers, repository
+from src.scheduling.availability import MAX_HORIZON_DAYS
 from src.scheduling.booking import BookingResult, Outcome
-from src.scheduling.models import Appointment, AppointmentType, EscalationStatus
+from src.scheduling.models import (
+    Appointment,
+    AppointmentStatus,
+    AppointmentType,
+    EscalationStatus,
+)
 
 router = APIRouter()
 
@@ -68,6 +74,7 @@ TAKEN_DETAIL = "Ese horario ya está ocupado. Elija otro."
 #: A hold that has already lapsed cannot be confirmed: its slot is free again
 #: and may belong to another patient by now.
 EXPIRED_DETAIL = "La reserva ya venció. Vuelva a buscar un horario."
+NOT_A_HOLD_DETAIL = "Esa cita no es una reserva pendiente de confirmar."
 
 
 def _now() -> dt.datetime:
@@ -306,6 +313,21 @@ async def confirm(
         caller_patient_id=caller_patient_id,
     )
 
+    # Looked up first, because the engine answers `TAKEN` for a missing row, a
+    # row that is not a hold and an expired hold alike, and each deserves its
+    # own answer: an unknown id is a 404, a booking that is already scheduled
+    # or cancelled is not "expired", and only a real expiry says so.
+    current = require_found(
+        await session.scalar(
+            select(Appointment.status).where(
+                Appointment.clinic_id == scope.clinic_id, Appointment.id == appointment_id
+            )
+        ),
+        "appointment",
+    )
+    if current is not AppointmentStatus.HOLD:
+        raise HTTPException(status.HTTP_409_CONFLICT, NOT_A_HOLD_DETAIL)
+
     result = await booking.confirm_hold(
         session,
         clinic_id=scope.clinic_id,
@@ -472,6 +494,15 @@ async def find_available_slots(
             "La fecha final no puede ser anterior a la inicial.",
         )
 
+    # Checked here so the answer names the range. The engine raises a
+    # `ValueError` for this too, and the handler below would blame it on the
+    # appointment type.
+    if (end_date - start_date).days + 1 > MAX_HORIZON_DAYS:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"El rango de fechas no puede superar {MAX_HORIZON_DAYS} días.",
+        )
+
     try:
         slots = await offers.find_slots(
             session,
@@ -549,5 +580,5 @@ async def resolve_escalation(
         ),
         "open escalation",
     )
-    out = EscalationOut.build(view)
-    return out
+    notify(scope.clinic_id, TOPIC_ESCALATIONS)
+    return EscalationOut.build(view)

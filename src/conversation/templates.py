@@ -1,6 +1,6 @@
 """Pre-approved Spanish text, and the facts each piece is allowed to carry.
 
-Two message classes exist (ADR-13). Generated text goes generator → evaluator.
+Two message classes exist (ADR-01a). Generated text goes generator → evaluator.
 Templated text is wording a person approved once, with positional variables
 filled by code, and it is gated by **provenance validation** instead: there is
 no model in its path, so there is nothing for a judge to judge, and routing it
@@ -40,10 +40,12 @@ MISSING: Final = "�"
 # cancellation confirmed by the patient and one forced by the clinic read
 # differently and are different templates.
 
+#: The last two parts are the clinic's own and may be empty: its address, from
+#: the site's record, and a note it configured. Each is a verified fact, so the
+#: gate resolves every number and name in them like any other.
 CONFIRMED: Final = (
     "Su cita quedó confirmada para el {date} a las {time} con {doctor}. "
-    "Por favor llegue {arrive} minutos antes. "
-    "Si tiene exámenes o imágenes previas, tráigalos."
+    "Por favor llegue {arrive} minutos antes.{address_line}{note_line}"
 )
 
 CANCELLED: Final = (
@@ -55,7 +57,14 @@ CANCELLED: Final = (
 OFFER_INTRO: Final = "Estos son los horarios disponibles con {doctor}:"
 
 OFFER_FOOTER: Final = (
-    "Responda con el número del horario que prefiera, o escriba CANCELAR si desea cancelar la cita."
+    "Responda con el número del horario que prefiera, NINGUNA si ninguno le sirve, "
+    "o CANCELAR si desea cancelar la cita."
+)
+
+#: The client's closing message once both rounds of dates are turned down.
+NO_MORE_OFFERS: Final = (
+    "No hay más citas disponibles por este medio. "
+    "Si desea una cita, por favor comuníquese con la clínica."
 )
 
 REMINDER: Final = (
@@ -68,6 +77,15 @@ REMINDER: Final = (
 #: property that makes it a safe landing place when everything else failed.
 STAFF_WILL_CALL: Final = (
     "Gracias por su mensaje. Un miembro del personal de la clínica se pondrá en contacto con usted."
+)
+
+#: The reply to a message the classifier cannot place (`Intent.UNCLEAR`). It
+#: gives the clinic's number rather than promising a call: an unclear message
+#: opens no staff case, so "someone will contact you" would be a promise
+#: nobody keeps. Every reply that does promise one comes with a case.
+NOT_UNDERSTOOD: Final = (
+    "No logramos entender su mensaje. "
+    "Si necesita ayuda con su cita, por favor llame a la clínica al {clinic_phone}."
 )
 
 #: Rule 5. A clinical question is never answered, in any form.
@@ -160,6 +178,12 @@ def render(template: str, facts: VerifiedFacts) -> str:
         "arrive": (
             str(facts.arrive_minutes_early) if facts.arrive_minutes_early is not None else MISSING
         ),
+        # Optional: empty when the clinic has not configured them, and never
+        # reported as missing.
+        "address_line": (
+            f" Dirección: {facts.location_address.rstrip('. ')}." if facts.location_address else ""
+        ),
+        "note_line": f" {facts.clinic_note}" if facts.clinic_note else "",
     }
     text = template.format(**values)
     if MISSING in text:

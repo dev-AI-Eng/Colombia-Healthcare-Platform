@@ -35,7 +35,10 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.conversation.facts import FactsBuilder
 from src.core.timezones import BOGOTA
+from src.identity import repository as identity
+from src.identity.models import ConsentPurpose
 from src.scheduling import booking, offers
+from src.scheduling.availability import MAX_HORIZON_DAYS
 from src.scheduling.models import AppointmentStatus
 
 
@@ -60,15 +63,31 @@ class ToolResult:
     detail: str = ""
 
 
-#: How far ahead a reschedule looks when the patient states no preference. Two
-#: weeks: far enough to find something in a busy clinic, near enough that the
-#: offer is still relevant when they reply.
-DEFAULT_HORIZON_DAYS: Final = 14
-
-#: How many slots one offer carries. A template allows 10 quick-reply buttons
-#: (CLAUDE.md §9a), but a message listing ten times is one nobody reads: five
-#: is a choice, ten is a catalogue.
+#: How many slots one offer carries, each on a different date. A template
+#: allows 10 quick-reply buttons (CLAUDE.md §9a), but a message listing ten
+#: dates is one nobody reads: five is a choice, ten is a catalogue.
 MAX_OFFERED_SLOTS: Final = 5
+
+
+#: How many whole months after the current one a reschedule searches, unless the
+#: clinic says otherwise: the client's rule is the rest of this month and all of
+#: the next. The most a clinic may ask for keeps the range near the engine's
+#: 120-day limit; `offer_window` holds the end at that limit regardless.
+OFFER_MONTHS_AHEAD_DEFAULT: Final = 1
+OFFER_MONTHS_AHEAD_MAX: Final = 3
+
+
+def offer_window(
+    today: dt.date, months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT
+) -> tuple[dt.date, dt.date]:
+    """The dates a reschedule searches: the rest of this month and `months_ahead`
+    whole months after it (one by default, as the client asked). Clinic-local
+    dates, so "this month" is the month in Bogotá. Never longer than the
+    availability engine accepts."""
+    month_index = today.year * 12 + (today.month - 1) + months_ahead + 1
+    first_after = dt.date(month_index // 12, month_index % 12 + 1, 1)
+    last = first_after - dt.timedelta(days=1)
+    return today, min(last, today + dt.timedelta(days=MAX_HORIZON_DAYS - 1))
 
 
 async def confirm_appointment(
@@ -178,26 +197,34 @@ async def find_slots(
     doctor_id: uuid.UUID,
     appointment_type_id: uuid.UUID,
     now: dt.datetime,
-    start_date: dt.date | None = None,
-    end_date: dt.date | None = None,
+    months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT,
+    exclude_dates: tuple[dt.date, ...] = (),
+    only_dates: tuple[dt.date, ...] = (),
     earliest: dt.time | None = None,
     latest: dt.time | None = None,
 ) -> ToolResult:
-    """Compute offerable times. Nothing is reserved.
+    """Compute offerable times, one per date and spread through the day (the
+    client's condition on the offer: not every date at the same early hour),
+    never on `exclude_dates` and, when `only_dates` is given, only on those.
+    Nothing is reserved.
 
     Computed from the doctor's rules on this request rather than read from a
     slot table: a stored list drifts the moment a doctor changes their hours or
     a holiday is declared (CLAUDE.md §11).
     """
-    begins = start_date or now.astimezone(BOGOTA).date()
+    begins, ends = offer_window(now.astimezone(BOGOTA).date(), months_ahead)
     search = offers.SlotSearch(
         clinic_id=clinic_id,
         doctor_id=doctor_id,
         appointment_type_id=appointment_type_id,
         start_date=begins,
-        end_date=end_date or begins + dt.timedelta(days=DEFAULT_HORIZON_DAYS),
+        end_date=ends,
         earliest=earliest,
         latest=latest,
+        excluded_dates=frozenset(exclude_dates),
+        only_dates=frozenset(only_dates),
+        one_per_day=True,
+        spread_times=True,
     )
     found = await offers.find_slots(session, search, now=now, limit=MAX_OFFERED_SLOTS)
 
@@ -221,8 +248,12 @@ async def hold_slot(
     end: dt.datetime,
     now: dt.datetime,
     idempotency_key: str,
+    replaces_appointment_id: uuid.UUID | None = None,
 ) -> ToolResult:
     """Reserve a slot while the patient decides.
+
+    With `replaces_appointment_id` the hold is an offer for moving that
+    appointment (`booking.hold`), which `move_to_offered_slot` completes.
 
     `idempotency_key` is required rather than optional, because §9 says node
     resumption re-executes a node from its start: without a key a resumed graph
@@ -239,6 +270,7 @@ async def hold_slot(
         end=end,
         now=now,
         idempotency_key=idempotency_key,
+        replaces_appointment_id=replaces_appointment_id,
     )
     facts = FactsBuilder()
     if result.appointment is None:
@@ -248,6 +280,78 @@ async def hold_slot(
 
     facts.set(appointment_starts_at=start, appointment_duration_minutes=_minutes(start, end))
     return ToolResult(ok=True, facts=facts)
+
+
+async def move_to_offered_slot(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    hold_id: uuid.UUID,
+    now: dt.datetime,
+) -> ToolResult:
+    """Move the appointment into the offered slot the patient picked.
+
+    The hold is chosen by deterministic code -- the patient's number indexes
+    the offer this system sent (`classify.chosen_slot`) -- never by the text.
+    An expired or released offer is `ok=False`, and the conversation offers
+    again rather than reporting a fault.
+    """
+    result = await booking.move_into_hold(session, clinic_id=clinic_id, hold_id=hold_id, now=now)
+    facts = FactsBuilder()
+    if result.appointment is None:
+        return ToolResult(ok=False, facts=facts, detail="expired_or_taken")
+    moved = result.appointment
+    facts.set(
+        appointment_starts_at=moved.during.lower,
+        appointment_duration_minutes=_minutes(moved.during.lower, moved.during.upper),
+    )
+    return ToolResult(ok=True, facts=facts)
+
+
+async def record_offer_round(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    appointment_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    offered_dates: tuple[dt.date, ...],
+    now: dt.datetime,
+) -> ToolResult:
+    """Remember the dates this round offered, so the next round offers others
+    and the conversation can count its rounds."""
+    await offers.record_round(
+        session,
+        clinic_id=clinic_id,
+        appointment_id=appointment_id,
+        patient_id=patient_id,
+        offered_dates=offered_dates,
+        now=now,
+    )
+    return ToolResult(ok=True, facts=FactsBuilder())
+
+
+async def withdraw_messaging_consent(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    now: dt.datetime,
+) -> ToolResult:
+    """Revoke the patient's consent to appointment messages (ADR-19).
+
+    The purpose is fixed here rather than passed in: the only consent a
+    patient can withdraw from inside this conversation is the one that lets
+    the conversation reach them. Nothing to revoke is still `ok` -- the
+    patient's request is satisfied either way.
+    """
+    revoked = await identity.withdraw_consents(
+        session,
+        clinic_id=clinic_id,
+        patient_id=patient_id,
+        purpose=ConsentPurpose.APPOINTMENT_MESSAGING,
+        now=now,
+    )
+    return ToolResult(ok=True, facts=FactsBuilder(), detail="" if revoked else "none_live")
 
 
 def _minutes(start: dt.datetime | None, end: dt.datetime | None) -> int:
@@ -264,11 +368,17 @@ REGISTRY: Final[dict[str, Callable[..., object]]] = {
     "cancel_appointment": cancel_appointment,
     "find_slots": find_slots,
     "hold_slot": hold_slot,
+    "move_to_offered_slot": move_to_offered_slot,
+    "record_offer_round": record_offer_round,
+    "withdraw_messaging_consent": withdraw_messaging_consent,
 }
 
 #: Statuses a confirm may act on. Checked by the graph before the tool runs, so
 #: a patient tapping "confirm" on something already cancelled gets an answer
-#: rather than a tool error.
+#: rather than a tool error. `confirmed` is one of them: a patient who confirms
+#: twice, or confirms the date they just picked, is told the confirmation
+#: again -- the tool writes nothing the second time -- rather than that they
+#: have no active appointment, which would be false.
 CONFIRMABLE: Final[frozenset[AppointmentStatus]] = frozenset(
-    {AppointmentStatus.HOLD, AppointmentStatus.SCHEDULED}
+    {AppointmentStatus.HOLD, AppointmentStatus.SCHEDULED, AppointmentStatus.CONFIRMED}
 )

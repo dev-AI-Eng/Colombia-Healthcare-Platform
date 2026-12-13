@@ -17,7 +17,7 @@ where the access gate already is. `require_synthetic_review` mounts it only in
 synthetic-data mode, and `app.py` requires a loopback Host for the whole
 surface.
 
-No provider is called. `generate` renders a pre-approved template (ADR-13), so
+No provider is called. `generate` renders a pre-approved template (ADR-01a), so
 the graph runs deterministically and the gate still inspects every draft. M4
 swaps a model generator in behind the same seam, and nothing here changes.
 """
@@ -33,15 +33,25 @@ from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
 from src.api.dependencies import ClinicScopeDep, SessionDep, SettingsDep
+from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
+from src.api.review.patient_auth import canonical_phone
 from src.conversation import templates as T
 from src.conversation.generator import generate as generate_draft
 from src.conversation.graph import Dependencies, build_graph
 from src.conversation.judge import judge as model_judge
-from src.conversation.state import ConversationState, Draft, initial
+from src.conversation.state import ConversationState, Draft, Intent, initial
 from src.conversation.validator import MessageKind, Verdict
 from src.core.crypto import blind_index
 
 router = APIRouter()
+
+#: The intents that confirm, cancel or move an appointment. A turn with one of
+#: these may have changed the diary, so dashboards watching it are told. A
+#: notice that turns out to be unneeded costs a re-fetch, which is cheaper than
+#: a screen showing a diary that no longer exists.
+_CHANGES_THE_DIARY: Final = frozenset(
+    {Intent.CONFIRM, Intent.CANCEL, Intent.CHOOSE, Intent.RESCHEDULE}
+)
 
 #: Which template the prototype's generator renders for each intent. In M4 a
 #: model drafts these; the mapping is what makes M3 runnable without one, and
@@ -51,7 +61,8 @@ _TEMPLATE_FOR: Final[dict[str, tuple[MessageKind, str]]] = {
     "confirm": (MessageKind.CONFIRMATION, T.CONFIRMED),
     "cancel": (MessageKind.CANCELLATION, T.CANCELLED),
     "reschedule": (MessageKind.SLOT_OFFER, T.OFFER_INTRO),
-    "unclear": (MessageKind.FALLBACK, T.STAFF_WILL_CALL),
+    "choose": (MessageKind.CONFIRMATION, T.CONFIRMED),
+    "unclear": (MessageKind.FALLBACK, T.NOT_UNDERSTOOD),
 }
 
 
@@ -87,6 +98,9 @@ class DraftOut(BaseModel):
     """
 
     text: str
+    #: What the model wrote, when one did; the rest of `text` is the facts
+    #: block code rendered (ADR-02). Shown so a reviewer can see the split.
+    authored: str | None
     kind: str
     approved: bool
     templated: bool
@@ -146,7 +160,7 @@ def _generator_for(settings: SettingsDep) -> Callable[[ConversationState], Draft
     pipeline M3's deliverable names.
 
     A generated draft is marked non-templated, so it also faces the model
-    judge; a templated one does not, because ADR-13 exempts wording a person
+    judge; a templated one does not, because ADR-01a exempts wording a person
     already approved.
     """
     if settings.openai_api_key.get_secret_value():
@@ -199,11 +213,15 @@ async def run_turn(
     where it is working.
     """
     now = body.now or dt.datetime.now(tz=dt.UTC)
+    # Canonicalised before the blind index (§7): "300 111 2233" and
+    # "+573001112233" are one patient, and an uncanonicalised lookup would
+    # answer the first as an unknown number. A malformed number is a 422.
+    sender = blind_index(canonical_phone(body.sender_phone))
 
     def judge(text: str) -> Verdict:
         # The real judge when both provider keys are set; otherwise it reports
         # unavailable and the graph escalates. Templated drafts never reach it
-        # (ADR-13), so the prototype runs either way.
+        # (ADR-01a), so the prototype runs either way.
         return model_judge(text, settings=settings)
 
     graph = build_graph(
@@ -215,16 +233,24 @@ async def run_turn(
         )
     )
     state = initial(
-        thread_id=f"{scope.clinic_id}:{blind_index(body.sender_phone).hex()[:16]}",
+        thread_id=f"{scope.clinic_id}:{sender.hex()[:16]}",
         clinic_id=scope.clinic_id,
         channel="prototype",
-        sender_bidx=blind_index(body.sender_phone),
+        sender_bidx=sender,
         inbound_text=body.text,
         now=now,
     )
     # `ainvoke` is typed as returning a plain dict, so the narrowing
     # happens once here rather than at every read below.
     final = cast(ConversationState, await graph.ainvoke(state))
+
+    # Every other write route tells the open dashboards; this one confirms,
+    # cancels and moves appointments and opens cases, so it does too. The
+    # notices carry no patient data: they say a topic changed in this clinic.
+    if final["intent"] in _CHANGES_THE_DIARY:
+        notify(scope.clinic_id, TOPIC_APPOINTMENTS)
+    if final.get("escalation_id") is not None:
+        notify(scope.clinic_id, TOPIC_ESCALATIONS)
 
     return TurnOut(
         intent=final["intent"].value,
@@ -233,6 +259,7 @@ async def run_turn(
         drafts=[
             DraftOut(
                 text=draft.text,
+                authored=draft.authored,
                 kind=draft.kind.value,
                 approved=draft.approved,
                 templated=draft.templated,
