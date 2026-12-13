@@ -12,6 +12,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.review import live
@@ -27,6 +28,15 @@ TURN = "/review/conversation/turn"
 async def scoped(session: AsyncSession, client: TestClient):  # type: ignore[no-untyped-def]
     """A consenting patient reachable on `PHONE`, and a client pinned to their clinic."""
     graph = await create_graph(session, consent=True)
+    # A clinic with a public phone: the reply to an unclear message gives it. Without one the
+    # template cannot be filled, the draft is refused and a staff case opens, which is right
+    # for that clinic but not what these tests are about.
+    await session.execute(
+        text(
+            'UPDATE app.clinics SET settings = settings || \'{"public_phone_e164": "+576015550101"}\' WHERE id = :id'
+        ),
+        {"id": graph.clinic_id},
+    )
     session.add(
         PhoneBinding(
             clinic_id=graph.clinic_id,

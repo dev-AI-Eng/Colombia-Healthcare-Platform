@@ -26,8 +26,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Callable
-from typing import Annotated, Final, cast
+from typing import Annotated, Final
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
@@ -35,13 +34,10 @@ from pydantic import BaseModel, Field
 from src.api.dependencies import ClinicScopeDep, SessionDep, SettingsDep
 from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
 from src.api.review.patient_auth import canonical_phone
-from src.conversation import templates as T
-from src.conversation.generator import generate as generate_draft
-from src.conversation.graph import Dependencies, build_graph
-from src.conversation.judge import judge as model_judge
-from src.conversation.state import ConversationState, Draft, Intent, initial
-from src.conversation.validator import MessageKind, Verdict
+from src.conversation import runner
+from src.conversation.state import ConversationState, Intent
 from src.core.crypto import blind_index
+from src.scheduling.events import CHANNEL_SIMULATOR
 
 router = APIRouter()
 
@@ -49,23 +45,15 @@ router = APIRouter()
 #: these may have changed the diary, so dashboards watching it are told. A
 #: notice that turns out to be unneeded costs a re-fetch, which is cheaper than
 #: a screen showing a diary that no longer exists.
-_CHANGES_THE_DIARY: Final = frozenset(
+CHANGES_THE_DIARY: Final = frozenset(
     {Intent.CONFIRM, Intent.CANCEL, Intent.CHOOSE, Intent.RESCHEDULE}
 )
+
 
 #: Which template the prototype's generator renders for each intent. In M4 a
 #: model drafts these; the mapping is what makes M3 runnable without one, and
 #: it is deliberately explicit rather than inferred, so a reviewer can see
 #: which wording a given reply produced.
-_TEMPLATE_FOR: Final[dict[str, tuple[MessageKind, str]]] = {
-    "confirm": (MessageKind.CONFIRMATION, T.CONFIRMED),
-    "cancel": (MessageKind.CANCELLATION, T.CANCELLED),
-    "reschedule": (MessageKind.SLOT_OFFER, T.OFFER_INTRO),
-    "choose": (MessageKind.CONFIRMATION, T.CONFIRMED),
-    "unclear": (MessageKind.FALLBACK, T.NOT_UNDERSTOOD),
-}
-
-
 class TurnIn(BaseModel):
     """What a patient would send.
 
@@ -124,54 +112,6 @@ class TurnOut(BaseModel):
     verified_facts: dict[str, str]
 
 
-def _prototype_generator() -> Callable[[ConversationState], Draft]:
-    """Render the pre-approved template this intent implies.
-
-    Returns an unapprovable draft when a fact is missing rather than raising,
-    so the gate reports it and the retry bound applies -- a render failure is a
-    draft that cannot be sent, which is exactly what the gate is for.
-    """
-
-    def generate(state: ConversationState) -> Draft:
-        kind, template = _TEMPLATE_FOR.get(
-            state["intent"].value, (MessageKind.FALLBACK, T.STAFF_WILL_CALL)
-        )
-        try:
-            text = (
-                T.render_offer(state["verified_facts"])
-                if kind is MessageKind.SLOT_OFFER
-                else T.render(template, state["verified_facts"])
-            )
-        except T.MissingFact as error:
-            return Draft(text=f"[no renderizable: {error}]", kind=kind, templated=True)
-        return Draft(text=text, kind=kind, templated=True)
-
-    return generate
-
-
-def _generator_for(settings: SettingsDep) -> Callable[[ConversationState], Draft]:
-    """The model generator when a key is set, the templated one otherwise.
-
-    Both are drafted from the same `verified_facts` and both face the same
-    gate; the difference is phrasing, and whether a provider is reachable.
-    Falling back rather than failing means the demo works on a machine with no
-    keys -- which is every machine running the test suite (§6) -- while a
-    configured install exercises the real generator/validator/evaluator
-    pipeline M3's deliverable names.
-
-    A generated draft is marked non-templated, so it also faces the model
-    judge; a templated one does not, because ADR-01a exempts wording a person
-    already approved.
-    """
-    if settings.openai_api_key.get_secret_value():
-
-        def model_backed(state: ConversationState) -> Draft:
-            return generate_draft(state, settings=settings)
-
-        return model_backed
-    return _prototype_generator()
-
-
 def _facts_for_display(state: ConversationState) -> dict[str, str]:
     """The verified facts, flattened for a screen.
 
@@ -218,36 +158,20 @@ async def run_turn(
     # answer the first as an unknown number. A malformed number is a 422.
     sender = blind_index(canonical_phone(body.sender_phone))
 
-    def judge(text: str) -> Verdict:
-        # The real judge when both provider keys are set; otherwise it reports
-        # unavailable and the graph escalates. Templated drafts never reach it
-        # (ADR-01a), so the prototype runs either way.
-        return model_judge(text, settings=settings)
-
-    graph = build_graph(
-        Dependencies(
-            session=session,
-            settings=settings,
-            generate=_generator_for(settings),
-            judge=judge,
-        )
-    )
-    state = initial(
-        thread_id=f"{scope.clinic_id}:{sender.hex()[:16]}",
+    final = await runner.run(
+        session,
+        settings,
         clinic_id=scope.clinic_id,
-        channel="prototype",
         sender_bidx=sender,
-        inbound_text=body.text,
+        text=body.text,
         now=now,
+        channel=CHANNEL_SIMULATOR,
     )
-    # `ainvoke` is typed as returning a plain dict, so the narrowing
-    # happens once here rather than at every read below.
-    final = cast(ConversationState, await graph.ainvoke(state))
 
     # Every other write route tells the open dashboards; this one confirms,
     # cancels and moves appointments and opens cases, so it does too. The
     # notices carry no patient data: they say a topic changed in this clinic.
-    if final["intent"] in _CHANGES_THE_DIARY:
+    if final["intent"] in CHANGES_THE_DIARY:
         notify(scope.clinic_id, TOPIC_APPOINTMENTS)
     if final.get("escalation_id") is not None:
         notify(scope.clinic_id, TOPIC_ESCALATIONS)
