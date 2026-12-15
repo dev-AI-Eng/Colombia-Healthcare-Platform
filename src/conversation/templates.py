@@ -23,6 +23,7 @@ is complete and testable; the wording is the client's to confirm.
 
 from __future__ import annotations
 
+import string
 from typing import Final
 
 from src.conversation.facts import VerifiedFacts
@@ -75,10 +76,34 @@ NO_MORE_OFFERS: Final = (
     "Si desea una cita, por favor comuníquese con la clínica."
 )
 
-REMINDER: Final = (
-    "Le recordamos su cita del {date} a las {time} con {doctor}. "
-    "Responda CONFIRMAR para confirmar, o CANCELAR si no puede asistir."
+#: The reminder, written from the client's reference of 9 December. Three numbered answers,
+#: read against the last message we sent (`classify.reminder_option`), so a tap on a button
+#: and a typed digit are the same reply. `{note_line}` carries the clinic's own sentence
+#: ("bring your exams"); the options are the same in both versions.
+REMINDER_OPTIONS: Final = (
+    "Responda con el número de su opción:\n"
+    "1 - Confirmo mi asistencia.\n"
+    "2 - No podré asistir.\n"
+    "3 - Deseo reprogramar mi cita."
 )
+
+REMINDER: Final = (
+    "Señor(a) {name}, le saluda el asistente virtual de {clinic}. "
+    "Tiene una cita con estos detalles: Especialidad: {specialty}. Médico(a): {doctor}. "
+    "Fecha: {date}. Hora: {time}. Recuerde llegar {arrive} minutos antes.{note_line}\n"
+    + REMINDER_OPTIONS
+)
+
+#: The same reminder without the patient's name, the specialty or the doctor. The client's
+#: counsel has not yet said whether those may travel by WhatsApp (they can reveal a
+#: condition), so this is the default; a clinic opts into the full text with the
+#: `reminder_detail` setting once the answer is yes.
+REMINDER_MINIMAL: Final = (
+    "Le saluda el asistente virtual de {clinic}. Tiene una cita el {date} a las {time}. "
+    "Recuerde llegar {arrive} minutos antes.{note_line}\n" + REMINDER_OPTIONS
+)
+
+REMINDER_DETAIL_SETTING: Final = "reminder_detail"
 
 #: ADR-23's exhaustion path. Carries no appointment facts at all, so it passes
 #: the provenance stage whatever the state of `verified_facts` -- which is the
@@ -152,6 +177,7 @@ KINDS: Final[dict[str, MessageKind]] = {
     CONFIRMED: MessageKind.CONFIRMATION,
     CANCELLED: MessageKind.CANCELLATION,
     REMINDER: MessageKind.REMINDER,
+    REMINDER_MINIMAL: MessageKind.REMINDER,
     OFFER_INTRO: MessageKind.SLOT_OFFER,
 }
 
@@ -165,16 +191,10 @@ class MissingFact(Exception):
     """
 
 
-def render(template: str, facts: VerifiedFacts) -> str:
-    """Fill a template from verified facts only.
-
-    The variable names here are the whole vocabulary a template may use. There
-    is no path from a template to a value a tool did not establish, which is
-    how templated text gets the provenance guarantee without a model in its
-    way.
-    """
+def _values(facts: VerifiedFacts) -> dict[str, str]:
+    """Every value a template may use, from verified facts; `MISSING` where one is absent."""
     slot = facts.all_times()[0] if facts.all_times() else None
-    values = {
+    return {
         "date": slot.date_text if slot else MISSING,
         "time": slot.time_text if slot else MISSING,
         "doctor": facts.doctor_name or MISSING,
@@ -193,13 +213,62 @@ def render(template: str, facts: VerifiedFacts) -> str:
         ),
         "note_line": f" {facts.clinic_note}" if facts.clinic_note else "",
     }
-    text = template.format(**values)
+
+
+def render(template: str, facts: VerifiedFacts) -> str:
+    """Fill a template from verified facts only.
+
+    The variable names here are the whole vocabulary a template may use. There
+    is no path from a template to a value a tool did not establish, which is
+    how templated text gets the provenance guarantee without a model in its
+    way.
+    """
+    values = _values(facts)
+    # "8:00 a.m." already ends in a period, so a template that closes its sentence after
+    # `{time}` would print "a.m..". One rule here instead of a care in every template.
+    text = template.format(**values).replace("a.m..", "a.m.").replace("p.m..", "p.m.")
     if MISSING in text:
         missing = [
             key for key, value in values.items() if value == MISSING and f"{{{key}}}" in template
         ]
         raise MissingFact(f"template needs facts that are not verified: {', '.join(missing)}")
     return text
+
+
+def _fields(template: str) -> list[str]:
+    return [name for _, name, _, _ in string.Formatter().parse(template) if name]
+
+
+def meta_body(template: str) -> str:
+    """The template as Meta wants it submitted: each `{field}` as a numbered `{{n}}`.
+
+    What goes to approval is this body, so the wording the client approves, the wording
+    Meta approves and the wording the dispatcher fills are one string.
+    """
+    out = template
+    for number, name in enumerate(_fields(template), start=1):
+        out = out.replace("{" + name + "}", "{{" + str(number) + "}}", 1)
+    return out
+
+
+def meta_params(template: str, facts: VerifiedFacts) -> tuple[str, ...]:
+    """The values for `meta_body`, in order, resolved from verified facts only.
+
+    Raises `MissingFact` for a fact that is not there, exactly as `render` does, so a
+    template message can no more carry a value no tool established than a reply can.
+    Meta forbids a line break or a run of spaces inside a parameter, so the clinic's note
+    (which starts with a space in the rendered text) is passed trimmed.
+    """
+    rendered = {name: value for name, value in _values(facts).items()}
+    missing = [name for name in _fields(template) if rendered.get(name) == MISSING]
+    if missing:
+        raise MissingFact(f"template needs facts that are not verified: {', '.join(missing)}")
+    return tuple(" ".join(str(rendered[name]).split()) for name in _fields(template))
+
+
+def render_reminder(facts: VerifiedFacts, *, detail: str = "minimal") -> str:
+    """The reminder at the detail the clinic allows: "full" or, by default, "minimal"."""
+    return render(REMINDER if detail == "full" else REMINDER_MINIMAL, facts)
 
 
 def render_offer(facts: VerifiedFacts) -> str:

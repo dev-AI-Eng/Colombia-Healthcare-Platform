@@ -1,0 +1,163 @@
+"""Send the reminders that are due (M4, ADR-06, ADR-19).
+
+`scheduling.reminders.reminders_due` says which appointments are inside a reminder window,
+have not had that reminder, and belong to a patient with a live consent; it locks them with
+`FOR UPDATE SKIP LOCKED` so two workers divide the work. This module is the dispatcher its
+docstring was waiting for: for each one it builds the verified facts, renders the approved
+reminder, passes it through the deterministic gate, sends it as a template (a reminder is
+business-initiated, so no window exists), and only then marks it sent.
+
+The one transaction per clinic sweep is deliberate. Committing after each message would
+release the locks on the rest, and a second worker would send them again. The price is
+at-least-once delivery: a crash after a send and before the commit repeats that reminder on
+the next sweep. A provider message id and a transactional outbox would make it exactly-once;
+until then the duplicate is bounded to one reminder per crash and never a missed one.
+
+Nothing here decides what a reminder says: the wording is `templates.REMINDER*`, approved by
+the client and by Meta, and what fills it is read from records (rule 4).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import uuid
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.audit.context import AccessAction, ActorKind, AuditContext, audit_context
+from src.audit.service import Access, record_access
+from src.channels import dispatch
+from src.channels.provider import Provider
+from src.conversation import appointment_facts
+from src.conversation import templates as T
+from src.conversation.validator import MessageKind, validate
+from src.core.db import get_sessionmaker
+from src.core.logging import get_logger
+from src.core.tenancy import ClinicScope, apply_clinic_scope
+from src.registry.models import Patient
+from src.scheduling import reminders
+from src.scheduling.models import Appointment
+
+log = get_logger(__name__)
+
+#: The name Meta approved the reminder under. One per detail level, because the two bodies
+#: differ; both are submitted from `templates.meta_body` so the text cannot drift.
+TEMPLATE_FULL = "recordatorio_cita_completo"
+TEMPLATE_MINIMAL = "recordatorio_cita_minimo"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    sent: int = 0
+    #: Left unsent for the next sweep: a provider failure, so the flag stays unset.
+    failed: int = 0
+    #: Not sent and not retried until someone fixes the record: no phone, a fact missing, or
+    #: the gate refused the text.
+    skipped: int = 0
+
+
+async def dispatch_due(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    now: dt.datetime,
+    provider: Provider,
+) -> Outcome:
+    """Send every reminder due for this clinic. Commits nothing: the caller owns the transaction."""
+    sent = failed = skipped = 0
+    for due in await reminders.reminders_due(session, clinic_id=clinic_id, now=now):
+        appointment = await session.get(Appointment, due.appointment_id)
+        patient = await session.get(Patient, due.patient_id)
+        if appointment is None or patient is None or not patient.phone_e164:
+            log.warning("reminder.no_contact", appointment_id=str(due.appointment_id))
+            skipped += 1
+            continue
+        # Reading the phone is a patient-data read, whatever it is read for (rule 8).
+        await record_access(
+            session,
+            AccessAction.READ,
+            Access(resource="patients", resource_id=str(patient.id), patient_id=patient.id),
+        )
+
+        builder, config = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
+        builder.set(
+            **await appointment_facts.doctor_facts(
+                session, clinic_id=clinic_id, doctor_id=appointment.doctor_id
+            ),
+            patient_given_name=patient.given_names.split()[0] if patient.given_names else None,
+            appointment_starts_at=due.starts_at,
+            appointment_duration_minutes=_minutes(appointment),
+        )
+        facts = builder.build()
+        detail = "full" if config.get(T.REMINDER_DETAIL_SETTING) == "full" else "minimal"
+        template = T.REMINDER if detail == "full" else T.REMINDER_MINIMAL
+
+        try:
+            text = T.render(template, facts)
+            params = T.meta_params(template, facts)
+        except T.MissingFact as error:
+            log.warning(
+                "reminder.missing_fact", appointment_id=str(due.appointment_id), detail=str(error)
+            )
+            skipped += 1
+            continue
+        # Rule 1: templated text passes deterministic validation, with no third path.
+        if not validate(text, facts, MessageKind.REMINDER).approved:
+            log.warning("reminder.refused_by_gate", appointment_id=str(due.appointment_id))
+            skipped += 1
+            continue
+
+        try:
+            await asyncio.to_thread(
+                dispatch.send_template,
+                provider,
+                to=patient.phone_e164,
+                template=TEMPLATE_FULL if detail == "full" else TEMPLATE_MINIMAL,
+                params=params,
+                # `reminders_due` lists only patients with a live consent to appointment
+                # messages, and the check is repeated by the query, not remembered here.
+                opted_in=True,
+            )
+        except Exception:
+            log.exception("reminder.send_failed", appointment_id=str(due.appointment_id))
+            failed += 1
+            continue
+        await reminders.mark_sent(
+            session, clinic_id=clinic_id, appointment_id=due.appointment_id, kind=due.kind
+        )
+        sent += 1
+    return Outcome(sent=sent, failed=failed, skipped=skipped)
+
+
+def _minutes(appointment: Appointment) -> int | None:
+    start, end = appointment.during.lower, appointment.during.upper
+    return int((end - start).total_seconds() // 60) if start and end else None
+
+
+async def sweep_clinic(*, clinic_id: uuid.UUID, now: dt.datetime, provider: Provider) -> Outcome:
+    """One clinic's sweep as the background worker runs it: scoped, audited as the system,
+    one transaction, committed at the end.
+
+    The audit context names who is reading patient data and why (rule 8); without it the
+    reads refuse to run. A sweep that raises rolls back, including every flag it set, so a
+    reminder whose send succeeded but whose commit did not is repeated, never lost.
+    """
+    context = AuditContext(
+        actor_kind=ActorKind.SYSTEM,
+        actor_id="reminder_dispatcher",
+        purpose="appointment_reminder",
+    )
+    with audit_context(context):
+        async with get_sessionmaker()() as session:
+            try:
+                await apply_clinic_scope(session, ClinicScope(clinic_id=clinic_id))
+                outcome = await dispatch_due(
+                    session, clinic_id=clinic_id, now=now, provider=provider
+                )
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+    return outcome

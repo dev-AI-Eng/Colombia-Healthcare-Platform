@@ -2191,3 +2191,88 @@ async def test_cancelling_through_the_graph_records_the_patient_and_the_channel(
     await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
 
     assert ("cancelled", "patient", "simulator") in await _events_of(session)
+
+
+# ------------- the reminder's three numbered options (client's reference, 9 December)
+
+
+async def _reminded(session: AsyncSession) -> tuple[Graph, Appointment, Dependencies, dt.datetime]:
+    """A patient whose appointment has had its reminder, with no offer open."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    original.reminder_24h_sent = True
+    await session.flush()
+    return graph, original, _by_intent_deps(session), dt.datetime.now(tz=dt.UTC)
+
+
+async def test_two_after_a_reminder_cancels_and_says_so(session: AsyncSession) -> None:
+    graph, original, deps, now = await _reminded(session)
+
+    answer = await _run(session, graph, "2", deps=deps, now=now)
+
+    assert answer["intent"] is Intent.CANCEL
+    assert answer["outbound_text"].startswith("Su cita fue cancelada")
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CANCELLED
+
+
+async def test_three_after_a_reminder_offers_new_dates_and_cancels_nothing(
+    session: AsyncSession,
+) -> None:
+    graph, original, deps, now = await _reminded(session)
+
+    answer = await _run(session, graph, "3", deps=deps, now=now)
+
+    assert answer["intent"] is Intent.RESCHEDULE
+    assert answer["outbound_text"].splitlines()[0].startswith("Estos son los horarios")
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+
+
+async def test_one_after_a_reminder_confirms(session: AsyncSession) -> None:
+    graph, original, deps, now = await _reminded(session)
+
+    answer = await _run(session, graph, "1", deps=deps, now=now)
+
+    assert answer["intent"] is Intent.CONFIRM
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CONFIRMED
+
+
+async def test_two_with_no_reminder_sent_is_not_a_cancellation(session: AsyncSession) -> None:
+    """The same digit means nothing without the message it answers."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+
+    answer = await _run(session, graph, "2", deps=_by_intent_deps(session))
+
+    assert answer["intent"] is not Intent.CANCEL
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+
+
+@pytest.mark.parametrize("reply", ["2 y 3", "no la 2", "el 2 no", "a las 2"])
+async def test_an_unclear_reply_to_a_reminder_changes_nothing(
+    session: AsyncSession, reply: str
+) -> None:
+    graph, original, deps, now = await _reminded(session)
+
+    answer = await _run(session, graph, reply, deps=deps, now=now)
+
+    assert answer["intent"] is not Intent.CANCEL
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+
+
+async def test_with_an_offer_open_a_two_is_a_date_not_a_cancellation(
+    session: AsyncSession,
+) -> None:
+    """After a reminder the patient asked to reschedule: now "2" is the second date."""
+    graph, original, deps, now = await _reminded(session)
+    await _run(session, graph, "3", deps=deps, now=now)
+
+    answer = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert answer["intent"] is Intent.CHOOSE
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.RESCHEDULED

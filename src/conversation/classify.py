@@ -306,6 +306,38 @@ def chosen_slot(inbound: str, offered: int) -> int | None:
     return index if index is not None and 1 <= index <= offered else None
 
 
+_ECHO_LABELS: Final = {
+    "confirmo mi asistencia": 1,
+    "no podre asistir": 2,
+    "deseo reprogramar mi cita": 3,
+}
+_REMINDER_ECHO: Final = re.compile(
+    r"^\s*([123])\s*[-.):]\s*(" + "|".join(_ECHO_LABELS) + r")\s*\.?\s*$"
+)
+
+
+def reminder_option(inbound: str) -> Intent | None:
+    """The answer to a reminder's three numbered options, or None.
+
+    Only called when the last thing we sent was a reminder, so a bare "2" can mean
+    "cannot attend" (with an offer open the same digit is a date, which is why the
+    graph decides which reading applies). The same clear-number rule as every pick:
+    "2 y 3", "no la 2" and "a las 2" answer nothing.
+    """
+    options = {1: Intent.CONFIRM, 2: Intent.CANCEL, 3: Intent.RESCHEDULE}
+    # A patient who types back the whole line ("2 - No podré asistir") is answering clearly,
+    # but its own words would trip the negation rule. Accepted only when the number and the
+    # label are the pair we printed.
+    echoed = _REMINDER_ECHO.match(normalise(inbound))
+    if echoed is not None:
+        return (
+            options[int(echoed.group(1))]
+            if _ECHO_LABELS[echoed.group(2)] == int(echoed.group(1))
+            else None
+        )
+    return options.get(_option_number(inbound) or 0)
+
+
 def offer_option(inbound: str, shown: int) -> OfferOption | None:
     """Whether the reply picked "other dates" or "cancel", the two numbers that
     follow the `shown` dates of an offer, or neither.
