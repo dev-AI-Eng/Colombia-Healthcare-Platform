@@ -350,3 +350,56 @@ async def test_neither_sweep_reaches_another_clinic(session: AsyncSession) -> No
     assert len(due) == 1
     assert flagged == 1
     assert due[0].patient_id == mine.patient_id
+
+
+async def test_the_48h_reminder_is_not_due_once_the_24h_one_has_gone_out(
+    session: AsyncSession,
+) -> None:
+    """Found when the dispatcher ran the sweep twice: the 48h flag is deliberately left unset
+    when the 24h reminder is sent, so the same appointment was due again the next sweep and
+    the patient got a second reminder ten hours before the visit."""
+    graph = await create_graph(session, consent=True)
+    row = await _add(session, graph, at(12, 7))
+    inside_24h = row.during.lower - dt.timedelta(hours=10)
+
+    first = await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=inside_24h)
+    await reminders.mark_sent(
+        session, clinic_id=graph.clinic_id, appointment_id=row.id, kind=first[0].kind
+    )
+    second = await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=inside_24h)
+
+    assert [d.kind for d in first] == ["24h"]
+    assert second == []
+
+
+@pytest.mark.parametrize(
+    ("consented_on", "asked_for", "due"),
+    [
+        ("whatsapp", "whatsapp", True),
+        ("any", "whatsapp", True),
+        ("any", "sms", True),
+        ("sms", "whatsapp", False),
+        ("email", "whatsapp", False),
+        ("whatsapp", "sms", False),
+    ],
+)
+async def test_a_reminder_is_due_only_on_a_channel_the_patient_agreed_to(
+    session: AsyncSession, consented_on: str, asked_for: str, due: bool
+) -> None:
+    """ADR-19: consent is per channel. Agreeing to SMS is not agreeing to WhatsApp."""
+    from sqlalchemy import text
+
+    from src.identity.models import ConsentChannel
+
+    graph = await create_graph(session, consent=True)
+    await _add(session, graph, at(12, 7))
+    await session.execute(
+        text("UPDATE app.consents SET channel = :c WHERE clinic_id = :id"),
+        {"c": consented_on, "id": graph.clinic_id},
+    )
+
+    found = await reminders.reminders_due(
+        session, clinic_id=graph.clinic_id, now=NOW, channel=ConsentChannel(asked_for)
+    )
+
+    assert bool(found) is due

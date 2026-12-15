@@ -40,9 +40,9 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Literal
 
-from sqlalchemy import exists, func, select, text
+from sqlalchemy import ColumnElement, exists, func, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -50,7 +50,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_accesses
 from src.core.timezones import BOGOTA
-from src.identity.models import Consent, ConsentPurpose
+from src.identity.models import Consent, ConsentChannel, ConsentPurpose
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -106,13 +106,20 @@ class DueReminder:
     kind: ReminderKind
 
 
-#: The appointment's patient holds a live consent to appointment messages.
-_has_live_consent: Final = exists().where(
-    Consent.clinic_id == Appointment.clinic_id,
-    Consent.patient_id == Appointment.patient_id,
-    Consent.purpose == ConsentPurpose.APPOINTMENT_MESSAGING,
-    Consent.revoked_at.is_(None),
-)
+def _has_live_consent(channel: ConsentChannel) -> ColumnElement[bool]:
+    """The appointment's patient holds a live consent to appointment messages *on this channel*.
+
+    Consent is recorded per channel (ADR-19): agreeing to WhatsApp is not agreeing to SMS, and a
+    reminder sent where the patient never said yes is the harm this query exists to prevent.
+    `any` covers every channel, so a clinic that recorded one general consent still works.
+    """
+    return exists().where(
+        Consent.clinic_id == Appointment.clinic_id,
+        Consent.patient_id == Appointment.patient_id,
+        Consent.purpose == ConsentPurpose.APPOINTMENT_MESSAGING,
+        Consent.channel.in_((channel, ConsentChannel.ANY)),
+        Consent.revoked_at.is_(None),
+    )
 
 
 def _flag(kind: ReminderKind) -> InstrumentedAttribute[bool]:
@@ -125,6 +132,7 @@ async def reminders_due(
     *,
     clinic_id: uuid.UUID,
     now: dt.datetime,
+    channel: ConsentChannel = ConsentChannel.WHATSAPP,
 ) -> list[DueReminder]:
     """Appointments inside a reminder window that have not had that reminder.
 
@@ -172,11 +180,20 @@ async def reminders_due(
                     # Half-open: inside the window, and not already past.
                     func.lower(Appointment.during) > now,
                     func.lower(Appointment.during) <= horizon,
+                    # The 48h reminder is due only while the appointment is still more than
+                    # 24h away. Once it is inside the 24h window the 24h reminder is the one
+                    # that matters, and without this bound the 48h flag -- deliberately left
+                    # unset when we did not send it -- made the same appointment due again
+                    # the sweep after the 24h reminder went out: two messages ten hours
+                    # before a visit, the glitch the preference above exists to prevent.
+                    func.lower(Appointment.during) > now + WINDOWS["24h"]
+                    if kind == "48h"
+                    else true(),
                     # A reminder is a message, so it is due only to a patient
                     # whose consent to appointment messages is live (ADR-19).
                     # One who opted out is never listed, so no dispatcher can
                     # reach them from here.
-                    _has_live_consent,
+                    _has_live_consent(channel),
                 )
                 .order_by(func.lower(Appointment.during))
                 # One worker per reminder. Without this both workers in a
