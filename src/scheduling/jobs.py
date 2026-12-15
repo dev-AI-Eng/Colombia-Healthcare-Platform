@@ -36,14 +36,13 @@ models. A separate schema keeps "the reviewed SQL is the SQL that runs" true of
 everything in `app`, and keeps the fidelity test honest without an exclusion
 list.
 
-WHAT IT DOES NOT DO YET
------------------------
-No outbox. The work that genuinely needs a job queue is message dispatch -- a
-reminder that must be retried until it succeeds and must not be lost if the
-process dies mid-send -- and that arrives with the channel layer in M4. This
-module exists so that when it does, the queue, the worker and the deployment
-story are already running and proven, rather than being introduced alongside
-the first thing that depends on them.
+WHAT IT SENDS
+-------------
+Since M4 it also runs `workers.outbound` on the same schedule, on its own queue: the
+reminders that are due, then one step of the no-reply ladder. Both are at-least-once:
+a crash after a send and before the commit repeats that message on the next run, and
+never loses it. A transactional outbox with provider message ids would make them
+exactly-once; it is not built, and the duplicate is bounded to one message per crash.
 """
 
 from __future__ import annotations
@@ -71,8 +70,12 @@ JOBS_SCHEMA = "jobs"
 #: unrecorded attendance is noticed the same evening.
 SWEEP_CRON = "*/5 * * * *"
 
-#: The queue name, so a later outbox worker can be given its own.
+#: The queue name, so the senders below run apart from the housekeeping.
 SWEEP_QUEUE = "housekeeping"
+
+#: Reminders and the no-reply ladder. Their own queue, so a slow provider never delays
+#: the sweep that releases expired holds.
+OUTBOUND_QUEUE = "outbound"
 
 
 def jobs_conninfo(settings: Settings, *, admin: bool) -> str:
@@ -173,6 +176,22 @@ def register(app: App) -> App:
             attendance_flagged=report.attendance_flagged,
         )
 
+    @app.periodic(cron=SWEEP_CRON, queue=OUTBOUND_QUEUE)
+    @app.task(name="outbound.send", queue=OUTBOUND_QUEUE)
+    async def send(timestamp: int) -> None:
+        # Imported here: the senders pull in the channel layer, which the housekeeping
+        # sweep and `schema` never need.
+        from src.workers import outbound
+
+        report = await outbound.run_once(get_settings())
+        log.info(
+            "jobs.outbound",
+            scheduled_for=dt.datetime.fromtimestamp(timestamp, dt.UTC).isoformat(),
+            reminders_sent=report.reminders_sent,
+            fallbacks=report.fallbacks,
+            escalated=report.escalated,
+        )
+
     return app
 
 
@@ -188,8 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=1,
-        help="How many jobs to run at once. One is right while the only job is a sweep.",
+        default=2,
+        help="How many jobs to run at once. Two lets a slow send run beside the sweep.",
     )
     args = parser.parse_args(argv)
 
@@ -203,10 +222,10 @@ def main(argv: list[str] | None = None) -> int:
 
     app = register(build_app(settings))
     print(
-        f"Worker starting. The sweep runs on '{SWEEP_CRON}' "
-        f"(queue '{SWEEP_QUEUE}'). Ctrl+C to stop."
+        f"Worker starting. The sweep and the outbound messages run on '{SWEEP_CRON}' "
+        f"(queues '{SWEEP_QUEUE}' and '{OUTBOUND_QUEUE}'). Ctrl+C to stop."
     )
-    app.run_worker(queues=[SWEEP_QUEUE], concurrency=args.concurrency)
+    app.run_worker(queues=[SWEEP_QUEUE, OUTBOUND_QUEUE], concurrency=args.concurrency)
     return 0
 
 

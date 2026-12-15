@@ -11,11 +11,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl \
  && rm -rf /var/lib/apt/lists/*
 
-# The package build needs the source tree. The "seed" extra adds Faker, which is
+# The package build needs the source tree. "scheduling" is the holiday calendar and the
+# background worker; "mapping" is openpyxl for imports and report downloads plus the
+# openai client the generator, the judge and the speech adapters use; "seed" is Faker,
 # imported only when synthetic data is seeded (APP_ENV local or ci).
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install ".[seed]"
+RUN pip install ".[scheduling,mapping,seed]"
 
 COPY alembic.ini main.py ./
 COPY migrations ./migrations

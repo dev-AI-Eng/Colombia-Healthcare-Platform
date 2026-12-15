@@ -238,6 +238,15 @@ class Appointment(Base):
     preferred_channel: Mapped[str | None] = mapped_column(String(30))
     reminder_48h_sent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     reminder_24h_sent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # M4's no-reply ladder (`workers.no_response`). When the last reminder went out, when the
+    # patient last wrote while this appointment was upcoming, and when the SMS or email
+    # fallback went out. A reply after the reminder stops the ladder; silence moves it on.
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    patient_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fallback_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the conversation asked "do you want to cancel?" and has not been answered: the trace
+    # that lets the next reply be read as yes or no. Cleared on any answer, ignored after ten minutes.
+    cancel_asked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # M4, ADR-14: when the consultation actually happened, as against when it
     # was booked. Recorded only when staff or the doctor press Check-in, Start
     # or End -- Rev3 is explicit that "the system cannot detect on its own when
@@ -271,6 +280,8 @@ class EscalationReason(StrEnum):
     CLINICAL_CONCERN = "clinical_concern"
     EVALUATOR_EXHAUSTED = "evaluator_exhausted"
     PATIENT_ASKED_FOR_A_HUMAN = "patient_asked_for_a_human"
+    #: The patient answered neither the reminder nor its SMS or email fallback (M4).
+    NO_RESPONSE = "no_response"
 
 
 class EscalationStatus(StrEnum):
@@ -308,6 +319,15 @@ class Escalation(Base):
             postgresql_where=text(
                 "reason = 'attendance_unrecorded' AND appointment_id IS NOT NULL"
             ),
+        ),
+        # The same rule for the no-reply ladder: one case per appointment, decided by the
+        # database, so two workers climbing at once raise one case and not two.
+        Index(
+            "uq_escalations_no_response_per_appointment",
+            "clinic_id",
+            "appointment_id",
+            unique=True,
+            postgresql_where=text("reason = 'no_response' AND appointment_id IS NOT NULL"),
         ),
         {"schema": "app"},
     )
@@ -349,6 +369,19 @@ class AppointmentEventKind(StrEnum):
     STARTED = "started"
     COMPLETED = "completed"
     NO_SHOW = "no_show"
+
+
+class CancelledBy(StrEnum):
+    """On whose side a cancellation came from (the client's doctor report).
+
+    Not the same as `actor`, which is who pressed the button: a receptionist
+    cancelling because the doctor is ill is actor `staff` and cancelled by
+    `doctor`. A patient cancelling through the agent is `patient` on both.
+    """
+
+    PATIENT = "patient"
+    DOCTOR = "doctor"
+    CLINIC = "clinic"
 
 
 class AppointmentEvent(Base):
@@ -395,6 +428,12 @@ class AppointmentEvent(Base):
     # The clinic's own reason code where there is one, so the funnel can break
     # cancellations down without re-reading the appointment.
     reason: Mapped[str | None] = mapped_column(String(200))
+    # Cancellations only: patient, doctor or clinic. Null on every other kind, and on a
+    # staff cancellation that did not say, which the doctor report shows as "not stated"
+    # rather than guessing a side.
+    cancelled_by: Mapped[CancelledBy | None] = mapped_column(
+        string_enum(CancelledBy, "cancelled_by_valid")
+    )
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

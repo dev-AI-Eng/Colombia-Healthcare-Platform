@@ -57,3 +57,31 @@ class FakeProvider:
 
     def fetch_media(self, media_id: str) -> tuple[bytes, str]:
         return self.media[media_id]
+
+
+class TextSender(Protocol):
+    """SMS or email: plain text to one address, nothing read back (M4's fallback).
+
+    Smaller than `Provider` on purpose. The no-reply ladder only ever sends one short
+    approved text, and neither fallback channel is read for replies: the text points
+    the patient back to WhatsApp or the clinic's phone.
+    """
+
+    def send_text(self, *, to: str, text: str) -> str:
+        """Send it and return the provider's message id. Raises on failure."""
+        ...
+
+
+@dataclass
+class FakeTextSender:
+    """Records what would have been sent. Never touches the network."""
+
+    sent: list[tuple[str, str]] = field(default_factory=list)
+    #: Set to make every send raise, as a provider outage would.
+    failing: bool = False
+
+    def send_text(self, *, to: str, text: str) -> str:
+        if self.failing:
+            raise ConnectionError("fake sender is down")
+        self.sent.append((to, text))
+        return f"fake-text-{len(self.sent)}"

@@ -18,6 +18,8 @@ import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
+from src.scheduling.models import CancelledBy
+
 #: An idempotency key is a caller's own identifier for one intent. A retried
 #: request carrying the same key returns the original appointment instead of
 #: writing a second one, which is what makes a dropped connection safe.
@@ -108,4 +110,12 @@ class CancelIn(BaseModel):
         default=None,
         max_length=200,
         description="Why it was cancelled. Shown to staff and counted in reporting.",
+    )
+    cancelled_by: CancelledBy | None = Field(
+        default=None,
+        description=(
+            "On whose side it came from: patient, doctor or clinic. Counted in the doctor "
+            "report; left out, it is shown as not stated. A patient cancelling their own "
+            "appointment is always `patient`."
+        ),
     )

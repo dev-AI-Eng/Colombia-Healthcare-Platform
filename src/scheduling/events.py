@@ -32,7 +32,12 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.scheduling.models import Appointment, AppointmentEvent, AppointmentEventKind
+from src.scheduling.models import (
+    Appointment,
+    AppointmentEvent,
+    AppointmentEventKind,
+    CancelledBy,
+)
 
 #: Who caused an event. A closed set, because a funnel grouped by free-form
 #: text is a funnel nobody can read.
@@ -81,6 +86,7 @@ async def record_event(
     channel: str,
     reason: str | None = None,
     occurred_at: dt.datetime | None = None,
+    cancelled_by: CancelledBy | None = None,
 ) -> AppointmentEvent:
     """Record one event, in the caller's transaction.
 
@@ -108,6 +114,7 @@ async def record_event(
         actor=actor,
         channel=channel,
         reason=reason,
+        cancelled_by=cancelled_by,
     )
     if occurred_at is not None:
         # Only set when the caller knows better than the server clock, which

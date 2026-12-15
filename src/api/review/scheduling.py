@@ -61,6 +61,7 @@ from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
     AppointmentType,
+    CancelledBy,
     EscalationStatus,
 )
 
@@ -373,6 +374,9 @@ async def cancel_appointment(
         clinic_id=scope.clinic_id,
         appointment_id=appointment_id,
         reason=body.reason,
+        # A patient cancelling their own appointment is the patient's side, whatever the
+        # body says; staff say which side, or leave it unstated.
+        cancelled_by=CancelledBy.PATIENT if caller_patient_id is not None else body.cancelled_by,
     )
     if not changed:
         # Either no such appointment in this clinic, or it is already in a

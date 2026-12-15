@@ -70,11 +70,26 @@ OFFER_CANCEL: Final = "Cancelar la cita"
 
 OFFER_FOOTER: Final = "Responda con el número de la opción que prefiera."
 
-#: The client's closing message once both rounds of dates are turned down.
+#: The client's closing message once both rounds of dates are turned down. It says the
+#: current appointment stays (9 December): "no more appointments available" alone reads as if
+#: it had been cancelled.
 NO_MORE_OFFERS: Final = (
     "No hay más citas disponibles por este medio. "
+    "Su cita actual se mantiene el {date} a las {time}. "
     "Si desea una cita, por favor comuníquese con la clínica."
 )
+
+#: Asked before any cancellation (9 December): one number or one tap cancels, and the agent
+#: cannot book a new appointment afterwards. "1" and "2" here are read against this question
+#: (`classify.cancel_answer`), ahead of any other meaning those digits have.
+CANCEL_CONFIRM: Final = (
+    "¿Desea cancelar su cita del {date} a las {time}?\n"
+    "Responda con el número de su opción:\n"
+    "1 - Sí, cancelar mi cita.\n"
+    "2 - No, mantener mi cita."
+)
+
+CANCEL_KEPT: Final = "Su cita se mantiene para el {date} a las {time}."
 
 #: The reminder, written from the client's reference of 9 December. Three numbered answers,
 #: read against the last message we sent (`classify.reminder_option`), so a tap on a button
@@ -104,6 +119,23 @@ REMINDER_MINIMAL: Final = (
 )
 
 REMINDER_DETAIL_SETTING: Final = "reminder_detail"
+
+#: The no-reply fallback (M4): sent by SMS or email when the WhatsApp reminder had no answer.
+#: Neither channel is read for replies, so it sends the patient back to WhatsApp or the
+#: clinic's phone. Always the minimal detail, whatever the clinic's setting: a text message
+#: or an inbox is read by whoever holds the phone or the account.
+FALLBACK_REMINDER: Final = (
+    "{clinic}: le recordamos su cita el {date} a las {time}. "
+    "Para confirmarla o cambiarla, responda a nuestro mensaje de WhatsApp "
+    "o llame a la clínica al {clinic_phone}."
+)
+
+#: The emergency-contact notice (M4). Nothing about the patient, the appointment or their
+#: health: only who is writing and a number to call. Sent only where the patient's
+#: authorization covers it.
+EMERGENCY_CONTACT_NOTICE: Final = (
+    "Le escribimos de {clinic}. Por favor comuníquese con la clínica al {clinic_phone}."
+)
 
 #: ADR-23's exhaustion path. Carries no appointment facts at all, so it passes
 #: the provenance stage whatever the state of `verified_facts` -- which is the
@@ -178,6 +210,7 @@ KINDS: Final[dict[str, MessageKind]] = {
     CANCELLED: MessageKind.CANCELLATION,
     REMINDER: MessageKind.REMINDER,
     REMINDER_MINIMAL: MessageKind.REMINDER,
+    FALLBACK_REMINDER: MessageKind.REMINDER,
     OFFER_INTRO: MessageKind.SLOT_OFFER,
 }
 

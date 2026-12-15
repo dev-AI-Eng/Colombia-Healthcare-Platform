@@ -23,21 +23,25 @@ exist at all — see `review/__init__.py`.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, model_validator
 
 from src.api.dependencies import ClinicScopeDep, SessionDep
+from src.api.review import exports
 from src.api.review.auth import RoleDep
 from src.api.review.live import TOPIC_APPOINTMENTS, notify
+from src.api.review.masking import mask_email, mask_tail
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
 from src.scheduling import attendance, reporting
 from src.scheduling.attendance import Refusal, Step
+from src.scheduling.models import CancelledBy
 from src.scheduling.reporting import FORMULAS, MIN_GROUP_SIZE, ReportFilter
 
 router = APIRouter()
@@ -92,6 +96,8 @@ class RangeIn(BaseModel):
     end_date: dt.date = Field(default_factory=lambda: dt.datetime.now(tz=BOGOTA).date())
     doctor_id: uuid.UUID | None = None
     location_id: uuid.UUID | None = None
+    #: The doctor's specialty as the clinic writes it ("Pediatría").
+    specialty: str | None = Field(default=None, max_length=100)
 
     @model_validator(mode="after")
     def _ordered(self) -> RangeIn:
@@ -222,6 +228,7 @@ def _to_filter(clinic_id: uuid.UUID, body: RangeIn) -> ReportFilter:
         end_date=body.end_date,
         doctor_id=body.doctor_id,
         location_id=body.location_id,
+        specialty=body.specialty,
     )
 
 
@@ -421,3 +428,438 @@ async def report_follow_up(
         )
         for row in rows
     ]
+
+
+# ------------------------------------------------- drill-down, doctors, ROI
+
+Figure = Literal[
+    "scheduled", "offered", "confirmed", "rescheduled", "cancelled", "no_show", "completed"
+]
+
+
+class DetailIn(RangeIn):
+    figure: Figure = "scheduled"
+    limit: int = Field(default=100, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+class DetailOut(BaseModel):
+    """One line behind a summary figure, masked exactly as /review/patients is.
+
+    The name is shown; the document, phone and email are masked (ADR-13). Full
+    identifiers leave only through M5's controlled export.
+    """
+
+    appointment_id: uuid.UUID
+    starts_at: dt.datetime
+    status: str
+    doctor_name: str
+    #: None when the patient has been deleted since: the line stays, the person does not.
+    patient_id: uuid.UUID | None
+    patient_name: str | None
+    document_type: str | None
+    document_number_masked: str | None
+    phone_masked: str | None
+    email_masked: str | None
+    event: str | None
+    occurred_at: dt.datetime | None
+    actor: str | None
+    channel: str | None
+    reason: str | None
+    cancelled_by: str | None
+
+
+class DetailPageOut(BaseModel):
+    figure: str
+    #: Every row behind the figure, so the screen can show "12 of 12".
+    total: int
+    rows: list[DetailOut]
+
+
+class DoctorOut(BaseModel):
+    doctor_id: uuid.UUID
+    doctor_name: str
+    specialty: str
+    scheduled: int
+    completed: int
+    no_show: int
+    cancelled: int
+    #: patient, doctor, clinic and unstated.
+    cancelled_by: dict[str, int]
+    days_scheduled: int
+    days_worked: int
+
+
+class DoctorReportOut(BaseModel):
+    rows: list[DoctorOut]
+    formulas: dict[str, str]
+
+
+class RoiIn(RangeIn):
+    consultation_price: float = Field(ge=0, description="Average price of a consultation, COP.")
+    monthly_cost: float = Field(ge=0, description="What the platform costs a month, COP.")
+    baseline_no_show_pct: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="The clinic's no-show rate before the platform. Left out, none is avoided.",
+    )
+
+
+class RoiOut(BaseModel):
+    days: int
+    consultation_price: float
+    monthly_cost: float
+    baseline_no_show_pct: float | None
+    rescheduled_by_agent: int
+    confirmed_by_agent: int
+    attended_or_missed: int
+    no_shows: int
+    no_shows_avoided: float
+    value: float
+    cost: float
+    roi_pct: float | None
+    formulas: dict[str, str]
+
+
+def _detail_out(row: reporting.DetailRow) -> DetailOut:
+    patient = row.patient
+    return DetailOut(
+        appointment_id=row.appointment_id,
+        starts_at=row.starts_at,
+        status=row.status,
+        doctor_name=row.doctor_name,
+        patient_id=patient.id if patient else None,
+        patient_name=f"{patient.given_names} {patient.family_names}".strip() if patient else None,
+        document_type=patient.document_type if patient else None,
+        document_number_masked=mask_tail(patient.document_number) if patient else None,
+        phone_masked=mask_tail(patient.phone_e164) if patient else None,
+        email_masked=mask_email(patient.email) if patient else None,
+        event=row.event,
+        occurred_at=row.occurred_at,
+        actor=row.actor,
+        channel=row.channel,
+        reason=row.reason,
+        cancelled_by=row.cancelled_by,
+    )
+
+
+def _doctor_out(row: reporting.DoctorRow) -> DoctorOut:
+    return DoctorOut(
+        doctor_id=row.doctor_id,
+        doctor_name=row.doctor_name,
+        specialty=row.specialty,
+        scheduled=row.scheduled,
+        completed=row.completed,
+        no_show=row.no_show,
+        cancelled=row.cancelled,
+        cancelled_by=row.cancelled_by,
+        days_scheduled=row.days_scheduled,
+        days_worked=row.days_worked,
+    )
+
+
+@router.get(
+    "/reports/appointments",
+    response_model=DetailPageOut,
+    summary="The appointments behind one summary figure, masked",
+)
+async def report_detail(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    filters: Annotated[DetailIn, Query()],
+) -> DetailPageOut:
+    """Drill into a figure of the summary: one line per event it counted.
+
+    `total` equals the figure on the summary for the same filters, because both
+    are counted by the same query narrowing.
+    """
+    await _audit_report(session, clinic_id=scope.clinic_id, view="appointments", filters=filters)
+    rows, total = await reporting.detail(
+        session,
+        _to_filter(scope.clinic_id, filters),
+        figure=filters.figure,
+        limit=filters.limit,
+        offset=filters.offset,
+    )
+    return DetailPageOut(figure=filters.figure, total=total, rows=[_detail_out(r) for r in rows])
+
+
+@router.get(
+    "/reports/doctors",
+    response_model=DoctorReportOut,
+    summary="Per doctor: scheduled, attended, no-shows, who cancelled, days worked",
+)
+async def report_doctors(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    filters: Annotated[RangeIn, Query()],
+) -> DoctorReportOut:
+    await _audit_report(session, clinic_id=scope.clinic_id, view="doctors", filters=filters)
+    rows = await reporting.doctors(session, _to_filter(scope.clinic_id, filters))
+    return DoctorReportOut(
+        rows=[_doctor_out(row) for row in rows], formulas=dict(reporting.DOCTOR_FORMULAS)
+    )
+
+
+@router.get(
+    "/reports/roi",
+    response_model=RoiOut,
+    summary="What the agent's work is worth against what the platform costs",
+)
+async def report_roi(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    filters: Annotated[RoiIn, Query()],
+) -> RoiOut:
+    """The ROI calculator. The clinic gives its prices; every component is returned."""
+    await _audit_report(session, clinic_id=scope.clinic_id, view="roi", filters=filters)
+    result = await reporting.roi(
+        session,
+        _to_filter(scope.clinic_id, filters),
+        consultation_price=filters.consultation_price,
+        monthly_cost=filters.monthly_cost,
+        baseline_no_show_pct=filters.baseline_no_show_pct,
+    )
+    return RoiOut(**dataclasses.asdict(result), formulas=dict(reporting.ROI_FORMULAS))
+
+
+# --------------------------------------------------------------- downloads
+
+#: Spanish labels for what the files print. A manager reads the file, not the API.
+_FIGURE_ES: dict[str, str] = {
+    "scheduled": "Agendadas",
+    "offered": "Ofrecidas",
+    "confirmed": "Confirmadas",
+    "rescheduled": "Reprogramadas",
+    "cancelled": "Canceladas",
+    "no_show": "No asistió",
+    "completed": "Completadas",
+}
+_PCT_ES: dict[str, str] = {
+    "confirmation_pct": "Confirmación %",
+    "cancellation_pct": "Cancelación %",
+    "no_show_pct": "Inasistencia %",
+    "compliance_pct": "Cumplimiento %",
+}
+_SIDE_ES: dict[str, str] = {
+    "patient": "paciente",
+    "doctor": "médico",
+    "clinic": "clínica",
+    reporting.UNSTATED: "sin indicar",
+}
+
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+class SummaryExportIn(RangeIn):
+    format: Literal["xlsx", "pdf"] = "xlsx"
+
+
+class DetailExportIn(RangeIn):
+    figure: Figure = "scheduled"
+    format: Literal["xlsx", "csv"] = "xlsx"
+
+
+def _head(*labels: str) -> list[exports.Cell]:
+    """A header row, typed as a row of cells so it concatenates with data rows."""
+    return list(labels)
+
+
+def _local(moment: dt.datetime | None) -> str | None:
+    return None if moment is None else moment.astimezone(BOGOTA).strftime("%Y-%m-%d %H:%M")
+
+
+def _filters_line(filters: RangeIn) -> str:
+    narrowed = [
+        f"{label}: {value}"
+        for label, value in (
+            ("médico", filters.doctor_id),
+            ("sede", filters.location_id),
+            ("especialidad", filters.specialty),
+        )
+        if value is not None
+    ]
+    return f"Del {filters.start_date} al {filters.end_date}" + (
+        f" ({', '.join(narrowed)})" if narrowed else ""
+    )
+
+
+def _download(content: bytes, *, media_type: str, name: str) -> Response:
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@router.get(
+    "/reports/summary/export",
+    summary="Download the summary, the doctor report and punctuality as Excel or PDF",
+    response_class=Response,
+)
+async def export_summary(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    filters: Annotated[SummaryExportIn, Query()],
+) -> Response:
+    """The summary panel as a file, with every formula printed beside its figure."""
+    await _audit_report(
+        session, clinic_id=scope.clinic_id, view=f"summary.{filters.format}", filters=filters
+    )
+    narrowed = _to_filter(scope.clinic_id, filters)
+    report = await reporting.summary(session, narrowed)
+    doctors = await reporting.doctors(session, narrowed)
+    punctual = await reporting.punctuality(session, narrowed)
+
+    funnel = dataclasses.asdict(report.funnel)
+    counts: list[list[exports.Cell]] = [_head("Cifra", "Cantidad")] + [
+        [_FIGURE_ES[key], funnel[key]] for key in _FIGURE_ES
+    ]
+    rates: list[list[exports.Cell]] = [_head("Indicador", "Valor", "Fórmula")] + [
+        [_PCT_ES[key], value, FORMULAS[key]] for key, value in report.percentages.items()
+    ]
+    cancellations: list[list[exports.Cell]] = [_head("Motivo", "Quién", "Cantidad")] + [
+        [c.reason, c.actor, c.count] for c in report.cancellations
+    ]
+    sides = [*(member.value for member in CancelledBy), reporting.UNSTATED]
+    doctor_rows: list[list[exports.Cell]] = [
+        _head(
+            "Médico",
+            "Especialidad",
+            "Agendadas",
+            "Completadas",
+            "No asistió",
+            *(f"Canceladas por {_SIDE_ES[side]}" for side in sides),
+            "Días agendados",
+            "Días trabajados",
+        )
+    ] + [
+        [
+            d.doctor_name,
+            d.specialty,
+            d.scheduled,
+            d.completed,
+            d.no_show,
+            *(d.cancelled_by[side] for side in sides),
+            d.days_scheduled,
+            d.days_worked,
+        ]
+        for d in doctors
+    ]
+    punctuality_rows: list[list[exports.Cell]] = [
+        _head(
+            "Médico",
+            "Citas",
+            "Inicio registrado %",
+            "Retraso medio (min)",
+            "Sobretiempo medio (min)",
+        )
+    ] + [
+        [
+            p.doctor_name,
+            p.total,
+            p.start_coverage_pct,
+            p.mean_start_delay_minutes,
+            p.mean_overrun_minutes,
+        ]
+        for p in punctual
+    ]
+    stem = f"resumen_{filters.start_date}_{filters.end_date}"
+
+    if filters.format == "xlsx":
+        header: list[list[exports.Cell]] = [["Resumen de citas"], [_filters_line(filters)], []]
+        content = exports.to_xlsx(
+            {
+                "Resumen": header + counts + [[]] + rates + [[]] + cancellations,
+                "Médicos": doctor_rows
+                + [[]]
+                + [[key, text] for key, text in reporting.DOCTOR_FORMULAS.items()],
+                "Puntualidad": punctuality_rows,
+            }
+        )
+        return _download(content, media_type=_XLSX, name=f"{stem}.xlsx")
+
+    def table(title: str, rows: list[list[exports.Cell]]) -> list[tuple[str, bool]]:
+        printed = [(title, True)]
+        printed += [
+            (" | ".join("" if v is None else str(v) for v in row), i == 0)
+            for i, row in enumerate(rows)
+        ]
+        return [*printed, ("", False)]
+
+    lines = [("Resumen de citas", True), (_filters_line(filters), False), ("", False)]
+    lines += table("Embudo", counts) + table("Indicadores", rates)
+    lines += table("Cancelaciones por motivo", cancellations)
+    lines += table("Médicos", doctor_rows)
+    lines += [(f"{key}: {text}", False) for key, text in reporting.DOCTOR_FORMULAS.items()]
+    lines += [("", False), *table("Puntualidad", punctuality_rows)]
+    return _download(exports.to_pdf(lines), media_type="application/pdf", name=f"{stem}.pdf")
+
+
+@router.get(
+    "/reports/appointments/export",
+    summary="Download the appointments behind one figure as Excel or CSV, masked",
+    response_class=Response,
+)
+async def export_detail(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    filters: Annotated[DetailExportIn, Query()],
+) -> Response:
+    """Every row behind a figure, masked as the screen is, with text cells neutralised."""
+    await _audit_report(
+        session,
+        clinic_id=scope.clinic_id,
+        view=f"appointments.{filters.format}",
+        filters=filters,
+    )
+    rows, _ = await reporting.detail(
+        session, _to_filter(scope.clinic_id, filters), figure=filters.figure, limit=None
+    )
+    table: list[list[exports.Cell]] = [
+        _head(
+            "Cita",
+            "Fecha y hora",
+            "Estado",
+            "Médico",
+            "Paciente",
+            "Tipo doc.",
+            "Documento",
+            "Teléfono",
+            "Correo",
+            "Evento",
+            "Cuándo",
+            "Quién",
+            "Canal",
+            "Motivo",
+            "Cancelada por",
+        )
+    ]
+    for row in rows:
+        out = _detail_out(row)
+        table.append(
+            [
+                str(out.appointment_id),
+                _local(out.starts_at),
+                out.status,
+                out.doctor_name,
+                out.patient_name,
+                out.document_type,
+                out.document_number_masked,
+                out.phone_masked,
+                out.email_masked,
+                _FIGURE_ES.get(out.event or "", out.event),
+                _local(out.occurred_at),
+                out.actor,
+                out.channel,
+                out.reason,
+                _SIDE_ES.get(out.cancelled_by or "", out.cancelled_by),
+            ]
+        )
+    stem = f"citas_{filters.figure}_{filters.start_date}_{filters.end_date}"
+    if filters.format == "csv":
+        return _download(exports.to_csv(table), media_type="text/csv", name=f"{stem}.csv")
+    return _download(
+        exports.to_xlsx({_FIGURE_ES[filters.figure]: table}), media_type=_XLSX, name=f"{stem}.xlsx"
+    )

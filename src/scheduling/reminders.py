@@ -251,8 +251,12 @@ async def mark_sent(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
     kind: ReminderKind,
+    now: dt.datetime | None = None,
 ) -> bool:
     """Record that this reminder went out. Returns False if nothing matched.
+
+    `now` is when it went out, which starts the no-reply ladder's clock
+    (`workers.no_response`). Left out, the flag is set and no clock starts.
 
     Called by a dispatcher once the message is genuinely away, never before:
     the flag's whole job is to stop a second message, so setting it ahead of a
@@ -274,6 +278,8 @@ async def mark_sent(
         row.reminder_48h_sent = True
     else:
         row.reminder_24h_sent = True
+    if now is not None:
+        row.reminded_at = now
 
     await record_accesses(
         session,
@@ -288,6 +294,41 @@ async def mark_sent(
     )
     await session.flush()
     return True
+
+
+async def record_reply(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID, now: dt.datetime
+) -> int:
+    """Note that the patient wrote, against each of their upcoming appointments.
+
+    Any message counts, not only an answer to the reminder: a patient who wrote back
+    has been reached, and sending them the SMS fallback as well would be a second
+    channel for someone already talking on the first. Returns how many appointments
+    were marked; each is an audited update (rule 8).
+    """
+    rows = (
+        await session.scalars(
+            select(Appointment).where(
+                Appointment.clinic_id == clinic_id,
+                Appointment.patient_id == patient_id,
+                Appointment.status.in_(REMINDABLE),
+                func.lower(Appointment.during) > now,
+            )
+        )
+    ).all()
+    for row in rows:
+        row.patient_replied_at = now
+    if rows:
+        await record_accesses(
+            session,
+            AccessAction.UPDATE,
+            [
+                Access(resource="appointments", resource_id=str(row.id), patient_id=patient_id)
+                for row in rows
+            ],
+        )
+        await session.flush()
+    return len(rows)
 
 
 async def flag_unrecorded_attendance(
@@ -424,5 +465,6 @@ __all__ = [
     "ReminderKind",
     "flag_unrecorded_attendance",
     "mark_sent",
+    "record_reply",
     "reminders_due",
 ]

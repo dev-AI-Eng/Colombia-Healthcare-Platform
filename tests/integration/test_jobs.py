@@ -69,29 +69,27 @@ async def test_no_procrastinate_table_lands_in_the_application_schemas(
     assert strays == [], strays
 
 
-def test_the_sweep_is_registered_as_a_periodic_task(settings: Settings) -> None:
-    """The schedule is the deliverable; a task nobody scheduled runs never."""
+def test_the_sweep_and_the_senders_are_registered_as_periodic_tasks(settings: Settings) -> None:
+    """The schedule is the deliverable; a task nobody scheduled runs never. Since M4 the
+    reminders and the no-reply ladder are scheduled too, on their own queue."""
     app = jobs.register(jobs.build_app(settings))
 
-    assert "housekeeping.sweep" in app.tasks
-
-    periodic = app.periodic_registry.periodic_tasks
-    assert len(periodic) == 1, periodic
-    (registered,) = periodic.values()
-    assert registered.task.name == "housekeeping.sweep"
-    # The cron the module documents, not whatever was last typed.
-    assert str(registered.cron) == jobs.SWEEP_CRON
+    periodic = {p.task.name: p for p in app.periodic_registry.periodic_tasks.values()}
+    assert set(periodic) == {"housekeeping.sweep", "outbound.send"}, periodic
+    assert periodic["housekeeping.sweep"].task.queue == jobs.SWEEP_QUEUE
+    assert periodic["outbound.send"].task.queue == jobs.OUTBOUND_QUEUE
+    for registered in periodic.values():
+        # The cron the module documents, not whatever was last typed.
+        assert str(registered.cron) == jobs.SWEEP_CRON
 
 
 def test_the_cron_fires_every_five_minutes(settings: Settings) -> None:
     """Read back from the parsed schedule rather than trusting the string."""
     app = jobs.register(jobs.build_app(settings))
-    (registered,) = app.periodic_registry.periodic_tasks.values()
-
     at = dt.datetime(2026, 10, 10, 9, 0, tzinfo=dt.UTC).timestamp()
-    nxt = registered.croniter.get_next(start_time=at)
 
-    assert nxt - at == 5 * 60
+    for registered in app.periodic_registry.periodic_tasks.values():
+        assert registered.croniter.get_next(start_time=at) - at == 5 * 60
 
 
 async def test_the_task_body_runs_the_same_sweeps_as_the_command(
@@ -136,10 +134,28 @@ def test_the_worker_watches_the_queue_the_sweep_is_on(
     assert jobs.main(["worker"]) == 0
 
     app = jobs.register(jobs.build_app(settings))
-    (registered,) = app.periodic_registry.periodic_tasks.values()
-    task_queue = registered.task.queue
+    task_queues = {p.task.queue for p in app.periodic_registry.periodic_tasks.values()}
 
-    assert asked["queues"] == [task_queue], (
-        f"the worker listens on {asked['queues']} but the sweep is queued on "
-        f"{task_queue!r}, so nothing would ever run it"
+    assert set(asked["queues"]) == task_queues, (  # type: ignore[call-overload]
+        f"the worker listens on {asked['queues']} but the tasks are queued on "
+        f"{task_queues!r}, so some would never run"
     )
+
+
+async def test_the_sending_task_runs_the_same_pass_as_the_command(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`python -m src.workers.outbound` and the worker call one function."""
+    from src.workers import outbound
+
+    calls: list[Settings] = []
+
+    async def record(s: Settings, **kwargs: object) -> outbound.OutboundReport:
+        calls.append(s)
+        return outbound.OutboundReport()
+
+    monkeypatch.setattr(outbound, "run_once", record)
+    app = jobs.register(jobs.build_app(settings))
+    await app.tasks["outbound.send"](timestamp=int(dt.datetime.now(dt.UTC).timestamp()))
+
+    assert len(calls) == 1

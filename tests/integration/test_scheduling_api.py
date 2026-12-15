@@ -575,3 +575,34 @@ async def test_one_clinic_cannot_resolve_another_clinics_escalation(
     response = scoped.post(f"/review/escalations/{row.id}/resolve")
 
     assert response.status_code == 404, response.text
+
+
+async def test_open_cases_list_the_soonest_upcoming_appointment_first(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    """The client's adjustment of 9 December: a patient with an appointment tomorrow shows before
+    one next month, and cases about no appointment or a past one follow, newest first."""
+    client, graph = scoped
+    far, near = appointment(graph, at(25, 9, 0)), appointment(graph, at(20, 9, 0))
+    session.add_all([far, near])
+    await session.flush()
+    for label, link in (("lejana", far.id), ("sin cita", None), ("cercana", near.id)):
+        session.add(
+            Escalation(
+                clinic_id=graph.clinic_id,
+                patient_id=graph.patient_id,
+                appointment_id=link,
+                reason=EscalationReason.NO_ACCEPTABLE_SLOT,
+                status=EscalationStatus.OPEN,
+                detail_es=label,
+                context={},
+            )
+        )
+        await session.flush()
+    await session.commit()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+
+    body = client.get("/review/escalations").json()
+
+    assert [row["detail_es"] for row in body["items"]] == ["cercana", "lejana", "sin cita"]

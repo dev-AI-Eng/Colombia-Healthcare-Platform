@@ -58,6 +58,7 @@ from src.scheduling.models import (
     AppointmentType,
     AvailabilityException,
     AvailabilityRule,
+    CancelledBy,
 )
 
 #: The SQLSTATEs that mean "another transaction took this time".
@@ -851,8 +852,12 @@ async def cancel(
     reason: str | None = None,
     actor: str = ACTOR_STAFF,
     channel: str = CHANNEL_STAFF_WEB,
+    cancelled_by: CancelledBy | None = None,
 ) -> bool:
     """Cancel a booking, freeing the doctor's time.
+
+    `cancelled_by` is the side the cancellation came from. A patient acting for
+    themselves is that side by definition; staff say which, or leave it unstated.
 
     The row stays. `cancelled` is outside the exclusion constraint's active
     statuses, so the time is immediately bookable again, while the patient's
@@ -882,6 +887,7 @@ async def cancel(
         actor=actor,
         channel=channel,
         reason=reason,
+        cancelled_by=CancelledBy.PATIENT if actor == ACTOR_PATIENT else cancelled_by,
     )
     await record_access(
         session,

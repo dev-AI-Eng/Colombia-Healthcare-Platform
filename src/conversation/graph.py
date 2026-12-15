@@ -73,6 +73,7 @@ from src.conversation.appointment_facts import (  # noqa: F401  (re-exported: te
 )
 from src.conversation.classify import (
     OfferOption,
+    cancel_answer,
     chosen_slot,
     classify_intent,
     declines_offer,
@@ -335,14 +336,41 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
 
     offers = await _offers(state, deps, appointment) if appointment else []
     rounds = await _rounds(state, deps, appointment) if appointment else []
+
+    # A question about cancelling is open: this reply answers it, and nothing else. "1" and "2"
+    # are yes and no here, ahead of the dates of an open offer and the options of a reminder,
+    # because the last thing the patient read was the question.
+    pending_cancel = (
+        appointment is not None
+        and appointment.cancel_asked_at is not None
+        and state["now"] - appointment.cancel_asked_at <= CANCEL_QUESTION_WINDOW
+    )
+    confirmed_cancel = False
+    if pending_cancel and appointment is not None:
+        answer = cancel_answer(state["inbound_text"])
+        appointment.cancel_asked_at = None
+        await deps.session.flush()
+        if answer is False:
+            facts.set(**_appointment_time(appointment))
+            return {
+                "stop": Stop.CANCEL_KEPT,
+                "appointment_id": appointment.id,
+                "verified_facts": facts.build(),
+            }
+        if answer is True:
+            confirmed_cancel = True
+            intent = Intent.CANCEL
+        else:
+            # Neither yes nor no: nothing is cancelled and the patient is asked to try again.
+            intent = Intent.UNCLEAR
     #: How many dates the open offer showed, which is what numbers its two options.
     shown = len(offers) or (len(rounds[-1].offered_dates) if rounds else 0)
     option = (
         offer_option(state["inbound_text"], shown)
-        if appointment is not None and (offers or rounds)
+        if appointment is not None and (offers or rounds) and not pending_cancel
         else None
     )
-    if appointment is not None and (offers or rounds):
+    if appointment is not None and (offers or rounds) and not pending_cancel:
         if option is OfferOption.OTHER_DATES or declines_offer(state["inbound_text"]):
             # An answer to an open offer that turns every date down, by words or
             # by the "other dates" number: the next round, never a cancellation
@@ -356,6 +384,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             intent = Intent.CANCEL
     elif (
         appointment is not None
+        and not pending_cancel
         and (appointment.reminder_48h_sent or appointment.reminder_24h_sent)
         and (answered := reminder_option(state["inbound_text"])) is not None
     ):
@@ -369,6 +398,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
     if (
         appointment is not None
         and (offers or rounds)
+        and not pending_cancel
         and intent in {Intent.CONFIRM, Intent.UNCLEAR}
     ):
         # An earlier turn offered numbered times. A reply naming one of them
@@ -398,7 +428,11 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             intent = Intent.RESCHEDULE
             again = tuple(rounds[-1].offered_dates) if rounds else ()
 
-    if appointment is not None and offers and intent in {Intent.CONFIRM, Intent.CANCEL}:
+    if (
+        appointment is not None
+        and offers
+        and (intent is Intent.CONFIRM or (intent is Intent.CANCEL and confirmed_cancel))
+    ):
         # The patient answered about the appointment itself, so the times
         # held as alternatives go back now rather than at expiry.
         await booking.release_offers(
@@ -421,6 +455,19 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             if not result.ok:
                 return {"stop": Stop.NO_APPOINTMENT, "verified_facts": facts.build()}
         else:
+            if not confirmed_cancel:
+                # Ask first (9 December): one number or one tap cancels, and the agent cannot
+                # book a new appointment afterwards. The trace is what lets the next reply be
+                # read as the answer; nothing is released or cancelled until it is "yes".
+                appointment.cancel_asked_at = state["now"]
+                await deps.session.flush()
+                facts.set(**_appointment_time(appointment))
+                return {
+                    "intent": Intent.CANCEL,
+                    "stop": Stop.CONFIRM_CANCEL,
+                    "appointment_id": appointment.id,
+                    "verified_facts": facts.build(),
+                }
             result = await tools.cancel_appointment(
                 deps.session,
                 clinic_id=state["clinic_id"],
@@ -450,6 +497,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             await booking.release_offers(
                 deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
             )
+            facts.set(**_appointment_time(appointment))
             return {
                 **acted,
                 "stop": Stop.OFFER_ROUNDS_EXHAUSTED,
@@ -544,6 +592,18 @@ def _offer_months_ahead(config: dict[str, Any]) -> int:
     if not 0 <= value <= tools.OFFER_MONTHS_AHEAD_MAX:
         return tools.OFFER_MONTHS_AHEAD_DEFAULT
     return value
+
+
+#: How long a question about cancelling stays open. A reply after this is a new conversation, not
+#: the answer to something asked so long ago the patient has forgotten it.
+CANCEL_QUESTION_WINDOW: Final = dt.timedelta(minutes=10)
+
+
+def _appointment_time(appointment: Appointment) -> dict[str, Any]:
+    """The appointment's own start and length, for a reply that must say which one it means."""
+    start, end = appointment.during.lower, appointment.during.upper
+    minutes = int((end - start).total_seconds() // 60) if start and end else None
+    return {"appointment_starts_at": start, "appointment_duration_minutes": minutes}
 
 
 async def _location_facts(
@@ -896,6 +956,9 @@ _STOP_REPLIES: Final[dict[Stop, tuple[str, EscalationReason | None]]] = {
     Stop.OPTED_OUT: (T.OPTED_OUT, None),
     # M2's no-acceptable-slot case, which M14's waitlist later builds on.
     Stop.OFFER_ROUNDS_EXHAUSTED: (T.NO_MORE_OFFERS, EscalationReason.NO_ACCEPTABLE_SLOT),
+    # Questions and acknowledgements, not hand-offs: nobody needs to act on either.
+    Stop.CONFIRM_CANCEL: (T.CANCEL_CONFIRM, None),
+    Stop.CANCEL_KEPT: (T.CANCEL_KEPT, None),
 }
 
 _ESCALATION_DETAIL: Final[dict[Stop, str]] = {

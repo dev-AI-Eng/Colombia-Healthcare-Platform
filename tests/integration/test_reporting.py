@@ -14,6 +14,7 @@ worse than no report — it invites a decision it cannot support.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -24,7 +25,7 @@ from src.core.timezones import BOGOTA
 from src.scheduling import attendance, booking, reporting
 from src.scheduling.attendance import Refusal, Step
 from src.scheduling.events import ACTOR_PATIENT, ACTOR_STAFF
-from src.scheduling.models import Appointment, AppointmentStatus
+from src.scheduling.models import Appointment, AppointmentStatus, CancelledBy
 from src.scheduling.reporting import FORMULAS, MIN_GROUP_SIZE, ReportFilter
 from tests.integration.factories import Graph, appointment, at, create_graph
 
@@ -308,3 +309,189 @@ def test_every_step_is_fully_declared() -> None:
     ):
         missing = [step.value for step in Step if step not in table]
         assert not missing, f"{name} is missing {missing}"
+
+
+# ------------------------------------------- specialty, drill-down, doctors, ROI
+
+
+async def _second_doctor(session: AsyncSession, graph: Graph, specialty: str) -> Graph:
+    """Another doctor in the same clinic, sharing everything else."""
+    from dataclasses import replace
+
+    from src.registry.models import Doctor
+
+    doctor = Doctor(clinic_id=graph.clinic_id, full_name="Óscar Ríos", specialty=specialty)
+    session.add(doctor)
+    await session.flush()
+    return replace(graph, doctor_id=doctor.id)
+
+
+async def test_the_specialty_filter_narrows_every_figure(session: AsyncSession) -> None:
+    """Rev3 names three filters: doctor, specialty and site. Specialty was
+    declared and never applied, so every figure ignored it."""
+    graph = await create_graph(session)
+    pediatrics = await _second_doctor(session, graph, "Pediatría")
+    await _booked(session, graph, 3)
+    child = await _booked(session, pediatrics, 5)
+    await booking.cancel(session, clinic_id=graph.clinic_id, appointment_id=child.id)
+
+    narrowed = replace_filter(_filters(graph), specialty="Pediatría")
+    counts = await reporting.funnel(session, narrowed)
+    assert (counts.scheduled, counts.cancelled) == (1, 1)
+    general = await reporting.funnel(
+        session, replace_filter(_filters(graph), specialty="Medicina General")
+    )
+    assert (general.scheduled, general.cancelled) == (1, 0)
+    assert [row.doctor_name for row in await reporting.doctors(session, narrowed)] == ["Óscar Ríos"]
+
+
+def replace_filter(filters: ReportFilter, **changes: object) -> ReportFilter:
+    from dataclasses import replace
+
+    return replace(filters, **changes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("figure", reporting.FIGURES)
+async def test_the_list_behind_a_figure_has_exactly_that_many_rows(
+    session: AsyncSession, figure: str
+) -> None:
+    """Rev3: the detailed list is reached by drilling into any summary figure.
+    Opening "cancelled: 2" must list two lines, not one per appointment: this
+    appointment was cancelled, and its replacement was cancelled again."""
+    graph = await create_graph(session, hours=True)
+    first = await _booked(session, graph, 3)
+    await _booked(session, graph, 7)
+    moved = await booking.reschedule(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=first.id,
+        start=at(5, 11),
+        end=at(5, 11, 20),
+    )
+    assert moved.appointment is not None
+    await booking.cancel(session, clinic_id=graph.clinic_id, appointment_id=moved.appointment.id)
+
+    counts = dataclasses.asdict(await reporting.funnel(session, _filters(graph)))
+    rows, total = await reporting.detail(session, _filters(graph), figure=figure, limit=None)
+
+    assert total == counts[figure] == len(rows)
+
+
+async def test_a_deleted_patient_leaves_the_line_but_not_the_person(
+    session: AsyncSession,
+) -> None:
+    """Soft deletion (§7) and the figure's count both hold: the row stays, so
+    the list still adds up, and the patient's details are gone from it."""
+    from src.registry.models import Patient
+
+    graph = await create_graph(session)
+    await _booked(session, graph, 3)
+    patient = await session.get(Patient, graph.patient_id)
+    assert patient is not None
+    patient.deleted_at = dt.datetime.now(tz=dt.UTC)
+    await session.flush()
+
+    rows, total = await reporting.detail(session, _filters(graph), figure="scheduled")
+    assert total == 1
+    assert rows[0].patient is None
+
+
+async def test_the_doctor_report_says_who_cancelled(session: AsyncSession) -> None:
+    """The client's package: patient, doctor or clinic. A patient cancelling for
+    themselves is the patient's side whatever else is said; a staff
+    cancellation that did not say stays "unstated", never guessed."""
+    graph = await create_graph(session)
+    rows = [await _booked(session, graph, day) for day in (3, 5, 7, 9)]
+    await booking.cancel(
+        session, clinic_id=graph.clinic_id, appointment_id=rows[0].id, actor=ACTOR_PATIENT
+    )
+    await booking.cancel(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=rows[1].id,
+        cancelled_by=CancelledBy.DOCTOR,
+    )
+    await booking.cancel(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=rows[2].id,
+        cancelled_by=CancelledBy.CLINIC,
+    )
+    await booking.cancel(session, clinic_id=graph.clinic_id, appointment_id=rows[3].id)
+
+    (row,) = await reporting.doctors(session, _filters(graph))
+    assert row.cancelled_by == {"patient": 1, "doctor": 1, "clinic": 1, "unstated": 1}
+    assert row.cancelled == 4
+
+
+async def test_a_day_counts_as_worked_only_on_recorded_attendance(
+    session: AsyncSession,
+) -> None:
+    """Three days with appointments; attendance recorded on two of them, and
+    one of those two only by Check-in. The third day is scheduled, not worked:
+    a day nobody recorded is not invented. Two appointments on one day are one
+    day. The evening one is checked in at 7:30 p.m. Colombian time, which is
+    the next day in UTC, and still counts on its own day."""
+    graph = await create_graph(session)
+    morning = await _booked(session, graph, 3)
+    morning.status = AppointmentStatus.COMPLETED
+    evening = appointment(graph, at(3, 19, 30))
+    evening.checked_in_at = at(3, 19, 25)
+    session.add(evening)
+    arrived = await _booked(session, graph, 5)
+    arrived.checked_in_at = at(5, 8, 55)
+    await _booked(session, graph, 7)
+    await session.flush()
+
+    (row,) = await reporting.doctors(session, _filters(graph))
+    assert (row.scheduled, row.days_scheduled, row.days_worked) == (4, 3, 2)
+
+
+async def test_roi_is_its_components_and_nothing_else(session: AsyncSession) -> None:
+    """Every number of the calculator recomputed here by hand. Two reschedules
+    by the patient with the agent count; one at the front desk does not."""
+    from src.scheduling.events import CHANNEL_WHATSAPP, record_event
+    from src.scheduling.models import AppointmentEventKind
+
+    graph = await create_graph(session)
+    rows = [await _booked(session, graph, day) for day in (3, 5, 7, 9, 11)]
+    for row, actor in zip(rows[:3], (ACTOR_PATIENT, ACTOR_PATIENT, ACTOR_STAFF), strict=True):
+        await record_event(
+            session,
+            appointment=row,
+            kind=AppointmentEventKind.RESCHEDULED,
+            actor=actor,
+            channel=CHANNEL_WHATSAPP,
+        )
+    for row, kind in zip(
+        rows[3:],
+        (AppointmentEventKind.COMPLETED, AppointmentEventKind.NO_SHOW),
+        strict=True,
+    ):
+        await record_event(
+            session, appointment=row, kind=kind, actor=ACTOR_STAFF, channel=CHANNEL_WHATSAPP
+        )
+
+    filters = _filters(graph)
+    result = await reporting.roi(
+        session,
+        filters,
+        consultation_price=60_000,
+        monthly_cost=300_000,
+        baseline_no_show_pct=80,
+    )
+    days = (filters.end_date - filters.start_date).days + 1
+    avoided = max(0.0, 80 * 2 / 100 - 1)  # 0.6 of a no-show avoided
+    value = (2 + avoided) * 60_000
+    cost = 300_000 * days / 30
+    assert result.rescheduled_by_agent == 2
+    assert result.no_shows_avoided == round(avoided, 1)
+    assert result.value == round(value, 2)
+    assert result.cost == round(cost, 2)
+    assert result.roi_pct == round((value - cost) * 100 / cost, 1)
+
+    without_baseline = await reporting.roi(
+        session, filters, consultation_price=60_000, monthly_cost=0
+    )
+    assert without_baseline.no_shows_avoided == 0
+    assert without_baseline.roi_pct is None

@@ -429,6 +429,10 @@ _CONSENT_PURPOSES: Final = {
     "sensitive_data": "sensitive_data",
     "telemedicina": "telemedicine",
     "telemedicine": "telemedicine",
+    "contacto de emergencia": "emergency_contact",
+    "aviso a contacto de emergencia": "emergency_contact",
+    "emergency_contact": "emergency_contact",
+    "emergency contact": "emergency_contact",
 }
 
 #: How the consent was obtained. `imported_declaration` is the honest value when
@@ -467,8 +471,8 @@ def consent_purpose(raw: str) -> Outcome[str]:
         return _review(
             "consent.purpose_unknown",
             f"{raw!r} is not a consent purpose this system recognises. Confirm which "
-            f"of appointment messaging, wellness check-ins, sensitive data or "
-            f"telemedicine it means.",
+            f"of appointment messaging, wellness check-ins, sensitive data, telemedicine "
+            f"or emergency contact it means.",
         )
     return _valid(found, "consent.purpose")
 

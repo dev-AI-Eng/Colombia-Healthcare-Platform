@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
@@ -232,13 +232,17 @@ class EscalationView:
 
 
 def _escalation_statement(clinic_id: uuid.UUID) -> Select[Any]:
-    """Open escalations first, then newest first within each status.
+    """Open escalations first; among them the soonest upcoming appointment first.
 
+    A patient with an appointment tomorrow is more urgent than one next month, so cases
+    about upcoming appointments come first, soonest first (the client's adjustment of 9
+    December). Cases about a past appointment or about no appointment follow, newest first.
     A receptionist works the open ones; the resolved ones are history. Patients
     are joined outer because an escalation may have none -- an unrecognised
     sender is itself a reason to escalate, and nobody knows who it was.
     Soft-deleted patients are excluded from the join, as everywhere else.
     """
+    upcoming = func.lower(Appointment.during) > func.now()
     return (
         select(
             Escalation,
@@ -249,11 +253,16 @@ def _escalation_statement(clinic_id: uuid.UUID) -> Select[Any]:
             Patient,
             (Patient.id == Escalation.patient_id) & Patient.deleted_at.is_(None),
         )
+        .outerjoin(Appointment, Appointment.id == Escalation.appointment_id)
         .where(Escalation.clinic_id == clinic_id)
         .order_by(
             # `open` sorts before `resolved` alphabetically, which is the order
             # wanted, but relying on that would break if a status were renamed.
             (Escalation.status != EscalationStatus.OPEN),
+            # Upcoming appointments before everything else, soonest first. The second key is
+            # null for the rest, and a null sorts last, so they fall through to newest first.
+            case((upcoming, 0), else_=1),
+            case((upcoming, func.lower(Appointment.during))),
             Escalation.created_at.desc(),
             Escalation.id,
         )

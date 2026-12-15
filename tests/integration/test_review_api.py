@@ -16,6 +16,7 @@ from datetime import time
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -79,6 +80,21 @@ async def _audit_count(session: AsyncSession) -> int:
     return int(await session.scalar(select(func.count()).select_from(AccessLogEntry)) or 0)
 
 
+#: Routes that cannot answer without a parameter only the caller knows: the ROI
+#: calculator needs the clinic's own prices.
+REQUIRED_PARAMS: dict[str, dict[str, str]] = {
+    "/review/reports/roi": {"consultation_price": "60000", "monthly_cost": "300000"},
+}
+
+
+def _records_in(response: Response) -> int:
+    """How many records a response carries. A download counts as one when it has content:
+    the check that matters below is the audit entry, which a file needs as much as JSON."""
+    if not response.headers["content-type"].startswith("application/json"):
+        return 1 if response.content else 0
+    return _records_returned(response.json())
+
+
 def _records_returned(body: object) -> int:
     if isinstance(body, list):
         return len(body)
@@ -128,9 +144,9 @@ async def test_every_patient_data_route_records_an_audit_entry(
     for template in paths:
         path = template.format(patient_id=graph.patient_id, appointment_id=appointment_id)
         before = await _audit_count(session)
-        response = client.get(path)
+        response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))
         assert response.status_code == 200, (path, response.text)
-        assert _records_returned(response.json()) > 0, (
+        assert _records_in(response) > 0, (
             f"{path} returned no records, so this check would prove nothing"
         )
         assert await _audit_count(session) > before, f"{path} returned patient data unaudited"

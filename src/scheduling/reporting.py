@@ -41,12 +41,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_accesses
+from src.core.timezones import BOGOTA
 from src.registry.models import Doctor, Patient
+from src.scheduling.events import (
+    ACTOR_PATIENT,
+    CHANNEL_EMAIL,
+    CHANNEL_SIMULATOR,
+    CHANNEL_SMS,
+    CHANNEL_WHATSAPP,
+)
 from src.scheduling.models import (
     Appointment,
     AppointmentEvent,
     AppointmentEventKind,
     AppointmentStatus,
+    CancelledBy,
 )
 
 #: Below this, a geographic group is suppressed rather than published. Five is
@@ -181,6 +190,13 @@ class Summary:
     cancellations: tuple[CancellationReason, ...] = ()
 
 
+def _doctors_in(filters: ReportFilter, specialty: str) -> Select[tuple[uuid.UUID]]:
+    """The clinic's doctors of one specialty, as the clinic writes it."""
+    return select(Doctor.id).where(
+        Doctor.clinic_id == filters.clinic_id, Doctor.specialty == specialty
+    )
+
+
 def _in_range[R: tuple[object, ...]](statement: Select[R], filters: ReportFilter) -> Select[R]:
     """Apply the date range and the optional narrowing to an events query.
 
@@ -196,6 +212,36 @@ def _in_range[R: tuple[object, ...]](statement: Select[R], filters: ReportFilter
         statement = statement.where(AppointmentEvent.doctor_id == filters.doctor_id)
     if filters.location_id is not None:
         statement = statement.where(AppointmentEvent.location_id == filters.location_id)
+    if filters.specialty is not None:
+        statement = statement.where(
+            AppointmentEvent.doctor_id.in_(_doctors_in(filters, filters.specialty))
+        )
+    return statement
+
+
+def _scheduled_in_range[R: tuple[object, ...]](
+    statement: Select[R], filters: ReportFilter
+) -> Select[R]:
+    """The same narrowing for a query over appointments by their planned start.
+
+    One function for every appointment-based figure, so the denominator of the
+    summary, the punctuality table, the doctor report and the drill-down list
+    cannot disagree about which appointments are "in the range".
+    """
+    planned_start = func.lower(Appointment.during)
+    statement = statement.where(
+        Appointment.clinic_id == filters.clinic_id,
+        func.date(planned_start) >= filters.start_date,
+        func.date(planned_start) <= filters.end_date,
+    )
+    if filters.doctor_id is not None:
+        statement = statement.where(Appointment.doctor_id == filters.doctor_id)
+    if filters.location_id is not None:
+        statement = statement.where(Appointment.location_id == filters.location_id)
+    if filters.specialty is not None:
+        statement = statement.where(
+            Appointment.doctor_id.in_(_doctors_in(filters, filters.specialty))
+        )
     return statement
 
 
@@ -217,19 +263,7 @@ async def funnel(session: AsyncSession, filters: ReportFilter) -> Funnel:
     ).all()
     counts = {str(kind): int(count) for kind, count in rows}
 
-    appointments = (
-        select(func.count())
-        .select_from(Appointment)
-        .where(
-            Appointment.clinic_id == filters.clinic_id,
-            func.date(func.lower(Appointment.during)) >= filters.start_date,
-            func.date(func.lower(Appointment.during)) <= filters.end_date,
-        )
-    )
-    if filters.doctor_id is not None:
-        appointments = appointments.where(Appointment.doctor_id == filters.doctor_id)
-    if filters.location_id is not None:
-        appointments = appointments.where(Appointment.location_id == filters.location_id)
+    appointments = _scheduled_in_range(select(func.count()).select_from(Appointment), filters)
     scheduled = (await session.execute(appointments)).scalar_one()
 
     return Funnel(
@@ -353,20 +387,10 @@ async def punctuality(session: AsyncSession, filters: ReportFilter) -> tuple[Pun
         )
         .select_from(Appointment)
         .join(Doctor, Doctor.id == Appointment.doctor_id)
-        .where(
-            Appointment.clinic_id == filters.clinic_id,
-            func.date(planned_start) >= filters.start_date,
-            func.date(planned_start) <= filters.end_date,
-        )
         .group_by(Doctor.id, Doctor.full_name)
         .order_by(Doctor.full_name)
     )
-    if filters.doctor_id is not None:
-        statement = statement.where(Appointment.doctor_id == filters.doctor_id)
-    if filters.location_id is not None:
-        statement = statement.where(Appointment.location_id == filters.location_id)
-
-    rows = (await session.execute(statement)).all()
+    rows = (await session.execute(_scheduled_in_range(statement, filters))).all()
     return tuple(
         PunctualityRow(
             doctor_id=doctor_id,
@@ -441,24 +465,15 @@ async def follow_up(
     flags separate them, which is why this report works before M4's channels
     exist at all.
     """
-    planned_start = func.lower(Appointment.during)
-    statement = (
+    statement = _scheduled_in_range(
         select(Appointment, Doctor.full_name, Patient)
         .join(Doctor, Doctor.id == Appointment.doctor_id)
         .join(Patient, Patient.id == Appointment.patient_id)
-        .where(
-            Appointment.clinic_id == filters.clinic_id,
-            Patient.deleted_at.is_(None),
-            func.date(planned_start) >= filters.start_date,
-            func.date(planned_start) <= filters.end_date,
-        )
-        .order_by(planned_start)
-        .limit(limit)
+        .where(Patient.deleted_at.is_(None))
+        .order_by(func.lower(Appointment.during))
+        .limit(limit),
+        filters,
     )
-    if filters.doctor_id is not None:
-        statement = statement.where(Appointment.doctor_id == filters.doctor_id)
-    if filters.location_id is not None:
-        statement = statement.where(Appointment.location_id == filters.location_id)
 
     out: list[FollowUpRow] = []
     for appointment, doctor_name, patient in (await session.execute(statement)).all():
@@ -494,3 +509,377 @@ async def follow_up(
             ],
         )
     return tuple(out)
+
+
+# ------------------------------------------------------------ drill-down list
+
+#: The summary figures a manager can open as a list. `scheduled` is the
+#: denominator (appointments by planned start); every other one is an event kind,
+#: counted exactly as the funnel counts it.
+FIGURE_SCHEDULED: Final = "scheduled"
+FIGURES: Final[tuple[str, ...]] = (
+    FIGURE_SCHEDULED,
+    AppointmentEventKind.OFFERED.value,
+    AppointmentEventKind.CONFIRMED.value,
+    AppointmentEventKind.RESCHEDULED.value,
+    AppointmentEventKind.CANCELLED.value,
+    AppointmentEventKind.NO_SHOW.value,
+    AppointmentEventKind.COMPLETED.value,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DetailRow:
+    """One line behind a summary figure: an event, or an appointment for `scheduled`.
+
+    `patient` is None for a patient deleted since. The row stays, so the list has
+    exactly as many lines as the figure it was opened from; the person does not.
+    """
+
+    appointment_id: uuid.UUID
+    starts_at: dt.datetime
+    status: str
+    doctor_name: str
+    patient: Patient | None
+    event: str | None = None
+    occurred_at: dt.datetime | None = None
+    actor: str | None = None
+    channel: str | None = None
+    reason: str | None = None
+    cancelled_by: str | None = None
+
+
+async def detail(
+    session: AsyncSession,
+    filters: ReportFilter,
+    *,
+    figure: str,
+    limit: int | None = 200,
+    offset: int = 0,
+) -> tuple[tuple[DetailRow, ...], int]:
+    """The rows behind one summary figure, and how many there are in all.
+
+    The count is computed with the same narrowing as the funnel, so opening
+    "cancelled: 12" lists 12 rows: one per event, which is what the funnel
+    counts, not one per appointment. An appointment cancelled, rebooked and
+    cancelled again is two lines, as it was two cancellations.
+
+    Patient details are returned unmasked to the caller in this process; the
+    API decides what leaves it (ADR-13). One audit entry per patient named.
+    """
+    if figure not in FIGURES:
+        raise ValueError(f"figure must be one of {FIGURES}, got {figure!r}")
+    visible = (Patient.id == Appointment.patient_id) & Patient.deleted_at.is_(None)
+
+    rows: list[DetailRow] = []
+    if figure == FIGURE_SCHEDULED:
+        base = _scheduled_in_range(
+            select(Appointment, Doctor.full_name, Patient)
+            .join(Doctor, Doctor.id == Appointment.doctor_id)
+            .outerjoin(Patient, visible),
+            filters,
+        )
+        total = await session.scalar(
+            _scheduled_in_range(select(func.count()).select_from(Appointment), filters)
+        )
+        page = base.order_by(func.lower(Appointment.during), Appointment.id).offset(offset)
+        for appointment, doctor_name, patient in (
+            await session.execute(page if limit is None else page.limit(limit))
+        ).all():
+            rows.append(
+                DetailRow(
+                    appointment_id=appointment.id,
+                    starts_at=appointment.during.lower,
+                    status=appointment.status.value,
+                    doctor_name=doctor_name,
+                    patient=patient,
+                )
+            )
+    else:
+        kind = AppointmentEventKind(figure)
+        events = _in_range(
+            select(AppointmentEvent, Appointment, Doctor.full_name, Patient)
+            .join(Appointment, Appointment.id == AppointmentEvent.appointment_id)
+            .join(Doctor, Doctor.id == AppointmentEvent.doctor_id)
+            .outerjoin(Patient, visible)
+            .where(AppointmentEvent.kind == kind),
+            filters,
+        )
+        total = await session.scalar(
+            _in_range(
+                select(func.count())
+                .select_from(AppointmentEvent)
+                .where(AppointmentEvent.kind == kind),
+                filters,
+            )
+        )
+        by_event = events.order_by(AppointmentEvent.occurred_at, AppointmentEvent.id).offset(offset)
+        for event, appointment, doctor_name, patient in (
+            await session.execute(by_event if limit is None else by_event.limit(limit))
+        ).all():
+            rows.append(
+                DetailRow(
+                    appointment_id=appointment.id,
+                    starts_at=appointment.during.lower,
+                    status=appointment.status.value,
+                    doctor_name=doctor_name,
+                    patient=patient,
+                    event=event.kind.value,
+                    occurred_at=event.occurred_at,
+                    actor=event.actor,
+                    channel=event.channel,
+                    reason=event.reason,
+                    cancelled_by=None if event.cancelled_by is None else event.cancelled_by.value,
+                )
+            )
+
+    named = [row for row in rows if row.patient is not None]
+    if named:
+        await record_accesses(
+            session,
+            AccessAction.READ,
+            [
+                Access(
+                    resource="appointments",
+                    resource_id=str(row.appointment_id),
+                    patient_id=row.patient.id if row.patient else None,
+                )
+                for row in named
+            ],
+        )
+    return tuple(rows), int(total or 0)
+
+
+# ------------------------------------------------------------ doctor report
+
+#: How each figure of the doctor report is computed, printed beside it as the
+#: summary's formulas are.
+DOCTOR_FORMULAS: Final[dict[str, str]] = {
+    "days_scheduled": "días distintos con al menos una cita no cancelada",
+    "days_worked": (
+        "días distintos con al menos una cita completada o con llegada registrada "
+        "(Check-in); un día sin registro no cuenta como trabajado"
+    ),
+    "cancelled_by": (
+        "cancelaciones según de quién vino: paciente, médico o clínica; "
+        "'sin indicar' cuando el personal no lo registró"
+    ),
+}
+
+#: Who cancelled, with the column a cancellation nobody attributed falls into.
+UNSTATED: Final = "unstated"
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorRow:
+    """The basic doctor report: what was scheduled, what happened, and who cancelled."""
+
+    doctor_id: uuid.UUID
+    doctor_name: str
+    specialty: str
+    scheduled: int
+    completed: int
+    no_show: int
+    #: Cancellations by side: patient, doctor, clinic and `unstated`.
+    cancelled_by: dict[str, int]
+    days_scheduled: int
+    days_worked: int
+
+    @property
+    def cancelled(self) -> int:
+        return sum(self.cancelled_by.values())
+
+
+async def doctors(session: AsyncSession, filters: ReportFilter) -> tuple[DoctorRow, ...]:
+    """One row per doctor with appointments or events in the range.
+
+    Days are Colombian calendar days (`BOGOTA`): an appointment at 7 p.m. is that
+    day's work, not the next day's, which it would be in UTC. A day counts as
+    worked only on recorded attendance -- completed, or checked in -- so a clinic
+    that does not press the buttons sees fewer days worked, never invented ones.
+    """
+    local_day = func.date(func.timezone(BOGOTA.tzname(None), func.lower(Appointment.during)))
+    attended = (
+        Appointment.status == AppointmentStatus.COMPLETED
+    ) | Appointment.checked_in_at.is_not(None)
+    appointment_rows = (
+        await session.execute(
+            _scheduled_in_range(
+                select(
+                    Appointment.doctor_id,
+                    func.count(),
+                    func.count(func.distinct(local_day)).filter(
+                        Appointment.status != AppointmentStatus.CANCELLED
+                    ),
+                    func.count(func.distinct(local_day)).filter(attended),
+                ).group_by(Appointment.doctor_id),
+                filters,
+            )
+        )
+    ).all()
+    event_rows = (
+        await session.execute(
+            _in_range(
+                select(
+                    AppointmentEvent.doctor_id,
+                    AppointmentEvent.kind,
+                    AppointmentEvent.cancelled_by,
+                    func.count(),
+                )
+                .where(
+                    AppointmentEvent.kind.in_(
+                        (
+                            AppointmentEventKind.COMPLETED,
+                            AppointmentEventKind.NO_SHOW,
+                            AppointmentEventKind.CANCELLED,
+                        )
+                    )
+                )
+                .group_by(
+                    AppointmentEvent.doctor_id, AppointmentEvent.kind, AppointmentEvent.cancelled_by
+                ),
+                filters,
+            )
+        )
+    ).all()
+
+    scheduled: dict[uuid.UUID, tuple[int, int, int]] = {
+        doctor_id: (int(count), int(days), int(worked))
+        for doctor_id, count, days, worked in appointment_rows
+    }
+    counts: dict[uuid.UUID, dict[str, int]] = {}
+    for doctor_id, kind, side, count in event_rows:
+        bucket = counts.setdefault(doctor_id, {})
+        key = (
+            kind.value
+            if kind is not AppointmentEventKind.CANCELLED
+            else (f"cancelled:{side.value if side is not None else UNSTATED}")
+        )
+        bucket[key] = bucket.get(key, 0) + int(count)
+
+    ids = set(scheduled) | set(counts)
+    if not ids:
+        return ()
+    names = (
+        await session.execute(
+            select(Doctor.id, Doctor.full_name, Doctor.specialty).where(Doctor.id.in_(ids))
+        )
+    ).all()
+
+    out: list[DoctorRow] = []
+    for doctor_id, name, specialty in sorted(names, key=lambda row: row[1]):
+        bucket = counts.get(doctor_id, {})
+        total, days, worked = scheduled.get(doctor_id, (0, 0, 0))
+        out.append(
+            DoctorRow(
+                doctor_id=doctor_id,
+                doctor_name=name,
+                specialty=specialty,
+                scheduled=total,
+                completed=bucket.get(AppointmentEventKind.COMPLETED.value, 0),
+                no_show=bucket.get(AppointmentEventKind.NO_SHOW.value, 0),
+                cancelled_by={
+                    side: bucket.get(f"cancelled:{side}", 0)
+                    for side in (*(member.value for member in CancelledBy), UNSTATED)
+                },
+                days_scheduled=days,
+                days_worked=worked,
+            )
+        )
+    return tuple(out)
+
+
+# ------------------------------------------------------------ ROI calculator
+
+#: The conversation's own doors. A reschedule through one of these was done by the
+#: patient with the agent; one at the front desk was not. The simulator is the
+#: prototype's door to the same graph, so it counts while it is the only one.
+AGENT_CHANNELS: Final[tuple[str, ...]] = (
+    CHANNEL_WHATSAPP,
+    CHANNEL_SMS,
+    CHANNEL_EMAIL,
+    CHANNEL_SIMULATOR,
+)
+
+ROI_FORMULAS: Final[dict[str, str]] = {
+    "rescheduled_by_agent": "reprogramaciones hechas por el paciente con el agente, no en recepción",
+    "no_shows_avoided": "máx(0, referencia % × (completados + no asistió) ÷ 100 - no asistió)",  # noqa: RUF001
+    "value": "(reprogramadas con el agente + inasistencias evitadas) × precio de la consulta",  # noqa: RUF001
+    "cost": "costo mensual de la plataforma × días del rango ÷ 30",  # noqa: RUF001
+    "roi_pct": "(valor - costo) ÷ costo × 100",  # noqa: RUF001
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Roi:
+    """The ROI calculator's answer, every component shown.
+
+    The clinic supplies the two prices, and optionally its no-show rate before
+    the platform; nothing here assumes one. Without a reference rate no
+    inasistencia is counted as avoided, and the figure says so by being zero.
+    """
+
+    days: int
+    consultation_price: float
+    monthly_cost: float
+    baseline_no_show_pct: float | None
+    rescheduled_by_agent: int
+    confirmed_by_agent: int
+    attended_or_missed: int
+    no_shows: int
+    no_shows_avoided: float
+    value: float
+    cost: float
+    roi_pct: float | None
+
+
+async def roi(
+    session: AsyncSession,
+    filters: ReportFilter,
+    *,
+    consultation_price: float,
+    monthly_cost: float,
+    baseline_no_show_pct: float | None = None,
+) -> Roi:
+    """What the agent's work is worth against what the platform costs, for the range."""
+    rows = (
+        await session.execute(
+            _in_range(
+                select(AppointmentEvent.kind, func.count())
+                .where(
+                    AppointmentEvent.actor == ACTOR_PATIENT,
+                    AppointmentEvent.channel.in_(AGENT_CHANNELS),
+                    AppointmentEvent.kind.in_(
+                        (AppointmentEventKind.RESCHEDULED, AppointmentEventKind.CONFIRMED)
+                    ),
+                )
+                .group_by(AppointmentEvent.kind),
+                filters,
+            )
+        )
+    ).all()
+    by_agent = {kind: int(count) for kind, count in rows}
+    counts = await funnel(session, filters)
+
+    attended_or_missed = counts.completed + counts.no_show
+    avoided = 0.0
+    if baseline_no_show_pct is not None:
+        avoided = max(0.0, baseline_no_show_pct * attended_or_missed / 100 - counts.no_show)
+    rescheduled = by_agent.get(AppointmentEventKind.RESCHEDULED, 0)
+    days = (filters.end_date - filters.start_date).days + 1
+    value = (rescheduled + avoided) * consultation_price
+    cost = monthly_cost * days / 30
+    return Roi(
+        days=days,
+        consultation_price=consultation_price,
+        monthly_cost=monthly_cost,
+        baseline_no_show_pct=baseline_no_show_pct,
+        rescheduled_by_agent=rescheduled,
+        confirmed_by_agent=by_agent.get(AppointmentEventKind.CONFIRMED, 0),
+        attended_or_missed=attended_or_missed,
+        no_shows=counts.no_show,
+        no_shows_avoided=round(avoided, 1),
+        value=round(value, 2),
+        cost=round(cost, 2),
+        roi_pct=None if cost <= 0 else round((value - cost) * 100 / cost, 1),
+    )

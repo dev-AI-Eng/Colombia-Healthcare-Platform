@@ -102,11 +102,40 @@ def test_a_provider_error_raises_and_is_never_reported_as_sent() -> None:
         provider.send(Outbound(to="+57300", kind=OutboundKind.TEXT, body="x"))
 
 
-def test_audio_is_refused_until_the_voice_slice_sends_it() -> None:
-    provider = _provider(lambda request: httpx.Response(200, json={}))
+def test_a_voice_reply_is_uploaded_first_and_then_sent_by_its_media_id() -> None:
+    calls: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, request.content))
+        if request.url.path.endswith("/media"):
+            return httpx.Response(200, json={"id": "media-9"})
+        return httpx.Response(200, json={"messages": [{"id": "wamid.AUDIO"}]})
+
+    out = _provider(handler).send(
+        Outbound(to="+57300", kind=OutboundKind.AUDIO, body="x", audio=b"OGGBYTES")
+    )
+
+    assert out == "wamid.AUDIO"
+    assert [path for path, _ in calls] == ["/v99.0/555/media", "/v99.0/555/messages"]
+    assert b"OGGBYTES" in calls[0][1]
+    assert json.loads(calls[1][1]) == {
+        "messaging_product": "whatsapp",
+        "to": "57300",
+        "type": "audio",
+        "audio": {"id": "media-9"},
+    }
+
+
+def test_an_audio_message_without_audio_is_refused_before_anything_is_posted() -> None:
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.url.path)
+        return httpx.Response(200, json={})
 
     with pytest.raises(UnsupportedOutbound):
-        provider.send(Outbound(to="+57300", kind=OutboundKind.AUDIO, body="x", audio=b"ogg"))
+        _provider(handler).send(Outbound(to="+57300", kind=OutboundKind.AUDIO, body="x"))
+    assert posted == []
 
 
 def test_a_voice_note_is_downloaded_through_its_short_lived_url() -> None:

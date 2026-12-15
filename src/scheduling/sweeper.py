@@ -56,8 +56,9 @@ log = get_logger(__name__)
 class SweepReport:
     """What one run did.
 
-    `reminders_due` is a count of work found, not work done: dispatch is M4's,
-    so this run reports what is waiting rather than claiming to have sent it.
+    `reminders_due` is a count of work found, not work done: sending is
+    `workers.outbound`, so this run reports what is waiting rather than claiming
+    to have sent it.
     """
 
     holds: int
@@ -88,7 +89,7 @@ async def sweep_every_clinic(
     for clinic_id in clinic_ids:
         await apply_clinic_scope(session, ClinicScope(clinic_id=clinic_id))
         removed += await sweep_expired_holds(session, clinic_id=clinic_id, now=now)
-        # Reported, not sent: the channel layer that could send is M4's.
+        # Reported, not sent: `workers.outbound` sends them.
         due += len(await reminders.reminders_due(session, clinic_id=clinic_id, now=now))
         flagged += await reminders.flag_unrecorded_attendance(session, clinic_id=clinic_id, now=now)
     return removed, len(clinic_ids), due, flagged
@@ -155,8 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         f"and {report.threads} conversation thread(s) past retention."
     )
     print(
-        f"{report.reminders_due} reminder(s) due (dispatch arrives with the channel "
-        f"layer in M4); flagged {report.attendance_flagged} appointment(s) whose "
+        f"{report.reminders_due} reminder(s) due (sent by `python -m src.workers.outbound` "
+        f"or the worker); flagged {report.attendance_flagged} appointment(s) whose "
         f"attendance nobody recorded."
     )
     return 0

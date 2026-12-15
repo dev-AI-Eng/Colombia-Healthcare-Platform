@@ -154,3 +154,38 @@ def test_a_parameter_never_holds_a_line_break_or_a_run_of_spaces() -> None:
 def test_a_parameter_that_is_not_a_verified_fact_cannot_be_produced() -> None:
     with pytest.raises(T.MissingFact):
         T.meta_params(T.REMINDER, VerifiedFacts(clinic_name="Clínica Ejemplo"))
+
+
+# ------------------------------------------------- the answer to "do you want to cancel?"
+
+from src.conversation.classify import cancel_answer  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("reply", "answer"),
+    [
+        ("1", True),
+        ("opción 1", True),
+        ("sí", True),
+        ("Si, cancelar", True),
+        ("cancelar", True),
+        ("claro", True),
+        ("2", False),
+        ("opción dos", False),
+        ("no", False),
+        ("No, mantener", False),
+        ("no cancelar", False),
+        ("no quiero cancelar", False),
+        ("mantener mi cita", False),
+        ("dejar mi cita como está", False),
+    ],
+)
+def test_the_answer_to_the_cancellation_question(reply: str, answer: bool) -> None:
+    assert cancel_answer(reply) is answer
+
+
+@pytest.mark.parametrize(
+    "reply", ["", "hola", "tal vez", "si, no", "1 y 2", "3", "no la 1", "a las 2", "dos horas"]
+)
+def test_anything_else_answers_neither_and_so_cancels_nothing(reply: str) -> None:
+    assert cancel_answer(reply) is None

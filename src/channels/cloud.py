@@ -14,6 +14,11 @@ import httpx
 
 from src.channels.provider import Outbound, OutboundKind
 
+#: The clinic setting that names the Meta number belonging to it: how a webhook finds the
+#: clinic, and which number the worker sends that clinic's reminders from. A clinic's own
+#: number becomes a self-service step in M13; until then it is set on the clinic's record.
+NUMBER_SETTING = "whatsapp_phone_number_id"
+
 
 class UnsupportedOutbound(Exception):
     """A kind of message this client does not send yet."""
@@ -54,13 +59,34 @@ class WhatsAppCloudProvider:
                     else [],
                 },
             }
-        raise UnsupportedOutbound(f"{outbound.kind.value} messages are not sent by this client yet")
+        raise UnsupportedOutbound(f"{outbound.kind.value} messages are not sent by this client")
+
+    def _upload(self, audio: bytes) -> str:
+        """Upload a voice message and return Meta's media id. OGG/Opus, the format a
+        WhatsApp voice note is."""
+        response = self._client.post(
+            f"{self._base}/{self._phone_number_id}/media",
+            headers=self._auth,
+            data={"messaging_product": "whatsapp", "type": "audio/ogg"},
+            files={"file": ("voz.ogg", audio, "audio/ogg")},
+        )
+        response.raise_for_status()
+        return str(response.json()["id"])
 
     def send(self, outbound: Outbound) -> str:
+        if outbound.kind is OutboundKind.AUDIO:
+            if not outbound.audio:
+                raise UnsupportedOutbound("an audio message needs its audio")
+            payload: dict[str, Any] = {
+                "messaging_product": "whatsapp",
+                "to": outbound.to.lstrip("+"),
+                "type": "audio",
+                "audio": {"id": self._upload(outbound.audio)},
+            }
+        else:
+            payload = self._payload(outbound)
         response = self._client.post(
-            f"{self._base}/{self._phone_number_id}/messages",
-            headers=self._auth,
-            json=self._payload(outbound),
+            f"{self._base}/{self._phone_number_id}/messages", headers=self._auth, json=payload
         )
         response.raise_for_status()
         return str(response.json()["messages"][0]["id"])

@@ -125,7 +125,7 @@ async def dispatch_due(
             failed += 1
             continue
         await reminders.mark_sent(
-            session, clinic_id=clinic_id, appointment_id=due.appointment_id, kind=due.kind
+            session, clinic_id=clinic_id, appointment_id=due.appointment_id, kind=due.kind, now=now
         )
         sent += 1
     return Outcome(sent=sent, failed=failed, skipped=skipped)

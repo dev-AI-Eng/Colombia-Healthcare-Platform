@@ -174,6 +174,25 @@ async def _run(
     return await compiled.ainvoke(state)
 
 
+async def _cancel_confirmed(
+    session: AsyncSession,
+    graph: Graph,
+    text: str,
+    *,
+    deps: Dependencies | None = None,
+    now: dt.datetime | None = None,
+) -> dict:
+    """A cancellation as a patient now makes it: the request, the question, the "1".
+
+    Returns the answer to the "1"; the question itself is checked on the way, so every
+    test that cancels also proves the agent asked first.
+    """
+    start = now or dt.datetime.now(tz=dt.UTC)
+    asked = await _run(session, graph, text, deps=deps, now=start)
+    assert asked["stop"] is Stop.CONFIRM_CANCEL, f"{text!r} cancelled without asking"
+    return await _run(session, graph, "1", deps=deps, now=start + dt.timedelta(minutes=1))
+
+
 # ------------------------------------------------- M3's third exit criterion
 
 
@@ -211,7 +230,7 @@ async def test_a_patient_cancels_and_the_slot_is_freed(session: AsyncSession) ->
     session.add(booked)
     await session.flush()
 
-    result = await _run(
+    result = await _cancel_confirmed(
         session,
         graph,
         "No puedo ir, cancelar",
@@ -1220,7 +1239,12 @@ async def test_after_an_offer_si_or_cancelar_act_on_the_real_appointment(
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     assert await _offer_holds(session, original)
-    await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
+    answered = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
+    if expected is AppointmentStatus.CANCELLED:
+        # Asked first: the offers are still held and nothing is cancelled until "1".
+        assert answered["stop"] is Stop.CONFIRM_CANCEL
+        assert await _offer_holds(session, original)
+        await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
 
     await session.refresh(original)
     assert original.status is expected
@@ -1403,7 +1427,8 @@ async def test_after_two_rounds_turned_down_the_closing_message_is_sent(
 
     assert last["stop"] is Stop.OFFER_ROUNDS_EXHAUSTED
     assert last["intent"] is Intent.RESCHEDULE, "the screen must show what the turn did"
-    assert last["outbound_text"] == T.NO_MORE_OFFERS
+    assert last["outbound_text"].startswith("No hay más citas disponibles por este medio.")
+    assert "Su cita actual se mantiene el" in last["outbound_text"]
     assert last["escalation_id"] is not None
     case = await session.get(Escalation, last["escalation_id"])
     assert case is not None and case.reason.value == "no_acceptable_slot"
@@ -1677,6 +1702,11 @@ async def test_a_generator_that_fails_never_reaches_the_patient(
     deps = Dependencies(
         session=session, settings=Settings(_env_file=None), generate=generate, judge=judge
     )
+    if inbound == "cancelar":
+        # The question is a template, so the failing generator is met on the answer.
+        asked = await _run(session, graph, inbound, deps=deps)
+        assert asked["stop"] is Stop.CONFIRM_CANCEL
+        inbound = "1"
     result = await _run(session, graph, inbound, deps=deps)
 
     out = result["outbound_text"] or ""
@@ -2036,7 +2066,8 @@ async def test_option_six_in_the_last_group_is_the_closing_message(
     last = await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=2))
 
     assert last["stop"] is Stop.OFFER_ROUNDS_EXHAUSTED
-    assert last["outbound_text"] == T.NO_MORE_OFFERS
+    assert last["outbound_text"].startswith("No hay más citas disponibles por este medio.")
+    assert "Su cita actual se mantiene el" in last["outbound_text"]
     assert last["escalation_id"] is not None
     assert await _offer_holds(session, original) == []
     await session.refresh(original)
@@ -2049,7 +2080,9 @@ async def test_option_seven_cancels_the_appointment_and_releases_the_offers(
 ) -> None:
     graph, original, deps, now, _ = await _after_the_first_group(session)
 
-    answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
+    answer = await _cancel_confirmed(
+        session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1)
+    )
 
     assert answer["intent"] is Intent.CANCEL
     assert "cancelada" in answer["outbound_text"]
@@ -2062,7 +2095,9 @@ async def test_option_seven_in_the_last_group_cancels_too(session: AsyncSession)
     graph, original, deps, now, _ = await _after_the_first_group(session)
     await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=1))
 
-    answer = await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=2))
+    answer = await _cancel_confirmed(
+        session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=2)
+    )
 
     assert answer["intent"] is Intent.CANCEL
     await session.refresh(original)
@@ -2188,7 +2223,7 @@ async def test_cancelling_through_the_graph_records_the_patient_and_the_channel(
 ) -> None:
     graph, _, deps, now, _ = await _after_the_first_group(session)
 
-    await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
+    await _cancel_confirmed(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
 
     assert ("cancelled", "patient", "simulator") in await _events_of(session)
 
@@ -2208,7 +2243,7 @@ async def _reminded(session: AsyncSession) -> tuple[Graph, Appointment, Dependen
 async def test_two_after_a_reminder_cancels_and_says_so(session: AsyncSession) -> None:
     graph, original, deps, now = await _reminded(session)
 
-    answer = await _run(session, graph, "2", deps=deps, now=now)
+    answer = await _cancel_confirmed(session, graph, "2", deps=deps, now=now)
 
     assert answer["intent"] is Intent.CANCEL
     assert answer["outbound_text"].startswith("Su cita fue cancelada")
@@ -2276,3 +2311,140 @@ async def test_with_an_offer_open_a_two_is_a_date_not_a_cancellation(
     assert answer["intent"] is Intent.CHOOSE
     await session.refresh(original)
     assert original.status is AppointmentStatus.RESCHEDULED
+
+
+# ------------- a cancellation is asked about first (client's adjustment, 9 December)
+
+
+async def _asked(session: AsyncSession, text: str = "cancelar"):  # type: ignore[no-untyped-def]
+    """A patient has asked to cancel and has been asked to confirm."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    deps = _by_intent_deps(session)
+    now = dt.datetime.now(tz=dt.UTC)
+    asked = await _run(session, graph, text, deps=deps, now=now)
+    return graph, original, deps, now, asked
+
+
+async def test_asking_to_cancel_cancels_nothing_and_asks_with_the_date_and_time(
+    session: AsyncSession,
+) -> None:
+    _, original, _, _, asked = await _asked(session)
+
+    assert asked["stop"] is Stop.CONFIRM_CANCEL and asked["intent"] is Intent.CANCEL
+    text = asked["outbound_text"]
+    assert text.startswith("¿Desea cancelar su cita del") and "a las" in text
+    assert "1 - Sí, cancelar mi cita." in text and "2 - No, mantener mi cita." in text
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+    assert original.cancel_asked_at is not None
+    assert ("cancelled", "patient", "simulator") not in await _events_of(session)
+
+
+@pytest.mark.parametrize("yes", ["1", "si", "Sí, cancelar", "cancelar", "opción 1", "claro"])
+async def test_yes_cancels_and_clears_the_question(session: AsyncSession, yes: str) -> None:
+    graph, original, deps, now, _ = await _asked(session)
+
+    answer = await _run(session, graph, yes, deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert answer["intent"] is Intent.CANCEL
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CANCELLED and original.cancel_asked_at is None
+
+
+@pytest.mark.parametrize(
+    "no", ["2", "no", "No, mantener", "no cancelar", "no quiero cancelar", "mantener mi cita"]
+)
+async def test_no_keeps_the_appointment_and_says_which_one(session: AsyncSession, no: str) -> None:
+    graph, original, deps, now, _ = await _asked(session)
+
+    answer = await _run(session, graph, no, deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert answer["stop"] is Stop.CANCEL_KEPT
+    assert answer["outbound_text"].startswith("Su cita se mantiene para el")
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED and original.cancel_asked_at is None
+
+
+@pytest.mark.parametrize("reply", ["tal vez", "si, no", "3", "1 y 2", "hola", "no la 1"])
+async def test_an_answer_that_is_neither_yes_nor_no_cancels_nothing(
+    session: AsyncSession, reply: str
+) -> None:
+    graph, original, deps, now, _ = await _asked(session)
+
+    answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert answer["intent"] is not Intent.CANCEL
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED and original.cancel_asked_at is None
+
+
+async def test_a_question_left_unanswered_for_ten_minutes_is_forgotten(
+    session: AsyncSession,
+) -> None:
+    """A "1" an hour later is a new conversation: it confirms, it does not cancel."""
+    graph, original, deps, now, _ = await _asked(session)
+
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=11))
+
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CONFIRMED
+
+
+async def test_with_the_question_open_two_is_no_and_not_the_second_date(
+    session: AsyncSession,
+) -> None:
+    """The last thing the patient read was the question, so its digits win over an open offer."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    deps = _by_intent_deps(session)
+    now = dt.datetime.now(tz=dt.UTC)
+    await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
+    asked = await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
+    assert asked["stop"] is Stop.CONFIRM_CANCEL
+    assert await _offer_holds(session, original), "asking released the offered times"
+
+    answer = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=2))
+
+    assert answer["stop"] is Stop.CANCEL_KEPT
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+
+
+async def test_one_after_the_question_cancels_instead_of_picking_the_first_date(
+    session: AsyncSession,
+) -> None:
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    deps = _by_intent_deps(session)
+    now = dt.datetime.now(tz=dt.UTC)
+    await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
+    await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    answer = await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
+
+    assert answer["intent"] is Intent.CANCEL
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CANCELLED
+    assert await _offer_holds(session, original) == []
+
+
+@pytest.mark.parametrize("reply", ["3", "la tercera", "opción 4", "el segundo"])
+async def test_a_date_number_while_the_question_is_open_books_nothing(
+    session: AsyncSession, reply: str
+) -> None:
+    """The patient was asked to cancel, so "3" is not yes or no; it must not become the third
+    date. Nothing moves, and the question is dropped so the patient starts again."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    deps = _by_intent_deps(session)
+    now = dt.datetime.now(tz=dt.UTC)
+    await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
+    await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=2))
+
+    assert answer["intent"] is not Intent.CHOOSE, f"{reply!r} booked a date"
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+    assert original.cancel_asked_at is None

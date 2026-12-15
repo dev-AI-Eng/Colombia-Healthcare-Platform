@@ -316,6 +316,37 @@ _REMINDER_ECHO: Final = re.compile(
 )
 
 
+_ASKED_NO: Final = re.compile(
+    r"\bno\b|\bmantener\b|\bmantengo\b|\bmantenga\b|\bconservar\b|\bdejar\b"
+)
+_ASKED_YES: Final = re.compile(
+    r"\bsi\b|\bclaro\b|\bcancelar\b|\bcancela\b|\bcancelo\b|\badelante\b"
+)
+_NO_CANCEL: Final = re.compile(r"\bno\b\s+(?:\w+\s+){0,2}cancel")
+
+
+def cancel_answer(inbound: str) -> bool | None:
+    """The patient's answer to "do you want to cancel?": True to cancel, False to keep, or None.
+
+    Only called while that question is open, which is why a bare "1" means yes and "2" no: they
+    are read against the question, ahead of any other meaning those digits have. Anything that
+    could mean both ("si, no") or neither answers nothing, and nothing is cancelled.
+    """
+    text = normalise(inbound)
+    number = _option_number(text)
+    if number in (1, 2):
+        return number == 1
+    if number is not None or re.search(r"\d", text):
+        # A digit that is not one clear 1 or 2 ("3", "no la 1", "1 y 2") answers nothing.
+        return None
+    if _NO_CANCEL.search(text):
+        return False
+    yes, no = bool(_ASKED_YES.search(text)), bool(_ASKED_NO.search(text))
+    if yes == no:
+        return None
+    return yes
+
+
 def reminder_option(inbound: str) -> Intent | None:
     """The answer to a reminder's three numbered options, or None.
 

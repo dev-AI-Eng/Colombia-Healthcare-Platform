@@ -40,6 +40,9 @@ class Transcriber(Protocol):
     """A speech-to-text engine. Implementations live outside this module so the
     provider can be swapped after the measurement (ADR-07)."""
 
+    #: The model the audio goes to, for the audit entry that records the disclosure.
+    model: str
+
     def transcribe(self, audio: bytes, *, mime_type: str) -> Transcript: ...
 
 

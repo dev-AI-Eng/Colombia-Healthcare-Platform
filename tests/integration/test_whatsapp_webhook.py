@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -20,7 +21,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.channels.provider import FakeProvider
+from src.audit.context import AccessAction
+from src.audit.models import AccessLogEntry
+from src.channels.provider import FakeProvider, OutboundKind
+from src.conversation.spoken import to_spoken
+from src.conversation.voice import Transcript
 from src.core.config import get_settings
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
@@ -239,6 +244,152 @@ async def test_a_voice_note_is_not_acted_on_and_asks_again(
     assert (sent.body or "").startswith("No logramos entender")
     state, events = await _status_and_events(session, graph, row.id)
     assert state is AppointmentStatus.SCHEDULED and events == []
+
+
+@dataclass
+class FakeTranscriber:
+    """Hears what it is told to. Never touches the network (§6)."""
+
+    heard: Transcript | None = None
+    model: str = "fake-whisper"
+    calls: list[tuple[bytes, str]] = field(default_factory=list)
+
+    def transcribe(self, audio: bytes, *, mime_type: str) -> Transcript:
+        self.calls.append((audio, mime_type))
+        if self.heard is None:
+            raise ConnectionError("fake transcriber is down")
+        return self.heard
+
+
+@dataclass
+class FakeSynthesizer:
+    model: str = "fake-tts"
+    spoken: list[str] = field(default_factory=list)
+
+    def synthesize(self, text: str) -> bytes:
+        self.spoken.append(text)
+        return b"OGG:" + text.encode()
+
+
+CLEAR = Transcript(text="Sí, confirmo", duration_seconds=1.5, speech_detected=True, confidence=0.9)
+OGG = {"type": "audio", "audio": {"id": "media-1", "mime_type": "audio/ogg; codecs=opus"}}
+
+
+def _voice(
+    client: TestClient, provider: FakeProvider, heard: Transcript | None, mime: str = "audio/ogg"
+) -> tuple[FakeTranscriber, FakeSynthesizer]:
+    provider.media["media-1"] = (b"VOICE-NOTE", mime)
+    transcriber, synthesizer = FakeTranscriber(heard), FakeSynthesizer()
+    client.app.state.transcriber = transcriber  # type: ignore[attr-defined]
+    client.app.state.synthesizer = synthesizer  # type: ignore[attr-defined]
+    return transcriber, synthesizer
+
+
+async def _disclosures(session: AsyncSession) -> list[tuple[str, str | None, Any, str | None]]:
+    await session.rollback()
+    rows = await session.execute(
+        select(
+            AccessLogEntry.processor,
+            AccessLogEntry.processor_model,
+            AccessLogEntry.patient_id,
+            AccessLogEntry.resource_id,
+        )
+        .where(
+            AccessLogEntry.action == AccessAction.DISCLOSE.value,
+            AccessLogEntry.resource == "voice_notes",
+        )
+        .order_by(AccessLogEntry.id)
+    )
+    return [tuple(row) for row in rows.all()]  # type: ignore[misc]
+
+
+async def test_a_clear_voice_note_is_acted_on_and_answered_in_text_and_in_voice(
+    wired: tuple[TestClient, Graph, FakeProvider], session: AsyncSession
+) -> None:
+    client, graph, provider = wired
+    row = appointment(graph, at(3, 9, 0))
+    await _add(session, graph, row)
+    transcriber, synthesizer = _voice(client, provider, CLEAR)
+
+    assert _post(client, _message("wamid.v1", OGG)).status_code == 200
+
+    assert transcriber.calls == [(b"VOICE-NOTE", "audio/ogg")]
+    state, events = await _status_and_events(session, graph, row.id)
+    assert state is AppointmentStatus.CONFIRMED
+    assert ("confirmed", "patient", "whatsapp") in events
+    # The text first, so the options stay readable; then the same words, spoken.
+    text, voice = provider.sent
+    assert text.kind is OutboundKind.TEXT and "quedó confirmada" in (text.body or "")
+    assert voice.kind is OutboundKind.AUDIO and voice.body == text.body
+    assert synthesizer.spoken == [to_spoken(text.body or "")]
+    assert voice.audio == b"OGG:" + synthesizer.spoken[0].encode()
+    # Rule 8: both trips to a speech provider are disclosures, attributed to the patient.
+    assert await _disclosures(session) == [
+        ("speech_to_text", "fake-whisper", graph.patient_id, "wamid.v1"),
+        ("text_to_speech", "fake-tts", graph.patient_id, "wamid.v1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        Transcript(text="Sí, confirmo", duration_seconds=1.5, speech_detected=False),
+        Transcript(text="Sí, confirmo", duration_seconds=0.3, speech_detected=True),
+        Transcript(text="Sí, confirmo", duration_seconds=1.5, speech_detected=True, confidence=0.2),
+        None,
+    ],
+    ids=["no_speech", "too_short", "low_confidence", "transcriber_down"],
+)
+async def test_a_voice_note_the_transcript_cannot_be_trusted_for_is_never_acted_on(
+    wired: tuple[TestClient, Graph, FakeProvider],
+    session: AsyncSession,
+    heard: Transcript | None,
+) -> None:
+    """The words say "confirmo"; the checks say the words are a guess. A guess is asked about."""
+    client, graph, provider = wired
+    row = appointment(graph, at(3, 9, 0))
+    await _add(session, graph, row)
+    _voice(client, provider, heard)
+
+    assert _post(client, _message("wamid.v2", OGG)).status_code == 200
+
+    state, events = await _status_and_events(session, graph, row.id)
+    assert state is AppointmentStatus.SCHEDULED and events == []
+    assert (provider.sent[0].body or "").startswith("No logramos entender")
+    # The audio still left the machine, so the disclosure is still recorded.
+    assert ("speech_to_text", "fake-whisper", graph.patient_id, "wamid.v2") in (
+        await _disclosures(session)
+    )
+
+
+async def test_a_format_the_transcriber_cannot_read_is_never_sent_to_it(
+    wired: tuple[TestClient, Graph, FakeProvider], session: AsyncSession
+) -> None:
+    client, graph, provider = wired
+    row = appointment(graph, at(3, 9, 0))
+    await _add(session, graph, row)
+    transcriber, _ = _voice(client, provider, CLEAR, mime="audio/aac")
+
+    assert _post(client, _message("wamid.v3", OGG)).status_code == 200
+
+    assert transcriber.calls == []
+    assert (provider.sent[0].body or "").startswith("No logramos entender")
+    assert [d[0] for d in await _disclosures(session)] == ["text_to_speech"]
+
+
+async def test_a_typed_message_is_never_answered_in_voice(
+    wired: tuple[TestClient, Graph, FakeProvider], session: AsyncSession
+) -> None:
+    client, graph, provider = wired
+    row = appointment(graph, at(3, 9, 0))
+    await _add(session, graph, row)
+    transcriber, synthesizer = _voice(client, provider, CLEAR)
+
+    assert _post(client, _text("wamid.v4", "Si, confirmo")).status_code == 200
+
+    assert [sent.kind for sent in provider.sent] == [OutboundKind.TEXT]
+    assert transcriber.calls == [] and synthesizer.spoken == []
+    assert await _disclosures(session) == []
 
 
 async def test_a_tapped_option_is_read_as_the_number_it_carries(

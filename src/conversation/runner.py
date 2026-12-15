@@ -24,6 +24,7 @@ from src.conversation.judge import judge as model_judge
 from src.conversation.state import ConversationState, Draft, initial
 from src.conversation.validator import MessageKind, Verdict
 from src.core.config import Settings
+from src.scheduling import reminders
 
 #: The template each intent implies, and the gate's name for its kind.
 TEMPLATE_FOR: Final[dict[str, tuple[MessageKind, str]]] = {
@@ -129,4 +130,10 @@ async def run(
         now=now,
     )
     # `ainvoke` is typed as returning a plain dict, so the narrowing happens once here.
-    return cast(ConversationState, await graph.ainvoke(state))
+    final = cast(ConversationState, await graph.ainvoke(state))
+    patient_id = final["patient"].patient_id
+    if patient_id is not None:
+        # The patient wrote, so the no-reply ladder stops for their upcoming appointments.
+        # In this turn's transaction: a turn that rolls back did not reach anyone either.
+        await reminders.record_reply(session, clinic_id=clinic_id, patient_id=patient_id, now=now)
+    return final

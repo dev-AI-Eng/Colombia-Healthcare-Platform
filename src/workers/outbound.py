@@ -1,0 +1,119 @@
+"""Everything the system sends on its own, in one pass: reminders, then the no-reply ladder.
+
+The background worker runs `run_once` every few minutes (`scheduling.jobs`), and
+`python -m src.workers.outbound` runs it once by hand. Each clinic is its own transaction,
+so one clinic's provider failing does not hold back another's reminders.
+
+What can be sent depends on what is configured, and nothing is pretended:
+
+- **Reminders** need a WhatsApp access token and the clinic's Meta number
+  (`cloud.NUMBER_SETTING`). A clinic without either gets none, and they stay due.
+- **The SMS fallback** needs an SMS provider. None is integrated yet: the provider and
+  the sender registration are the client's to choose (Rev3, client-side dependencies),
+  so the ladder skips SMS and tries email.
+- **The email fallback** needs an SMTP host and From address (`email.from_settings`).
+- **The emergency-contact notice** goes through WhatsApp, as the reminders do.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+from dataclasses import dataclass
+
+from sqlalchemy import select
+
+from src.channels import email
+from src.channels.cloud import NUMBER_SETTING, WhatsAppCloudProvider
+from src.core.config import Settings, get_settings
+from src.core.db import configure_event_loop_policy, get_sessionmaker
+from src.core.logging import get_logger
+from src.registry.models import Clinic
+from src.workers import no_response, reminder_dispatch
+
+log = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class OutboundReport:
+    clinics: int = 0
+    reminders_sent: int = 0
+    reminders_failed: int = 0
+    reminders_skipped: int = 0
+    fallbacks: int = 0
+    escalated: int = 0
+    notices: int = 0
+    ladder_failed: int = 0
+    #: Clinics whose reminders could not be sent because WhatsApp is not configured for them.
+    no_whatsapp: int = 0
+
+
+async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> OutboundReport:
+    moment = now or dt.datetime.now(dt.UTC)
+    async with get_sessionmaker()() as session:
+        clinics = (await session.execute(select(Clinic.id, Clinic.settings))).all()
+
+    token = settings.whatsapp_access_token.get_secret_value()
+    mail = email.from_settings(settings)
+    totals = dict.fromkeys(OutboundReport.__dataclass_fields__, 0)
+    totals["clinics"] = len(clinics)
+    for clinic_id, config in clinics:
+        number = (config or {}).get(NUMBER_SETTING)
+        whatsapp = (
+            WhatsAppCloudProvider(
+                access_token=token,
+                phone_number_id=str(number),
+                api_version=settings.whatsapp_api_version,
+            )
+            if token and number
+            else None
+        )
+        try:
+            if whatsapp is None:
+                totals["no_whatsapp"] += 1
+            else:
+                sent = await reminder_dispatch.sweep_clinic(
+                    clinic_id=clinic_id, now=moment, provider=whatsapp
+                )
+                totals["reminders_sent"] += sent.sent
+                totals["reminders_failed"] += sent.failed
+                totals["reminders_skipped"] += sent.skipped
+            ladder = await no_response.sweep_clinic(
+                clinic_id=clinic_id,
+                now=moment,
+                senders=no_response.Senders(sms=None, email=mail, whatsapp=whatsapp),
+            )
+        except Exception:
+            # One clinic's failure is logged and the walk goes on: the next run retries it.
+            log.exception("outbound.clinic_failed", clinic_id=str(clinic_id))
+            continue
+        totals["fallbacks"] += ladder.fallbacks
+        totals["escalated"] += ladder.escalated
+        totals["notices"] += ladder.notices
+        totals["ladder_failed"] += ladder.failed
+
+    report = OutboundReport(**totals)
+    log.info("outbound.run", **totals)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(
+        prog="python -m src.workers.outbound",
+        description="Send the reminders that are due and move the no-reply ladder one step.",
+    ).parse_args(argv)
+    settings = get_settings()
+    configure_event_loop_policy()
+    report = asyncio.run(run_once(settings))
+    print(
+        f"{report.reminders_sent} reminder(s) sent, {report.reminders_failed} failed, "
+        f"{report.reminders_skipped} skipped; {report.no_whatsapp} clinic(s) without WhatsApp "
+        f"configured. No-reply ladder: {report.fallbacks} fallback(s), {report.escalated} "
+        f"case(s), {report.notices} emergency-contact notice(s), {report.ladder_failed} failed."
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through `main`
+    raise SystemExit(main())

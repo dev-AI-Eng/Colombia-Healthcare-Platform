@@ -72,6 +72,10 @@ class Stop(StrEnum):
     OPTED_OUT = "opted_out"
     #: Both rounds of offered dates turned down (the client's reschedule rule).
     OFFER_ROUNDS_EXHAUSTED = "offer_rounds_exhausted"
+    #: A cancellation was asked for: nothing is cancelled until the patient answers a question.
+    CONFIRM_CANCEL = "confirm_cancel"
+    #: The patient answered "no": the appointment stays as it was.
+    CANCEL_KEPT = "cancel_kept"
 
 
 @dataclass(frozen=True, slots=True)
