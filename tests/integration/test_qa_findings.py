@@ -1443,12 +1443,12 @@ async def test_two_workers_do_not_report_the_same_reminder(
     """
     graph = await create_graph(session, hours=True, consent=True)
     start = dt.datetime.now(tz=dt.UTC) + dt.timedelta(hours=23)
-    session.add(
-        appointment(
-            graph,
-            start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
-        )
+    row = appointment(
+        graph,
+        start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
     )
+    row.first_message_sent_at = start - dt.timedelta(days=5)
+    session.add(row)
     await session.flush()
     await session.commit()
 
@@ -1507,12 +1507,12 @@ async def test_a_reminder_released_without_being_sent_is_found_again(
     at-least-once, which is the behaviour M4's outbox builds on."""
     graph = await create_graph(session, hours=True, consent=True)
     start = dt.datetime.now(tz=dt.UTC) + dt.timedelta(hours=23)
-    session.add(
-        appointment(
-            graph,
-            start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
-        )
+    row = appointment(
+        graph,
+        start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
     )
+    row.first_message_sent_at = start - dt.timedelta(days=5)
+    session.add(row)
     await session.flush()
     await session.commit()
 

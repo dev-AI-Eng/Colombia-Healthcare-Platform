@@ -157,6 +157,18 @@ class AvailabilityException(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class Menu(StrEnum):
+    """Which numbered message a patient is answering: the same digit means something
+    different under each."""
+
+    #: Sent as soon as the appointment is in the system: attend, cannot, reschedule.
+    FIRST = "first"
+    #: 48 and 24 hours ahead: attend, cancel.
+    REMINDER = "reminder"
+    #: The list of dates offered to move the appointment.
+    OFFER = "offer"
+
+
 class Appointment(Base):
     __tablename__ = "appointments"
     __table_args__ = (
@@ -247,6 +259,14 @@ class Appointment(Base):
     # When the conversation asked "do you want to cancel?" and has not been answered: the trace
     # that lets the next reply be read as yes or no. Cleared on any answer, ignored after ten minutes.
     cancel_asked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The first message, and the last numbered menu sent about this appointment (migration 0018).
+    # `menu_misses` counts the answers in a row that were not one of its options; it is null
+    # when no menu awaits an answer, which is what keeps "gracias" after a confirmation from
+    # being answered with a warning.
+    first_message_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_menu: Mapped[Menu | None] = mapped_column(string_enum(Menu, "last_menu_valid"))
+    menu_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    menu_misses: Mapped[int | None] = mapped_column(SmallInteger)
     # M4, ADR-14: when the consultation actually happened, as against when it
     # was booked. Recorded only when staff or the doctor press Check-in, Start
     # or End -- Rev3 is explicit that "the system cannot detect on its own when
@@ -282,6 +302,9 @@ class EscalationReason(StrEnum):
     PATIENT_ASKED_FOR_A_HUMAN = "patient_asked_for_a_human"
     #: The patient answered neither the reminder nor its SMS or email fallback (M4).
     NO_RESPONSE = "no_response"
+    #: The patient answered, but never with one of the options: three replies in a row that
+    #: were not on the menu, or a list of dates left without a choice (M4).
+    NO_VALID_ANSWER = "no_valid_answer"
 
 
 class EscalationStatus(StrEnum):

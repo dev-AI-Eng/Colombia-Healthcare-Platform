@@ -26,6 +26,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -100,6 +101,10 @@ class SlotFact:
 
     starts_at: dt.datetime
     duration_minutes: int
+    #: Whose time it is. An offer lists every doctor of the specialty, so each line names one.
+    doctor_name: str | None = None
+    #: For holding the slot; never rendered.
+    doctor_id: uuid.UUID | None = None
 
     @property
     def date_text(self) -> str:
@@ -138,9 +143,12 @@ class VerifiedFacts:
     clinic_note: str | None = None
     #: True when the offered dates are the last group the patient will be
     #: shown: after them comes the closing message, not a third group. Only
-    #: the wording of the second numbered option depends on it; it states no
+    #: which numbered options follow the dates depends on it; it states no
     #: fact and contributes no token.
     last_offer: bool = False
+    #: True when this offer repeats the last one because the reply was none of its options:
+    #: the list then opens with the warning. No fact either.
+    offer_repeated: bool = False
 
     def tokens(self) -> frozenset[str]:
         """Every value a draft may contain, normalised.
@@ -171,7 +179,9 @@ class VerifiedFacts:
 
         # A name is also resolvable by its parts: a message addressing "Sara"
         # when the fact is "Sara Betancur" is not inventing a person.
-        for compound in (self.patient_given_name, self.doctor_name):
+        doctors = {self.doctor_name, *(slot.doctor_name for slot in self.offered_slots)}
+        for compound in (self.patient_given_name, *doctors):
+            add(compound)
             for part in (compound or "").split():
                 if len(part) > 2:
                     add(part)
@@ -185,11 +195,11 @@ class VerifiedFacts:
         # the test fixtures used and the shape no clinic stores. Measured: the
         # seeder's format was refused as `missing_required_fact`, and a name
         # with a particle was refused as a *fabrication*.
-        if self.doctor_name:
+        for doctor in filter(None, doctors):
             bare = re.sub(
                 r"^\s*(?:dr|dra|drs|doctor|doctora)\s*\(?a?\)?\s*\.?\s*",
                 "",
-                self.doctor_name,
+                doctor,
                 flags=re.IGNORECASE,
             ).strip()
             if bare:
@@ -279,8 +289,15 @@ class FactsBuilder:
         self._values.update({k: v for k, v in values.items() if v is not None})
         return self
 
-    def offer(self, starts_at: dt.datetime, duration_minutes: int) -> FactsBuilder:
-        self._slots.append(SlotFact(starts_at, duration_minutes))
+    def offer(
+        self,
+        starts_at: dt.datetime,
+        duration_minutes: int,
+        *,
+        doctor_name: str | None = None,
+        doctor_id: uuid.UUID | None = None,
+    ) -> FactsBuilder:
+        self._slots.append(SlotFact(starts_at, duration_minutes, doctor_name, doctor_id))
         return self
 
     def build(self) -> VerifiedFacts:

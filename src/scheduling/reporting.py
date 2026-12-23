@@ -200,13 +200,20 @@ def _doctors_in(filters: ReportFilter, specialty: str) -> Select[tuple[uuid.UUID
 def _in_range[R: tuple[object, ...]](statement: Select[R], filters: ReportFilter) -> Select[R]:
     """Apply the date range and the optional narrowing to an events query.
 
+    The range selects appointments by their date, exactly as `_scheduled_in_range` does, and
+    an event counts when its appointment is one of them, whenever it was recorded. Counting
+    events by when they happened over appointments by their date mixed two populations: a
+    cancellation made today for last month's appointment entered this month's rate, and the
+    rates passed 100%. An appointment has at most one of each event that ends it, so on the
+    same appointments no rate can.
+
     Generic in the row type: `Select` is invariant, so a non-generic signature
     rejects every concrete query that calls it.
     """
+    in_range = _scheduled_in_range(select(Appointment.id), filters)
     statement = statement.where(
         AppointmentEvent.clinic_id == filters.clinic_id,
-        func.date(AppointmentEvent.occurred_at) >= filters.start_date,
-        func.date(AppointmentEvent.occurred_at) <= filters.end_date,
+        AppointmentEvent.appointment_id.in_(in_range),
     )
     if filters.doctor_id is not None:
         statement = statement.where(AppointmentEvent.doctor_id == filters.doctor_id)

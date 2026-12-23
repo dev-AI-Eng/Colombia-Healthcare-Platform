@@ -13,8 +13,6 @@ from email.utils import make_msgid
 
 from src.core.config import Settings
 
-SUBJECT = "Recordatorio de su cita"
-
 
 class SmtpSender:
     def __init__(
@@ -32,11 +30,11 @@ class SmtpSender:
         self._username, self._password = username, password
         self._starttls, self._timeout = starttls, timeout_seconds
 
-    def send_text(self, *, to: str, text: str) -> str:
+    def send_text(self, *, to: str, text: str, subject: str = "") -> str:
         message = EmailMessage()
         message["From"] = self._sender
         message["To"] = to
-        message["Subject"] = SUBJECT
+        message["Subject"] = subject
         message_id = make_msgid()
         message["Message-ID"] = message_id
         message.set_content(text)

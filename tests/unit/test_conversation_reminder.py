@@ -1,17 +1,19 @@
-"""The reminder, from the client's reference of 9 December, and how its numbers are read."""
+"""The messages the clinic starts, in the client's exact words, and how their numbers are read."""
 
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 
 import pytest
 
 from src.conversation import templates as T
-from src.conversation.classify import reminder_option
+from src.conversation.classify import answers_menu, menu_option
 from src.conversation.facts import VerifiedFacts
 from src.conversation.state import Intent
 from src.conversation.validator import MessageKind, validate
 from src.core.timezones import BOGOTA
+from src.scheduling.models import Menu
 
 
 def _facts() -> VerifiedFacts:
@@ -23,46 +25,114 @@ def _facts() -> VerifiedFacts:
         appointment_starts_at=dt.datetime(2026, 12, 15, 8, 0, tzinfo=BOGOTA),
         appointment_duration_minutes=20,
         arrive_minutes_early=30,
-        clinic_note="Si tiene exámenes o imágenes previas, tráigalos.",
+        clinic_phone="+57 601 555 0101",
+        location_name="Sede Norte",
+        location_address="Calle 100 # 15-20",
     )
 
 
-def test_the_full_reminder_follows_the_clients_reference() -> None:
-    text = T.render_reminder(_facts(), detail="full")
+_DETAILS = (
+    "tiene programada una cita médica para el martes 15 de diciembre a las 8:00 a.m. en "
+    "Clínica Ejemplo:\n\n"
+    "Especialidad: Medicina General\n"
+    "Médico(a): Juan Gómez\n"
+    "Sede: Sede Norte\n"
+    "Dirección: Calle 100 # 15-20\n"
+    "Teléfono: +57 601 555 0101\n\n"
+    "Recuerde que debe asistir 30 minutos antes de su cita. Si tiene exámenes para revisión, "
+    "por favor llévelos el día de su consulta.\n\n"
+    "Favor asistir con documento de identidad y órdenes médicas, como también verificar si "
+    "debe realizar copago para su cita.\n\n"
+)
+FIRST_TEXT = (
+    "Señor(a) María, le saluda el asistente virtual de Clínica Ejemplo.\n\n"
+    "Le informamos que " + _DETAILS + "Para nosotros es muy importante saber si podrá asistir. "
+    "Por favor indíquenos cómo desea proceder:\n\n"
+    "1 - Confirmo mi asistencia\n2 - No podré asistir\n3 - Deseo reprogramar mi cita\n\n"
+    "¡Muchas gracias por su atención!"
+)
+REMINDER_TEXT = (
+    "Señor(a) María, le saluda el asistente virtual de Clínica Ejemplo.\n\n"
+    "Le recordamos que " + _DETAILS + "Por favor confirme su asistencia, o avísenos si se le "
+    "presentó un imprevisto:\n\n"
+    "1 - Confirmo mi asistencia\n2 - Cancelo mi cita\n\n"
+    "¡Muchas gracias por su atención!"
+)
+SMS_TEXT = (
+    "Clínica Ejemplo: Le recordamos que tiene una cita programada para el martes 15 de "
+    "diciembre a las 8:00 a.m. Por favor responda nuestro mensaje de WhatsApp o llame al "
+    "+57 601 555 0101. ¡Gracias!"
+)
+EMAIL_TEXT = (
+    "Señor(a) María,\n\n"
+    "Le saluda cordialmente el asistente virtual de Clínica Ejemplo.\n\n"
+    "Le recordamos que tiene programada una cita para el martes 15 de diciembre a las "
+    "8:00 a.m. en Clínica Ejemplo.\n\n"
+    "Le enviamos un mensaje por WhatsApp para que confirme su asistencia o nos avise si se le "
+    "presentó un imprevisto. Le agradecemos responderlo. Si prefiere, también puede llamarnos "
+    "al +57 601 555 0101.\n\n"
+    "¡Muchas gracias por su atención!"
+)
+RESCHEDULED_TEXT = (
+    "Señor(a) María, su cita de Medicina General ha sido reagendada exitosamente para el "
+    "martes 15 de diciembre a las 8:00 a.m. con Juan Gómez.\n\n"
+    "Recuerde que debe asistir 30 minutos antes de su cita. Si tiene exámenes para revisión, "
+    "por favor llévelos el día de su consulta.\n\n"
+    "Calle 100 # 15-20. Teléfono: +57 601 555 0101"
+)
 
-    assert text == (
-        "Señor(a) María, le saluda el asistente virtual de Clínica Ejemplo. "
-        "Tiene una cita con estos detalles: Especialidad: Medicina General. "
-        "Médico(a): Juan Gómez. Fecha: martes 15 de diciembre. Hora: 8:00 a.m. "
-        "Recuerde llegar 30 minutos antes. Si tiene exámenes o imágenes previas, tráigalos.\n"
-        "Responda con el número de su opción:\n"
-        "1 - Confirmo mi asistencia.\n"
-        "2 - No podré asistir.\n"
-        "3 - Deseo reprogramar mi cita."
-    )
 
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        (T.FIRST_MESSAGE, FIRST_TEXT),
+        (T.REMINDER, REMINDER_TEXT),
+        (T.SMS_REMINDER, SMS_TEXT),
+        (T.EMAIL_REMINDER, EMAIL_TEXT),
+        (T.RESCHEDULED, RESCHEDULED_TEXT),
+        (
+            T.INVALID_FIRST,
+            "Señor(a) María, debe escoger solo una de las 3 opciones.\n\n" + FIRST_TEXT,
+        ),
+        (
+            T.INVALID_REMINDER,
+            "Señor(a) María, debe escoger solo una de las 2 opciones.\n\n" + REMINDER_TEXT,
+        ),
+    ],
+)
+def test_each_message_is_the_clients_text_and_passes_the_gate(template: str, expected: str) -> None:
+    text = T.render(template, _facts())
 
-def test_the_default_reminder_names_no_patient_specialty_or_doctor() -> None:
-    """Until counsel answers, nothing that can reveal a condition travels."""
-    text = T.render_reminder(_facts())
-
-    assert "María" not in text and "Medicina General" not in text and "Juan Gómez" not in text
-    assert "martes 15 de diciembre a las 8:00 a.m." in text
-    assert text.endswith("3 - Deseo reprogramar mi cita.")
-
-
-@pytest.mark.parametrize("detail", ["full", "minimal"])
-def test_both_versions_pass_the_deterministic_gate(detail: str) -> None:
-    facts = _facts()
-
-    verdict = validate(T.render_reminder(facts, detail=detail), facts, MessageKind.REMINDER)
-
+    assert text == expected
+    verdict = validate(text, _facts(), MessageKind.REMINDER)
     assert verdict.approved, verdict.findings
+
+
+def test_the_approved_sentence_opens_no_door_for_another() -> None:
+    """The gate lets the client's sentence about the order and the copay through, and nothing
+    else that mentions either."""
+    text = T.render(T.REMINDER, _facts())
+
+    for invented in ("El copago es obligatorio.", "Debe traer la orden médica."):
+        assert not validate(f"{text}\n{invented}", _facts(), MessageKind.REMINDER).approved
+
+
+def test_a_doctor_the_records_do_not_hold_is_still_refused_on_its_own_line() -> None:
+    text = T.render(T.REMINDER, _facts()).replace("Juan Gómez", "Carlos Pérez")
+
+    assert not validate(text, _facts(), MessageKind.REMINDER).approved
+
+
+def test_a_site_without_an_address_still_gets_its_message() -> None:
+    facts = replace(_facts(), location_address=None)
+
+    assert "Dirección: consulte con la clínica\n" in T.render(T.FIRST_MESSAGE, facts)
+    assert T.render(T.RESCHEDULED, facts).endswith("\n\nTeléfono: +57 601 555 0101")
 
 
 def test_a_reminder_without_its_time_cannot_be_rendered() -> None:
     with pytest.raises(T.MissingFact):
-        T.render_reminder(VerifiedFacts(clinic_name="Clínica Ejemplo"))
+        T.render(T.REMINDER, VerifiedFacts(clinic_name="Clínica Ejemplo"))
 
 
 @pytest.mark.parametrize(
@@ -80,7 +150,7 @@ def test_a_reminder_without_its_time_cannot_be_rendered() -> None:
     ],
 )
 def test_the_three_options_are_read_as_one_clear_number(reply: str, intent: Intent) -> None:
-    assert reminder_option(reply) is intent
+    assert menu_option(reply, Menu.FIRST) is intent
 
 
 @pytest.mark.parametrize(
@@ -99,7 +169,7 @@ def test_the_three_options_are_read_as_one_clear_number(reply: str, intent: Inte
     ],
 )
 def test_anything_that_is_not_one_clear_option_answers_nothing(reply: str) -> None:
-    assert reminder_option(reply) is None
+    assert menu_option(reply, Menu.FIRST) is None
 
 
 @pytest.mark.parametrize(
@@ -113,42 +183,60 @@ def test_anything_that_is_not_one_clear_option_answers_nothing(reply: str) -> No
 )
 def test_an_echoed_line_whose_number_and_label_disagree_answers_nothing(reply: str) -> None:
     """ "1 - No podré asistir" says confirm and cannot attend at once: nobody should guess."""
-    assert reminder_option(reply) is None
+    assert menu_option(reply, Menu.FIRST) is None
 
 
-def test_the_body_sent_to_meta_is_the_template_with_numbered_placeholders() -> None:
-    assert T.meta_body(T.REMINDER_MINIMAL) == (
-        "Le saluda el asistente virtual de {{1}}. Tiene una cita el {{2}} a las {{3}}. "
-        "Recuerde llegar {{4}} minutos antes.{{5}}\n" + T.REMINDER_OPTIONS
-    )
+@pytest.mark.parametrize(
+    ("reply", "intent"),
+    [
+        ("1", Intent.CONFIRM),
+        ("2", Intent.CANCEL),
+        ("2 - Cancelo mi cita", Intent.CANCEL),
+        ("3", None),
+        ("3 - Deseo reprogramar mi cita", None),
+        ("1 - Cancelo mi cita", None),
+    ],
+)
+def test_the_reminder_has_two_options(reply: str, intent: Intent | None) -> None:
+    assert menu_option(reply, Menu.REMINDER) is intent
 
 
-def test_the_parameters_follow_the_placeholders_and_come_from_verified_facts() -> None:
-    minimal = T.meta_params(T.REMINDER_MINIMAL, _facts())
-    full = T.meta_params(T.REMINDER, _facts())
+@pytest.mark.parametrize(
+    ("reply", "menu", "intent", "answers"),
+    [
+        ("cancelar", Menu.REMINDER, Intent.CANCEL, True),
+        ("reprogramar", Menu.FIRST, Intent.RESCHEDULE, True),
+        ("reprogramar", Menu.REMINDER, Intent.RESCHEDULE, False),
+        ("gracias", Menu.FIRST, Intent.UNCLEAR, False),
+        ("confirmo la 1 y la 2", Menu.FIRST, Intent.CONFIRM, False),
+    ],
+)
+def test_words_answer_only_with_an_option_the_message_carries(
+    reply: str, menu: Menu, intent: Intent, answers: bool
+) -> None:
+    assert answers_menu(reply, menu, intent) is answers
 
-    assert minimal == (
-        "Clínica Ejemplo",
-        "martes 15 de diciembre",
-        "8:00 a.m.",
-        "30",
-        "Si tiene exámenes o imágenes previas, tráigalos.",
-    )
-    assert full[:4] == ("María", "Clínica Ejemplo", "Medicina General", "Juan Gómez")
+
+@pytest.mark.parametrize("template", [T.FIRST_MESSAGE, T.REMINDER])
+def test_the_body_sent_to_meta_is_the_template_with_numbered_placeholders(template: str) -> None:
+    body = T.meta_body(template)
+    params = T.meta_params(template, _facts())
+
+    assert "{{1}}, le saluda el asistente virtual de {{2}}." in body
+    for number, value in enumerate(params, start=1):
+        body = body.replace("{{" + str(number) + "}}", value)
+    # What Meta delivers is what the gate read, word for word.
+    assert body == T.render(template, _facts())
+    # Meta's limit on a template body.
+    assert len(body) <= 1024
 
 
-def test_a_parameter_never_holds_a_line_break_or_a_run_of_spaces() -> None:
-    """Meta rejects both inside a template variable."""
-    facts = VerifiedFacts(
-        clinic_name="Clínica   Ejemplo",
-        appointment_starts_at=dt.datetime(2026, 12, 15, 8, 0, tzinfo=BOGOTA),
-        appointment_duration_minutes=20,
-        arrive_minutes_early=30,
-        clinic_note="Traiga su orden.\nGracias.",
-    )
+def test_a_parameter_never_holds_a_line_break_or_a_run_of_spaces_or_nothing() -> None:
+    """Meta rejects all three inside a template variable."""
+    facts = replace(_facts(), clinic_name="Clínica   Ejemplo\nNorte", location_address=None)
 
-    for value in T.meta_params(T.REMINDER_MINIMAL, facts):
-        assert "\n" not in value and "  " not in value
+    for value in T.meta_params(T.REMINDER, facts):
+        assert value and "\n" not in value and "  " not in value
 
 
 def test_a_parameter_that_is_not_a_verified_fact_cannot_be_produced() -> None:

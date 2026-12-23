@@ -25,18 +25,20 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import itertools
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Final
 
-from sqlalchemy import select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
+from src.registry.models import Doctor
 from src.scheduling import booking
 from src.scheduling.availability import (
     Busy,
@@ -220,6 +222,75 @@ async def find_slots(
     caller's cue to escalate. It is never an exception: "no appointment is
     available" is an answer, not a failure.
     """
+    slots = await _open_slots(session, search, now=now)
+    if search.one_per_day:
+        return [
+            slot for slot, _ in _one_per_day(((s, search.doctor_id) for s in slots), search, limit)
+        ]
+    return list(itertools.islice(slots, limit))
+
+
+async def find_slots_for_specialty(
+    session: AsyncSession, search: SlotSearch, *, now: dt.datetime, limit: int
+) -> list[tuple[Slot, Doctor]]:
+    """One slot per date with any doctor of the same specialty as `search.doctor_id`, at
+    `search.location_id`, and whose it is (the client's rule for the date list).
+
+    When several doctors are free at the same time the patient's own doctor is the one listed.
+    """
+    doctors = await _same_specialty(session, search)
+    merged = [
+        (slot, doctor.id)
+        for doctor in doctors
+        for slot in await _open_slots(
+            session, dataclasses.replace(search, doctor_id=doctor.id), now=now
+        )
+    ]
+    # Stable, so at one start time the doctors keep their order: the patient's own first.
+    merged.sort(key=lambda found: found[0].start)
+    by_start = {slot.start: (slot, who) for slot, who in reversed(merged)}
+    by_id = {doctor.id: doctor for doctor in doctors}
+    chosen = _one_per_day((by_start[start] for start in sorted(by_start)), search, limit)
+    return [(slot, by_id[who]) for slot, who in chosen]
+
+
+async def _same_specialty(session: AsyncSession, search: SlotSearch) -> list[Doctor]:
+    """The active doctors who can see this patient instead, the patient's own first.
+
+    The same specialty is the clinic's catalogue entry when both have one, or the same name
+    written with other capitals or spaces. Another doctor counts only with weekly hours at the
+    site: a dated extra opening names no site, so it cannot show they work there.
+    """
+    own = await session.scalar(
+        select(Doctor).where(Doctor.clinic_id == search.clinic_id, Doctor.id == search.doctor_id)
+    )
+    if own is None:
+        return []
+    same = func.lower(func.trim(Doctor.specialty)) == own.specialty.strip().lower()
+    if own.specialty_id is not None:
+        same = or_(same, Doctor.specialty_id == own.specialty_id)
+    works_there = exists().where(
+        AvailabilityRule.clinic_id == Doctor.clinic_id,
+        AvailabilityRule.doctor_id == Doctor.id,
+    )
+    if search.location_id is not None:
+        works_there = works_there.where(AvailabilityRule.location_id == search.location_id)
+    found = await session.scalars(
+        select(Doctor)
+        .where(
+            Doctor.clinic_id == search.clinic_id,
+            Doctor.active.is_(True),
+            or_(Doctor.id == own.id, same & works_there),
+        )
+        .order_by(Doctor.id != own.id, Doctor.full_name, Doctor.id)
+    )
+    return list(found)
+
+
+async def _open_slots(
+    session: AsyncSession, search: SlotSearch, *, now: dt.datetime
+) -> Iterator[Slot]:
+    """Every free time of one doctor that fits the search, soonest first."""
     appointment_type = await session.get(AppointmentType, search.appointment_type_id)
     if appointment_type is None:
         raise ValueError(f"no appointment type {search.appointment_type_id}")
@@ -244,7 +315,7 @@ async def find_slots(
     # `open_windows` already returns nothing when neither source offers a
     # window, so the early exit was not needed, only early.
     if not rules and not exceptions:
-        return []  # the doctor has no schedule at all; nothing to offer
+        return iter(())  # the doctor has no schedule at all; nothing to offer
 
     busy = await _load_busy(
         session,
@@ -264,39 +335,30 @@ async def find_slots(
         buffer_minutes=appointment_type.buffer_minutes,
         now=now,
     )
-    if search.one_per_day:
-        return _one_per_day(slots, search, limit)
-    chosen: list[Slot] = []
-    for slot in slots:
-        if not _acceptable(slot, search):
-            continue
-        chosen.append(slot)
-        if len(chosen) == limit:
-            break
-    return chosen
+    return (slot for slot in slots if _acceptable(slot, search))
 
 
-def _one_per_day(slots: Iterable[Slot], search: SlotSearch, limit: int) -> list[Slot]:
-    """One slot on each of the first `limit` acceptable dates, soonest date first.
+def _one_per_day(
+    slots: Iterable[tuple[Slot, uuid.UUID]], search: SlotSearch, limit: int
+) -> list[tuple[Slot, uuid.UUID]]:
+    """One slot, with its doctor, on each of the first `limit` dates, soonest date first.
 
     The slots arrive in time order, so a date's slots are complete as soon as the
     next date starts, and the walk stops there rather than reading the whole range.
     """
-    by_day: dict[dt.date, list[Slot]] = {}
-    for slot in slots:
-        if not _acceptable(slot, search):
-            continue
+    by_day: dict[dt.date, list[tuple[Slot, uuid.UUID]]] = {}
+    for slot, doctor_id in slots:
         day = slot.local_start.date()
         if day not in by_day and len(by_day) == limit:
             break
-        by_day.setdefault(day, []).append(slot)
+        by_day.setdefault(day, []).append((slot, doctor_id))
     return [
         _spread(day_slots, position) if search.spread_times else day_slots[0]
         for position, day_slots in enumerate(by_day.values())
     ]
 
 
-def _spread(day_slots: list[Slot], position: int) -> Slot:
+def _spread(day_slots: list[tuple[Slot, uuid.UUID]], position: int) -> tuple[Slot, uuid.UUID]:
     """The slot that fraction of the way through this date's free times that
     `TIME_OF_DAY_SPREAD` gives the `position`-th date of the offer."""
     fraction = TIME_OF_DAY_SPREAD[position % len(TIME_OF_DAY_SPREAD)]

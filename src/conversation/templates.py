@@ -27,7 +27,7 @@ import string
 from typing import Final
 
 from src.conversation.facts import VerifiedFacts
-from src.conversation.validator import MessageKind
+from src.conversation.validator import ATTENDANCE_SENTENCE, MessageKind
 
 #: A fact a template needs but `verified_facts` does not hold renders as this
 #: rather than as "None". It never reaches a patient: `render` reports the
@@ -54,29 +54,35 @@ CANCELLED: Final = (
     "Si desea agendar una nueva, por favor llame a la clínica al {clinic_phone}."
 )
 
-#: Offered times are appended by `render_offer`, because the count varies.
-OFFER_INTRO: Final = "Estos son los horarios disponibles con {doctor}:"
+#: Opens the list of dates; the dates and the numbered options are appended by
+#: `render_offer`, because the count varies.
+OFFER_INTRO: Final = (
+    "Señor(a) {name}, a continuación se presentan las opciones disponibles para su cita "
+    "de {specialty}, a partir del {first_date}:"
+)
+#: The second group of dates.
+OFFER_MORE_INTRO: Final = (
+    "Señor(a) {name}, a continuación otras fechas disponibles para {specialty}:"
+)
 
-#: The two numbered choices that follow the dates (the client's request of 29
-#: November), so a patient answers with one number and types no word. They
-#: take the next two numbers after the last date, wherever that is: 6 and 7
-#: after five dates. `classify.offer_option` reads the reply against exactly
-#: this numbering.
-OFFER_OTHER_DATES: Final = "Quiero otras fechas"
-#: In the last group there is no third one to ask for, so the first option
-#: says what choosing it does instead of promising dates that are not there.
-OFFER_NONE_FIT: Final = "Ninguna de estas fechas"
+#: The numbered choices that follow the dates, on the numbers after the last date: 6 and 7
+#: after five dates. The second group is the last one, so there only "cancel" follows, as 6.
+#: `classify.offer_option` reads the reply against exactly this numbering.
+OFFER_OTHER_DATES: Final = "Otras fechas disponibles"
 OFFER_CANCEL: Final = "Cancelar la cita"
 
-OFFER_FOOTER: Final = "Responda con el número de la opción que prefiera."
+#: How to come prepared, shared by every message that names an appointment. The words are the
+#: client's (December 2026).
+_PREPARE: Final = (
+    "Recuerde que debe asistir {arrive} minutos antes de su cita. Si tiene exámenes para "
+    "revisión, por favor llévelos el día de su consulta."
+)
 
-#: The client's closing message once both rounds of dates are turned down. It says the
-#: current appointment stays (9 December): "no more appointments available" alone reads as if
-#: it had been cancelled.
-NO_MORE_OFFERS: Final = (
-    "No hay más citas disponibles por este medio. "
-    "Su cita actual se mantiene el {date} a las {time}. "
-    "Si desea una cita, por favor comuníquese con la clínica."
+#: Sent when the patient picks a date from the list. `{place_line}` is the site's address and
+#: the clinic's phone, each only where the clinic recorded it.
+RESCHEDULED: Final = (
+    "Señor(a) {name}, su cita de {specialty} ha sido reagendada exitosamente para el {date} "
+    "a las {time} con {doctor}.\n\n" + _PREPARE + "{place_line}"
 )
 
 #: Asked before any cancellation (9 December): one number or one tap cancels, and the agent
@@ -91,43 +97,60 @@ CANCEL_CONFIRM: Final = (
 
 CANCEL_KEPT: Final = "Su cita se mantiene para el {date} a las {time}."
 
-#: The reminder, written from the client's reference of 9 December. Three numbered answers,
-#: read against the last message we sent (`classify.reminder_option`), so a tap on a button
-#: and a typed digit are the same reply. `{note_line}` carries the clinic's own sentence
-#: ("bring your exams"); the options are the same in both versions.
-REMINDER_OPTIONS: Final = (
-    "Responda con el número de su opción:\n"
-    "1 - Confirmo mi asistencia.\n"
-    "2 - No podré asistir.\n"
-    "3 - Deseo reprogramar mi cita."
+_APPOINTMENT_DETAILS: Final = (
+    "tiene programada una cita médica para el {date} a las {time} en {clinic}:\n\n"
+    "Especialidad: {specialty}\n"
+    "Médico(a): {doctor}\n"
+    "Sede: {location}\n"
+    "Dirección: {address}\n"
+    "Teléfono: {clinic_phone}\n\n" + _PREPARE + "\n\n" + ATTENDANCE_SENTENCE + "\n\n"
+)
+_GREETING: Final = "Señor(a) {name}, le saluda el asistente virtual de {clinic}.\n\n"
+_THANKS: Final = "¡Muchas gracias por su atención!"
+
+#: The first message, sent as soon as the appointment is in the system. The client's text, and
+#: the one Meta approves (`meta_body`). Its options are read by `classify.menu_option`, so a
+#: tap on a button and a typed digit are the same reply.
+FIRST_MESSAGE: Final = (
+    _GREETING + "Le informamos que " + _APPOINTMENT_DETAILS + "Para nosotros es muy importante "
+    "saber si podrá asistir. Por favor indíquenos cómo desea proceder:\n\n"
+    "1 - Confirmo mi asistencia\n"
+    "2 - No podré asistir\n"
+    "3 - Deseo reprogramar mi cita\n\n" + _THANKS
 )
 
+#: The reminder, 48 and 24 hours ahead: the same message with two options.
 REMINDER: Final = (
-    "Señor(a) {name}, le saluda el asistente virtual de {clinic}. "
-    "Tiene una cita con estos detalles: Especialidad: {specialty}. Médico(a): {doctor}. "
-    "Fecha: {date}. Hora: {time}. Recuerde llegar {arrive} minutos antes.{note_line}\n"
-    + REMINDER_OPTIONS
+    _GREETING + "Le recordamos que " + _APPOINTMENT_DETAILS + "Por favor confirme su asistencia, "
+    "o avísenos si se le presentó un imprevisto:\n\n"
+    "1 - Confirmo mi asistencia\n"
+    "2 - Cancelo mi cita\n\n" + _THANKS
 )
 
-#: The same reminder without the patient's name, the specialty or the doctor. The client's
-#: counsel has not yet said whether those may travel by WhatsApp (they can reveal a
-#: condition), so this is the default; a clinic opts into the full text with the
-#: `reminder_detail` setting once the answer is yes.
-REMINDER_MINIMAL: Final = (
-    "Le saluda el asistente virtual de {clinic}. Tiene una cita el {date} a las {time}. "
-    "Recuerde llegar {arrive} minutos antes.{note_line}\n" + REMINDER_OPTIONS
+#: An answer that is none of the options gets a warning and then the whole message again, until
+#: the patient picks one (the client's rule).
+_WARNING: Final = "Señor(a) {name}, debe escoger solo una de las "
+INVALID_FIRST: Final = _WARNING + "3 opciones.\n\n" + FIRST_MESSAGE
+INVALID_REMINDER: Final = _WARNING + "2 opciones.\n\n" + REMINDER
+INVALID_CANCEL: Final = _WARNING + "2 opciones.\n\n" + CANCEL_CONFIRM
+OFFER_WARNING: Final = _WARNING + "opciones de la lista."
+
+#: The no-reply fallback (M4), sent when a WhatsApp message had no answer. Neither channel is
+#: read for replies, so both send the patient back to WhatsApp or to the clinic's phone, and
+#: neither names the specialty or the doctor: a text message or an inbox is read by whoever
+#: holds the phone or the account.
+SMS_REMINDER: Final = (
+    "{clinic}: Le recordamos que tiene una cita programada para el {date} a las {time}. "
+    "Por favor responda nuestro mensaje de WhatsApp o llame al {clinic_phone}. ¡Gracias!"
 )
-
-REMINDER_DETAIL_SETTING: Final = "reminder_detail"
-
-#: The no-reply fallback (M4): sent by SMS or email when the WhatsApp reminder had no answer.
-#: Neither channel is read for replies, so it sends the patient back to WhatsApp or the
-#: clinic's phone. Always the minimal detail, whatever the clinic's setting: a text message
-#: or an inbox is read by whoever holds the phone or the account.
-FALLBACK_REMINDER: Final = (
-    "{clinic}: le recordamos su cita el {date} a las {time}. "
-    "Para confirmarla o cambiarla, responda a nuestro mensaje de WhatsApp "
-    "o llame a la clínica al {clinic_phone}."
+EMAIL_SUBJECT: Final = "Recordatorio de su cita en {clinic}"
+EMAIL_REMINDER: Final = (
+    "Señor(a) {name},\n\n"
+    "Le saluda cordialmente el asistente virtual de {clinic}.\n\n"
+    "Le recordamos que tiene programada una cita para el {date} a las {time} en {clinic}.\n\n"
+    "Le enviamos un mensaje por WhatsApp para que confirme su asistencia o nos avise si se le "
+    "presentó un imprevisto. Le agradecemos responderlo. Si prefiere, también puede llamarnos "
+    "al {clinic_phone}.\n\n" + _THANKS
 )
 
 #: The emergency-contact notice (M4). Nothing about the patient, the appointment or their
@@ -208,9 +231,11 @@ NO_APPOINTMENT: Final = (
 KINDS: Final[dict[str, MessageKind]] = {
     CONFIRMED: MessageKind.CONFIRMATION,
     CANCELLED: MessageKind.CANCELLATION,
+    RESCHEDULED: MessageKind.CONFIRMATION,
+    FIRST_MESSAGE: MessageKind.REMINDER,
     REMINDER: MessageKind.REMINDER,
-    REMINDER_MINIMAL: MessageKind.REMINDER,
-    FALLBACK_REMINDER: MessageKind.REMINDER,
+    SMS_REMINDER: MessageKind.REMINDER,
+    EMAIL_REMINDER: MessageKind.REMINDER,
     OFFER_INTRO: MessageKind.SLOT_OFFER,
 }
 
@@ -227,9 +252,13 @@ class MissingFact(Exception):
 def _values(facts: VerifiedFacts) -> dict[str, str]:
     """Every value a template may use, from verified facts; `MISSING` where one is absent."""
     slot = facts.all_times()[0] if facts.all_times() else None
+    address = facts.location_address.rstrip(". ") if facts.location_address else ""
+    phone = f"Teléfono: {facts.clinic_phone}" if facts.clinic_phone else ""
+    place = ". ".join(part for part in (address, phone) if part)
     return {
         "date": slot.date_text if slot else MISSING,
         "time": slot.time_text if slot else MISSING,
+        "first_date": facts.offered_slots[0].date_text if facts.offered_slots else MISSING,
         "doctor": facts.doctor_name or MISSING,
         "specialty": facts.specialty or MISSING,
         "location": facts.location_name or MISSING,
@@ -239,11 +268,13 @@ def _values(facts: VerifiedFacts) -> dict[str, str]:
         "arrive": (
             str(facts.arrive_minutes_early) if facts.arrive_minutes_early is not None else MISSING
         ),
+        # A site with no recorded address still gets its message: Meta rejects an empty
+        # variable, and a message withheld for this would leave the patient with nothing.
+        "address": address or "consulte con la clínica",
         # Optional: empty when the clinic has not configured them, and never
         # reported as missing.
-        "address_line": (
-            f" Dirección: {facts.location_address.rstrip('. ')}." if facts.location_address else ""
-        ),
+        "place_line": f"\n\n{place}" if place else "",
+        "address_line": f" Dirección: {address}." if address else "",
         "note_line": f" {facts.clinic_note}" if facts.clinic_note else "",
     }
 
@@ -289,24 +320,19 @@ def meta_params(template: str, facts: VerifiedFacts) -> tuple[str, ...]:
 
     Raises `MissingFact` for a fact that is not there, exactly as `render` does, so a
     template message can no more carry a value no tool established than a reply can.
-    Meta forbids a line break or a run of spaces inside a parameter, so the clinic's note
-    (which starts with a space in the rendered text) is passed trimmed.
+    Meta forbids a line break or a run of spaces inside a parameter, so each is passed on one
+    line with single spaces.
     """
-    rendered = {name: value for name, value in _values(facts).items()}
+    rendered = _values(facts)
     missing = [name for name in _fields(template) if rendered.get(name) == MISSING]
     if missing:
         raise MissingFact(f"template needs facts that are not verified: {', '.join(missing)}")
-    return tuple(" ".join(str(rendered[name]).split()) for name in _fields(template))
-
-
-def render_reminder(facts: VerifiedFacts, *, detail: str = "minimal") -> str:
-    """The reminder at the detail the clinic allows: "full" or, by default, "minimal"."""
-    return render(REMINDER if detail == "full" else REMINDER_MINIMAL, facts)
+    return tuple(" ".join(rendered[name].split()) for name in _fields(template))
 
 
 def render_offer(facts: VerifiedFacts) -> str:
-    """The slot offer, numbered so a reply of "2" is unambiguous: the dates,
-    then "other dates" and "cancel" as the next two numbers.
+    """The list of dates, numbered so a reply of "2" is unambiguous: the dates, each with its
+    time and doctor, then "other dates" (first group only) and "cancel" on the next numbers.
 
     Numbered rather than relying on the patient retyping a date: a reply of
     "2" is a choice this code can resolve against the offer it sent, while
@@ -314,13 +340,13 @@ def render_offer(facts: VerifiedFacts) -> str:
     """
     if not facts.offered_slots:
         raise MissingFact("an offer with no slots is not an offer")
-    lines = [render(OFFER_INTRO, facts)]
-    lines.extend(
-        f"{index}. {slot.date_text} a las {slot.time_text}"
-        for index, slot in enumerate(facts.offered_slots, start=1)
-    )
-    dates = len(facts.offered_slots)
-    lines.append(f"{dates + 1}. {OFFER_NONE_FIT if facts.last_offer else OFFER_OTHER_DATES}")
-    lines.append(f"{dates + 2}. {OFFER_CANCEL}")
-    lines.append(OFFER_FOOTER)
-    return "\n".join(lines)
+    lines = [render(OFFER_WARNING, facts), ""] if facts.offer_repeated else []
+    lines += [render(OFFER_MORE_INTRO if facts.last_offer else OFFER_INTRO, facts), ""]
+    options = [
+        ", ".join(filter(None, (slot.date_text, slot.time_text, slot.doctor_name)))
+        for slot in facts.offered_slots
+    ]
+    dates = len(options)
+    options += [OFFER_CANCEL] if facts.last_offer else [OFFER_OTHER_DATES, OFFER_CANCEL]
+    numbered = [f"{number}. {option}" for number, option in enumerate(options, start=1)]
+    return "\n".join([*lines, *numbered[:dates], "", *numbered[dates:]])

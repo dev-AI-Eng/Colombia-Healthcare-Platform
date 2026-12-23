@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.audit.context import AuditContext
 from src.channels.provider import FakeProvider, Outbound, OutboundKind
 from src.core.tenancy import ClinicScope, apply_clinic_scope
-from src.scheduling.models import Appointment
+from src.registry.models import Clinic
+from src.scheduling.models import Appointment, Menu
 from src.workers import reminder_dispatch as rd
 from tests.integration.factories import PHONE, Graph, appointment, at, create_graph
 
@@ -30,13 +31,17 @@ class _FailingProvider(FakeProvider):
 async def _due(session: AsyncSession, **graph_options: object) -> tuple[Graph, object, dt.datetime]:
     """A consenting patient whose appointment starts in ten hours: inside the 24h window."""
     graph = await create_graph(session, hours=True, **graph_options)  # type: ignore[arg-type]
+    clinic = await session.get(Clinic, graph.clinic_id)
+    assert clinic is not None
+    clinic.settings = {"public_phone_e164": "+576015550100"}
     row = appointment(graph, at(3, 9, 0))
+    row.first_message_sent_at = at(3, 9, 0) - dt.timedelta(days=5)
     session.add(row)
     await session.flush()
     return graph, row, at(3, 9, 0) - dt.timedelta(hours=10)
 
 
-async def test_a_due_reminder_goes_out_as_the_minimal_template_to_the_patients_number(
+async def test_a_due_reminder_goes_out_as_the_approved_template_to_the_patients_number(
     session: AsyncSession,
 ) -> None:
     graph, row, now = await _due(session, consent=True)
@@ -49,13 +54,12 @@ async def test_a_due_reminder_goes_out_as_the_minimal_template_to_the_patients_n
     assert (sent.kind, sent.to, sent.template) == (
         OutboundKind.TEMPLATE,
         PHONE,
-        rd.TEMPLATE_MINIMAL,
+        rd.TEMPLATE_REMINDER,
     )
-    clinic, date, time, arrive, note = sent.params
-    assert clinic == "Clínica Prueba" and arrive == "30" and note.startswith("Si tiene exámenes")
-    assert date and time.endswith(("a.m.", "p.m."))
-    # the minimal reminder carries nothing that can reveal a condition
-    assert not any(word in " ".join(sent.params) for word in ("Medicina", "Gómez"))
+    name, clinic, _, time, _, specialty, doctor, site, address, phone, arrive = sent.params
+    assert (name, clinic, specialty) == ("Ana", "Clínica Prueba", "Medicina General")
+    assert doctor == "Sara Betancur de la Cruz" and (site, address) == ("Sede", "Calle 1 # 2-3")
+    assert time == "9:00 a.m." and (phone, arrive) == ("+576015550100", "30")
     await session.refresh(row)
     assert row.reminder_24h_sent is True  # type: ignore[attr-defined]
 
@@ -112,47 +116,51 @@ async def test_a_reminder_that_cannot_be_filled_is_skipped_not_sent_with_a_gap(
     assert row.reminder_24h_sent is False  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("setting", [None, "minimal", "everything", ""])
-async def test_only_the_word_full_enables_the_detailed_reminder(
-    session: AsyncSession, setting: str | None
-) -> None:
-    from sqlalchemy import text
-
-    from src.conversation.templates import REMINDER_DETAIL_SETTING
-
-    graph, _, now = await _due(session, consent=True)
-    if setting is not None:
-        await session.execute(
-            text("UPDATE app.clinics SET settings = settings || CAST(:s AS jsonb) WHERE id = :id"),
-            {"s": f'{{"{REMINDER_DETAIL_SETTING}": "{setting}"}}', "id": graph.clinic_id},
-        )
+async def test_the_first_message_goes_out_once_and_opens_its_menu(session: AsyncSession) -> None:
+    graph, row, _ = await _due(session, consent=True)
+    row.first_message_sent_at = None  # type: ignore[attr-defined]
+    await session.flush()
+    now = at(1, 10, 0)
     provider = FakeProvider()
 
-    await rd.dispatch_due(session, clinic_id=graph.clinic_id, now=now, provider=provider)
-
-    assert provider.sent[0].template == rd.TEMPLATE_MINIMAL
-
-
-async def test_the_detailed_reminder_is_sent_only_when_the_clinic_opts_in(
-    session: AsyncSession,
-) -> None:
-    from sqlalchemy import text
-
-    from src.conversation.templates import REMINDER_DETAIL_SETTING
-
-    graph, _, now = await _due(session, consent=True)
-    await session.execute(
-        text("UPDATE app.clinics SET settings = settings || CAST(:s AS jsonb) WHERE id = :id"),
-        {"s": f'{{"{REMINDER_DETAIL_SETTING}": "full"}}', "id": graph.clinic_id},
-    )
-    provider = FakeProvider()
-
-    await rd.dispatch_due(session, clinic_id=graph.clinic_id, now=now, provider=provider)
+    for _ in range(2):
+        await rd.dispatch_due(session, clinic_id=graph.clinic_id, now=now, provider=provider)
 
     [sent] = provider.sent
-    assert sent.template == rd.TEMPLATE_FULL
-    name, clinic, specialty, doctor, *_ = sent.params
-    assert name and clinic == "Clínica Prueba" and specialty and doctor
+    assert sent.template == rd.TEMPLATE_FIRST
+    await session.refresh(row)
+    assert (row.first_message_sent_at, row.last_menu, row.menu_misses) == (  # type: ignore[attr-defined]
+        now,
+        Menu.FIRST,
+        0,
+    )
+    assert row.reminded_at == now, "the no-reply clock did not start"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("limit", "sent"), [(1, 1), (2, 2), (None, 2), ("5", 2), (0, 2)])
+async def test_first_messages_stop_at_the_clinics_daily_limit(
+    session: AsyncSession, limit: object, sent: int
+) -> None:
+    """Meta counts the patients a number writes to first in 24 hours. What does not fit today
+    stays due and goes out when the window has moved on."""
+    graph, row, _ = await _due(session, consent=True)
+    row.first_message_sent_at = None  # type: ignore[attr-defined]
+    session.add(appointment(graph, at(4, 9, 0)))
+    clinic = await session.get(Clinic, graph.clinic_id)
+    assert clinic is not None
+    if limit is not None:
+        clinic.settings = {**clinic.settings, rd.DAILY_LIMIT_SETTING: limit}
+    await session.flush()
+    provider = FakeProvider()
+
+    for minutes in (0, 5):
+        await rd.dispatch_due(
+            session, clinic_id=graph.clinic_id, now=at(1, 10, minutes), provider=provider
+        )
+    assert len(provider.sent) == sent
+
+    await rd.dispatch_due(session, clinic_id=graph.clinic_id, now=at(2, 10, 1), provider=provider)
+    assert len([m for m in provider.sent if m.template == rd.TEMPLATE_FIRST]) == 2
 
 
 async def test_the_worker_entry_point_scopes_audits_and_commits(session: AsyncSession) -> None:

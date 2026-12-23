@@ -34,6 +34,9 @@ from tests.integration.factories import Graph, appointment, at, create_graph
 #: The sweep runs at this instant in every test, so "due" is unambiguous.
 NOW = at(10, 8)
 
+#: Days ahead of every appointment here, so its reminders are not held back.
+LONG_BEFORE = at(1, 8) - dt.timedelta(days=1)
+
 
 @pytest.fixture(autouse=True)
 def _audited(staff_context: AuditContext) -> AuditContext:
@@ -49,8 +52,11 @@ async def _add(
     status: AppointmentStatus = AppointmentStatus.CONFIRMED,
     sent_48h: bool = False,
     sent_24h: bool = False,
+    first_message: dt.datetime | None = LONG_BEFORE,
 ) -> Appointment:
+    """An appointment that has had its first message, days ahead, unless a test says otherwise."""
     row = appointment(graph, start, status=status)
+    row.first_message_sent_at = first_message
     row.reminder_48h_sent = sent_48h
     row.reminder_24h_sent = sent_24h
     session.add(row)
@@ -403,3 +409,95 @@ async def test_a_reminder_is_due_only_on_a_channel_the_patient_agreed_to(
     )
 
     assert bool(found) is due
+
+
+# ------------------------------------------------- the first message (client, December 2026)
+
+
+@pytest.mark.parametrize(("hours_ahead", "due"), [(47, []), (48, ["48h"]), (72, ["48h"])])
+async def test_an_appointment_close_to_its_first_message_gets_no_reminder(
+    session: AsyncSession, hours_ahead: int, due: list[str]
+) -> None:
+    """The client's rule: less than 48 hours away when the first message went out, that
+    message is the only one."""
+    graph = await create_graph(session, consent=True)
+    start = at(12, 7)
+    await _add(session, graph, start, first_message=start - dt.timedelta(hours=hours_ahead))
+
+    found = await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=NOW)
+
+    assert [d.kind for d in found] == due
+
+
+async def test_no_reminder_goes_out_before_the_first_message(session: AsyncSession) -> None:
+    graph = await create_graph(session, consent=True)
+    await _add(session, graph, at(12, 7), first_message=None)
+
+    assert await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=NOW) == []
+    [due] = await reminders.first_messages_due(
+        session, clinic_id=graph.clinic_id, now=NOW, limit=10
+    )
+    assert due.kind == "first"
+
+
+async def test_the_first_message_is_due_once_nearest_first_and_within_the_limit(
+    session: AsyncSession,
+) -> None:
+    graph = await create_graph(session, consent=True)
+    later = await _add(session, graph, at(20, 9), first_message=None)
+    sooner = await _add(session, graph, at(11, 9), first_message=None)
+    await _add(session, graph, at(9, 9), first_message=None)  # past
+
+    async def due(limit: int) -> list[object]:
+        found = await reminders.first_messages_due(
+            session, clinic_id=graph.clinic_id, now=NOW, limit=limit
+        )
+        return [d.appointment_id for d in found]
+
+    assert await due(1) == [sooner.id]
+    assert await due(10) == [sooner.id, later.id]
+    assert await due(0) == [] and await due(-3) == []
+    await reminders.mark_sent(
+        session, clinic_id=graph.clinic_id, appointment_id=sooner.id, kind="first", now=NOW
+    )
+    assert await due(10) == [later.id]
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "sends"), [(6, 59, False), (7, 0, True), (18, 59, True), (19, 0, False)]
+)
+async def test_first_messages_keep_to_the_day(
+    session: AsyncSession, hour: int, minute: int, sends: bool
+) -> None:
+    graph = await create_graph(session, consent=True)
+    await _add(session, graph, at(20, 9), first_message=None)
+
+    found = await reminders.first_messages_due(
+        session, clinic_id=graph.clinic_id, now=at(10, hour, minute), limit=10
+    )
+
+    assert bool(found) is sends
+
+
+async def test_without_consent_there_is_no_first_message(session: AsyncSession) -> None:
+    graph = await create_graph(session)
+    await _add(session, graph, at(20, 9), first_message=None)
+
+    assert (
+        await reminders.first_messages_due(session, clinic_id=graph.clinic_id, now=NOW, limit=10)
+        == []
+    )
+
+
+async def test_no_reminder_interrupts_a_patient_choosing_a_date(session: AsyncSession) -> None:
+    from src.scheduling.models import Menu
+
+    graph = await create_graph(session, consent=True)
+    row = await _add(session, graph, at(12, 7))
+    row.last_menu, row.menu_misses = Menu.OFFER, 0
+    await session.flush()
+
+    assert await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=NOW) == []
+    row.menu_misses = None  # chosen, or closed by the ladder
+    await session.flush()
+    assert len(await reminders.reminders_due(session, clinic_id=graph.clinic_id, now=NOW)) == 1

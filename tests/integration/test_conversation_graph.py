@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import uuid
 
 import pytest
 from sqlalchemy import func, select
@@ -48,8 +49,8 @@ from src.identity.models import (
     EvidenceKind,
     PhoneBinding,
 )
-from src.registry.models import Clinic, DocumentType, Location, Patient
-from src.scheduling import booking
+from src.registry.models import Clinic, Doctor, DocumentType, Location, Patient
+from src.scheduling import booking, reminders
 from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
@@ -135,6 +136,18 @@ def _templated_generator(kind: MessageKind, template: str):
         return Draft(text=text, kind=kind, templated=True)
 
     return generate
+
+
+def _before_hours() -> dt.datetime:
+    """06:00 tomorrow in Bogotá: a fixed point before any doctor's day starts.
+
+    Tests that offer dates used the real clock, and the test doctor works until
+    noon, so a run between 11:00 and 12:00 offered today's last times and the
+    step forty minutes later no longer could. From 06:00 every offered time is
+    hours away, whenever the suite runs.
+    """
+    tomorrow = dt.datetime.now(tz=BOGOTA).date() + dt.timedelta(days=1)
+    return dt.datetime.combine(tomorrow, dt.time(6, 0), tzinfo=BOGOTA).astimezone(dt.UTC)
 
 
 def _deps(
@@ -1052,7 +1065,7 @@ async def test_a_model_that_writes_any_fact_never_reaches_the_patient(
 
 _BY_INTENT = {
     Intent.CONFIRM: (MessageKind.CONFIRMATION, T.CONFIRMED),
-    Intent.CHOOSE: (MessageKind.CONFIRMATION, T.CONFIRMED),
+    Intent.CHOOSE: (MessageKind.CONFIRMATION, T.RESCHEDULED),
     Intent.CANCEL: (MessageKind.CANCELLATION, T.CANCELLED),
     Intent.RESCHEDULE: (MessageKind.SLOT_OFFER, T.OFFER_INTRO),
     Intent.UNCLEAR: (MessageKind.FALLBACK, T.NOT_UNDERSTOOD),
@@ -1132,7 +1145,7 @@ async def test_a_full_reschedule_conversation_moves_the_appointment(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     offered = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     assert offered["intent"] is Intent.RESCHEDULE
@@ -1146,7 +1159,7 @@ async def test_a_full_reschedule_conversation_moves_the_appointment(
     assert chosen["intent"] is Intent.CHOOSE
     assert chosen["stop"] is None, chosen.get("stop")
     out = chosen["outbound_text"]
-    assert out and "confirmada" in out
+    assert out and "ha sido reagendada exitosamente" in out
     assert second.date_text in out and second.time_text in out
 
     await session.refresh(original)
@@ -1172,7 +1185,7 @@ async def test_one_after_an_offer_picks_the_first_time_not_a_confirmation(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     offered = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     first = offered["verified_facts"].offered_slots[0]
@@ -1222,12 +1235,8 @@ async def test_confirming_twice_restates_the_confirmation(session: AsyncSession)
     assert booked.status is AppointmentStatus.CONFIRMED
 
 
-@pytest.mark.parametrize(
-    ("reply", "expected"),
-    [("Si, confirmo", AppointmentStatus.CONFIRMED), ("Cancelar", AppointmentStatus.CANCELLED)],
-)
-async def test_after_an_offer_si_or_cancelar_act_on_the_real_appointment(
-    session: AsyncSession, reply: str, expected: AppointmentStatus
+async def test_after_an_offer_cancelar_acts_on_the_real_appointment(
+    session: AsyncSession,
 ) -> None:
     """The offers are held for the patient but are not their appointment. An
     offered time earlier than the original would otherwise be "the next
@@ -1235,19 +1244,18 @@ async def test_after_an_offer_si_or_cancelar_act_on_the_real_appointment(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     assert await _offer_holds(session, original)
-    answered = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
-    if expected is AppointmentStatus.CANCELLED:
-        # Asked first: the offers are still held and nothing is cancelled until "1".
-        assert answered["stop"] is Stop.CONFIRM_CANCEL
-        assert await _offer_holds(session, original)
-        await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
+    answered = await _run(session, graph, "Cancelar", deps=deps, now=now + dt.timedelta(minutes=1))
+    # Asked first: the offers are still held and nothing is cancelled until "1".
+    assert answered["stop"] is Stop.CONFIRM_CANCEL
+    assert await _offer_holds(session, original)
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
 
     await session.refresh(original)
-    assert original.status is expected
+    assert original.status is AppointmentStatus.CANCELLED
     assert await _offer_holds(session, original) == [], "the offers outlived the answer"
 
 
@@ -1259,7 +1267,7 @@ async def test_a_choice_after_the_offers_expire_is_offered_again(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     late = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=20))
@@ -1282,7 +1290,7 @@ async def test_asking_again_replaces_the_offer_rather_than_adding_to_it(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     count = len(first["verified_facts"].offered_slots)
@@ -1295,7 +1303,7 @@ async def test_a_number_that_names_no_offer_moves_nothing(session: AsyncSession)
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     result = await _run(session, graph, "9", deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1308,8 +1316,8 @@ async def test_a_number_that_names_no_offer_moves_nothing(session: AsyncSession)
 # ------------------------------------- the client's reschedule rounds (M3 QA)
 #
 # Five dates, one per day, within the rest of this month and the next. If none
-# works, five different dates. If none works again, a closing message and a
-# case for staff. Holds, the exclusion constraint and the gate are unchanged.
+# works, five different dates, and that list stands until the patient picks one
+# of its options. Holds, the exclusion constraint and the gate are unchanged.
 
 
 def _dates(result: dict) -> list[dt.date]:
@@ -1341,7 +1349,7 @@ async def test_the_offered_times_are_spread_through_the_day(session: AsyncSessio
         graph,
         "Quiero otra fecha",
         deps=_by_intent_deps(session),
-        now=dt.datetime.now(tz=dt.UTC),
+        now=_before_hours(),
     )
 
     slots = offered["verified_facts"].offered_slots
@@ -1357,7 +1365,7 @@ async def test_the_first_round_offers_five_different_dates_inside_the_window(
 ) -> None:
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     offered = await _run(
         session, graph, "Quiero otra fecha", deps=_by_intent_deps(session), now=now
@@ -1375,7 +1383,7 @@ async def test_when_none_works_five_different_dates_are_offered(session: AsyncSe
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     second = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1391,7 +1399,7 @@ async def test_a_date_picked_in_the_second_round_is_booked(session: AsyncSession
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     second = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1411,30 +1419,29 @@ async def test_a_date_picked_in_the_second_round_is_booked(session: AsyncSession
     assert moved.during.lower == second["verified_facts"].offered_slots[2].starts_at
 
 
-async def test_after_two_rounds_turned_down_the_closing_message_is_sent(
-    session: AsyncSession,
+@pytest.mark.parametrize("reply", ["ninguna", "no", "otras fechas", "7", "gracias"])
+async def test_the_last_group_is_repeated_until_one_of_its_options_is_picked(
+    session: AsyncSession, reply: str
 ) -> None:
-    """Nothing is booked or cancelled, no time stays held, and staff get a
-    case so a patient the channel could not serve is not lost."""
+    """The client's rule: no third group and no closing message."""
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
-    await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
-    last = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=2))
+    last = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
+    again = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=2))
 
-    assert last["stop"] is Stop.OFFER_ROUNDS_EXHAUSTED
-    assert last["intent"] is Intent.RESCHEDULE, "the screen must show what the turn did"
-    assert last["outbound_text"].startswith("No hay más citas disponibles por este medio.")
-    assert "Su cita actual se mantiene el" in last["outbound_text"]
-    assert last["escalation_id"] is not None
-    case = await session.get(Escalation, last["escalation_id"])
-    assert case is not None and case.reason.value == "no_acceptable_slot"
-    assert await _offer_holds(session, original) == []
+    assert again["stop"] is None and again["escalation_id"] is None
+    assert again["outbound_text"] == (
+        "Señor(a) Ana, debe escoger solo una de las opciones de la lista.\n\n"
+        + last["outbound_text"]
+    )
     await session.refresh(original)
     assert original.status is AppointmentStatus.SCHEDULED
+    chosen = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=3))
+    assert chosen["intent"] is Intent.CHOOSE
 
 
 async def test_a_bare_no_to_an_offer_asks_again_rather_than_cancelling(
@@ -1445,7 +1452,7 @@ async def test_a_bare_no_to_an_offer_asks_again_rather_than_cancelling(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     answer = await _run(session, graph, "no", deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1463,7 +1470,7 @@ async def test_turned_down_dates_are_remembered_after_their_holds_are_swept(
     graph = await _clinic_with_patient(session)
     await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     later = now + dt.timedelta(minutes=40)
 
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
@@ -1480,7 +1487,7 @@ async def test_a_new_reschedule_a_day_later_starts_from_the_first_round(
     graph = await _clinic_with_patient(session)
     await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1506,7 +1513,7 @@ async def test_a_late_pick_offers_the_same_dates_again_and_uses_no_round(
     graph = await _clinic_with_patient(session)
     await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     late = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=20))
@@ -1528,14 +1535,14 @@ async def test_a_late_pick_in_the_second_round_is_offered_again_not_closed(
     graph = await _clinic_with_patient(session)
     await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     second = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
     late = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=20))
 
     assert late["stop"] is None
-    assert late["outbound_text"] != T.NO_MORE_OFFERS
+    assert late["verified_facts"].offer_repeated is False, "a late pick was warned about"
     assert _dates(late) == _dates(second)
 
 
@@ -1547,7 +1554,7 @@ async def test_a_number_after_the_holds_are_swept_is_not_a_confirmation(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     later = now + dt.timedelta(minutes=40)
 
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
@@ -1729,7 +1736,7 @@ async def test_a_reply_that_refuses_or_is_unclear_never_books_a_date(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
@@ -1997,7 +2004,7 @@ async def test_another_patients_lapsed_offer_does_not_shrink_this_ones(
     graph = await _clinic_with_patient(session)
     await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     other = await _another_patient(session, graph, "+573009990001")
     assert other.phone_e164 is not None
@@ -2025,7 +2032,7 @@ async def _after_the_first_group(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     first = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     return graph, original, deps, now, first
 
@@ -2036,7 +2043,7 @@ async def test_the_first_offer_lists_other_dates_and_cancel_as_options_six_and_s
     _, _, _, _, first = await _after_the_first_group(session)
 
     lines = first["outbound_text"].splitlines()
-    assert lines[6] == "6. Quiero otras fechas" and lines[7] == "7. Cancelar la cita"
+    assert lines[-2:] == ["6. Otras fechas disponibles", "7. Cancelar la cita"]
     assert first["verified_facts"].last_offer is False
 
 
@@ -2051,27 +2058,8 @@ async def test_option_six_brings_the_second_group_and_it_is_the_last(
     assert len(_dates(second)) == 5
     assert not set(_dates(first)) & set(_dates(second)), "the second group repeated a date"
     lines = second["outbound_text"].splitlines()
-    assert lines[6] == "6. Ninguna de estas fechas" and lines[7] == "7. Cancelar la cita"
+    assert lines[-1] == "6. Cancelar la cita" and "Otras fechas disponibles" not in lines
     assert second["verified_facts"].last_offer is True
-
-
-async def test_option_six_in_the_last_group_is_the_closing_message(
-    session: AsyncSession,
-) -> None:
-    """The client's flow: a patient who does not choose from the second group is
-    told there are no more appointments, a case is opened, nothing is booked."""
-    graph, original, deps, now, _ = await _after_the_first_group(session)
-    await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=1))
-
-    last = await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=2))
-
-    assert last["stop"] is Stop.OFFER_ROUNDS_EXHAUSTED
-    assert last["outbound_text"].startswith("No hay más citas disponibles por este medio.")
-    assert "Su cita actual se mantiene el" in last["outbound_text"]
-    assert last["escalation_id"] is not None
-    assert await _offer_holds(session, original) == []
-    await session.refresh(original)
-    assert original.status is AppointmentStatus.SCHEDULED
 
 
 @pytest.mark.parametrize("reply", ["7", "opción 7", "la séptima", "siete", "cancelar"])
@@ -2091,12 +2079,12 @@ async def test_option_seven_cancels_the_appointment_and_releases_the_offers(
     assert await _offer_holds(session, original) == [], "the offers outlived the cancellation"
 
 
-async def test_option_seven_in_the_last_group_cancels_too(session: AsyncSession) -> None:
+async def test_option_six_in_the_last_group_cancels(session: AsyncSession) -> None:
     graph, original, deps, now, _ = await _after_the_first_group(session)
     await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=1))
 
     answer = await _cancel_confirmed(
-        session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=2)
+        session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=2)
     )
 
     assert answer["intent"] is Intent.CANCEL
@@ -2165,24 +2153,30 @@ async def test_other_dates_in_natural_wording_brings_the_second_group(
         "la sexta o la séptima",
         "a las 3",
         "8",
+        "confirmo",
+        "gracias",
+        "",
     ],
 )
 async def test_an_ambiguous_or_negative_reply_books_and_cancels_nothing(
     session: AsyncSession, reply: str
 ) -> None:
     """The safety rule of the client's request: if the reply is ambiguous or
-    negative, nothing is booked and nothing is cancelled. The patient is told the
-    message was not understood and the offered times stay held for them."""
-    graph, original, deps, now, _ = await _after_the_first_group(session)
-    held = {h.id for h in await _offer_holds(session, original)}
+    negative, nothing is booked and nothing is cancelled. The patient gets the
+    warning and the same list, and its times stay held for them."""
+    graph, original, deps, now, first = await _after_the_first_group(session)
+    held = {h.during for h in await _offer_holds(session, original)}
 
     answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
 
     assert answer["intent"] is not Intent.CHOOSE
-    assert answer["outbound_text"].startswith("No logramos entender"), answer["outbound_text"]
+    assert answer["outbound_text"] == (
+        "Señor(a) Ana, debe escoger solo una de las opciones de la lista.\n\n"
+        + first["outbound_text"]
+    )
     await session.refresh(original)
     assert original.status is AppointmentStatus.SCHEDULED
-    assert {h.id for h in await _offer_holds(session, original)} == held
+    assert {h.during for h in await _offer_holds(session, original)} == held
 
 
 # ------------- the funnel sees what the conversation does (ADR-14, M4)
@@ -2228,19 +2222,23 @@ async def test_cancelling_through_the_graph_records_the_patient_and_the_channel(
     assert ("cancelled", "patient", "simulator") in await _events_of(session)
 
 
-# ------------- the reminder's three numbered options (client's reference, 9 December)
+# ------------- the numbered options of the messages the clinic sends
 
 
-async def _reminded(session: AsyncSession) -> tuple[Graph, Appointment, Dependencies, dt.datetime]:
-    """A patient whose appointment has had its reminder, with no offer open."""
+async def _reminded(
+    session: AsyncSession, kind: reminders.ReminderKind = "first"
+) -> tuple[Graph, Appointment, Dependencies, dt.datetime]:
+    """A patient whose appointment has just had its first message, or a reminder."""
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
-    original.reminder_24h_sent = True
-    await session.flush()
-    return graph, original, _by_intent_deps(session), dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
+    await reminders.mark_sent(
+        session, clinic_id=graph.clinic_id, appointment_id=original.id, kind=kind, now=now
+    )
+    return graph, original, _by_intent_deps(session), now
 
 
-async def test_two_after_a_reminder_cancels_and_says_so(session: AsyncSession) -> None:
+async def test_two_after_the_first_message_cancels_and_says_so(session: AsyncSession) -> None:
     graph, original, deps, now = await _reminded(session)
 
     answer = await _cancel_confirmed(session, graph, "2", deps=deps, now=now)
@@ -2251,7 +2249,7 @@ async def test_two_after_a_reminder_cancels_and_says_so(session: AsyncSession) -
     assert original.status is AppointmentStatus.CANCELLED
 
 
-async def test_three_after_a_reminder_offers_new_dates_and_cancels_nothing(
+async def test_three_after_the_first_message_offers_new_dates_and_cancels_nothing(
     session: AsyncSession,
 ) -> None:
     graph, original, deps, now = await _reminded(session)
@@ -2259,7 +2257,7 @@ async def test_three_after_a_reminder_offers_new_dates_and_cancels_nothing(
     answer = await _run(session, graph, "3", deps=deps, now=now)
 
     assert answer["intent"] is Intent.RESCHEDULE
-    assert answer["outbound_text"].splitlines()[0].startswith("Estos son los horarios")
+    assert "se presentan las opciones disponibles" in answer["outbound_text"]
     await session.refresh(original)
     assert original.status is AppointmentStatus.SCHEDULED
 
@@ -2321,7 +2319,7 @@ async def _asked(session: AsyncSession, text: str = "cancelar"):  # type: ignore
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     asked = await _run(session, graph, text, deps=deps, now=now)
     return graph, original, deps, now, asked
 
@@ -2376,19 +2374,44 @@ async def test_an_answer_that_is_neither_yes_nor_no_cancels_nothing(
 
     assert answer["intent"] is not Intent.CANCEL
     await session.refresh(original)
-    assert original.status is AppointmentStatus.SCHEDULED and original.cancel_asked_at is None
+    assert original.status is AppointmentStatus.SCHEDULED
+    assert answer["outbound_text"].startswith(
+        "Señor(a) Ana, debe escoger solo una de las 2 opciones.\n\n¿Desea cancelar su cita del"
+    )
+
+    # The question still stands, so the next clear answer settles it.
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CANCELLED
 
 
-async def test_a_question_left_unanswered_for_ten_minutes_is_forgotten(
+async def test_a_late_answer_to_the_question_is_asked_again_and_never_confirms(
     session: AsyncSession,
 ) -> None:
-    """A "1" an hour later is a new conversation: it confirms, it does not cancel."""
+    """The question is still the last thing the patient read. A late "1" used to confirm the
+    appointment they had asked to cancel; it neither cancels nor confirms, it asks again."""
     graph, original, deps, now, _ = await _asked(session)
 
-    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=11))
+    late = await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=11))
 
+    assert late["stop"] is Stop.CONFIRM_CANCEL
     await session.refresh(original)
-    assert original.status is AppointmentStatus.CONFIRMED
+    assert original.status is AppointmentStatus.SCHEDULED
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=12))
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CANCELLED
+
+
+async def test_after_the_question_goes_stale_another_message_starts_afresh(
+    session: AsyncSession,
+) -> None:
+    graph, original, deps, now, _ = await _asked(session)
+
+    other = await _run(session, graph, "confirmo", deps=deps, now=now + dt.timedelta(minutes=11))
+
+    assert other["intent"] is Intent.CONFIRM
+    await session.refresh(original)
+    assert original.cancel_asked_at is None
 
 
 async def test_with_the_question_open_two_is_no_and_not_the_second_date(
@@ -2398,7 +2421,7 @@ async def test_with_the_question_open_two_is_no_and_not_the_second_date(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     asked = await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
     assert asked["stop"] is Stop.CONFIRM_CANCEL
@@ -2417,7 +2440,7 @@ async def test_one_after_the_question_cancels_instead_of_picking_the_first_date(
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
 
@@ -2434,11 +2457,11 @@ async def test_a_date_number_while_the_question_is_open_books_nothing(
     session: AsyncSession, reply: str
 ) -> None:
     """The patient was asked to cancel, so "3" is not yes or no; it must not become the third
-    date. Nothing moves, and the question is dropped so the patient starts again."""
+    date. Nothing moves, and the question is asked again."""
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
-    now = dt.datetime.now(tz=dt.UTC)
+    now = _before_hours()
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=1))
 
@@ -2447,4 +2470,240 @@ async def test_a_date_number_while_the_question_is_open_books_nothing(
     assert answer["intent"] is not Intent.CHOOSE, f"{reply!r} booked a date"
     await session.refresh(original)
     assert original.status is AppointmentStatus.SCHEDULED
-    assert original.cancel_asked_at is None
+    # "el segundo" is option 2 of the question: keep the appointment.
+    kept = reply == "el segundo"
+    assert answer["stop"] is (Stop.CANCEL_KEPT if kept else Stop.INVALID_CANCEL)
+
+
+# ------------- the client's flow of December 2026: warnings, menus, every doctor
+
+
+@pytest.mark.parametrize(
+    ("kind", "options", "opening"),
+    [("first", 3, "Le informamos que"), ("48h", 2, "Le recordamos que")],
+)
+@pytest.mark.parametrize("reply", ["gracias", "2 y 1", "5", "no la 2", ""])
+async def test_a_reply_that_is_no_option_gets_the_warning_and_the_whole_message(
+    session: AsyncSession, kind: reminders.ReminderKind, options: int, opening: str, reply: str
+) -> None:
+    graph, original, deps, now = await _reminded(session, kind)
+
+    answer = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert answer["outbound_text"].startswith(
+        f"Señor(a) Ana, debe escoger solo una de las {options} opciones.\n\nSeñor(a) Ana, le saluda"
+    )
+    assert opening in answer["outbound_text"]
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+    # And the next clear answer is taken.
+    done = await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=2))
+    assert done["intent"] is Intent.CONFIRM
+
+
+@pytest.mark.parametrize("reply", ["3", "quiero reprogramar"])
+async def test_a_reminder_has_no_reschedule_option(session: AsyncSession, reply: str) -> None:
+    graph, original, deps, now = await _reminded(session, "24h")
+
+    answer = await _run(session, graph, reply, deps=deps, now=now)
+
+    assert answer["stop"] is Stop.INVALID_REMINDER
+    assert await _offer_holds(session, original) == []
+
+
+async def test_the_third_invalid_answer_in_a_row_opens_one_case(session: AsyncSession) -> None:
+    graph, _, deps, now = await _reminded(session)
+
+    cases = [
+        (await _run(session, graph, "hola", deps=deps, now=now + dt.timedelta(minutes=m)))[
+            "escalation_id"
+        ]
+        for m in range(1, 6)
+    ]
+
+    assert [case is not None for case in cases] == [False, False, True, False, False]
+    case = await session.get(Escalation, cases[2])
+    assert case is not None and case.reason.value == "no_valid_answer"
+
+
+async def test_invalid_answers_to_the_list_are_counted_too(session: AsyncSession) -> None:
+    graph, _, deps, now, _ = await _after_the_first_group(session)
+
+    cases = [
+        (await _run(session, graph, "hola", deps=deps, now=now + dt.timedelta(minutes=m)))[
+            "escalation_id"
+        ]
+        for m in range(1, 5)
+    ]
+
+    assert [case is not None for case in cases] == [False, False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("reply", "stop"),
+    [
+        ("me duele el pecho", Stop.CLINICAL_CONCERN),
+        ("quiero hablar con alguien", Stop.ASKED_FOR_HUMAN),
+        ("BAJA", Stop.OPTED_OUT),
+    ],
+)
+async def test_a_menu_never_stands_between_a_patient_and_a_person(
+    session: AsyncSession, reply: str, stop: Stop
+) -> None:
+    graph, _, deps, now = await _reminded(session)
+
+    assert (await _run(session, graph, reply, deps=deps, now=now))["stop"] is stop
+
+
+async def test_after_the_answer_a_thank_you_gets_no_warning(session: AsyncSession) -> None:
+    graph, original, deps, now = await _reminded(session)
+    await _run(session, graph, "1", deps=deps, now=now)
+
+    thanks = await _run(session, graph, "gracias", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert "debe escoger" not in thanks["outbound_text"]
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CONFIRMED
+
+
+async def test_a_number_answers_the_appointment_the_message_was_about(
+    session: AsyncSession,
+) -> None:
+    """Every appointment gets a first message. "1" to the second one's confirmed the first."""
+    graph = await _clinic_with_patient(session)
+    sooner, later = appointment(graph, at(3, 9, 0)), appointment(graph, at(20, 9, 0))
+    session.add_all([sooner, later])
+    await session.flush()
+    now = _before_hours()
+    for minutes, row in enumerate((sooner, later)):
+        await reminders.mark_sent(
+            session,
+            clinic_id=graph.clinic_id,
+            appointment_id=row.id,
+            kind="first",
+            now=now + dt.timedelta(minutes=minutes),
+        )
+    deps = _by_intent_deps(session)
+
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=5))
+    await session.refresh(sooner)
+    await session.refresh(later)
+    assert (sooner.status, later.status) == (
+        AppointmentStatus.SCHEDULED,
+        AppointmentStatus.CONFIRMED,
+    )
+    await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(minutes=6))
+    await session.refresh(sooner)
+    assert sooner.status is AppointmentStatus.CONFIRMED
+
+
+async def test_a_reminder_after_a_list_is_what_the_next_number_answers(
+    session: AsyncSession,
+) -> None:
+    graph, original, deps, now, _ = await _after_the_first_group(session)
+    await reminders.mark_sent(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=original.id,
+        kind="24h",
+        now=now + dt.timedelta(hours=8),
+    )
+
+    answer = await _run(session, graph, "1", deps=deps, now=now + dt.timedelta(hours=9))
+
+    assert answer["intent"] is Intent.CONFIRM
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.CONFIRMED
+
+
+async def _colleague(
+    session: AsyncSession,
+    graph: Graph,
+    name: str,
+    *,
+    specialty: str = "medicina general ",
+    active: bool = True,
+    location_id: uuid.UUID | None = None,
+) -> Doctor:
+    """Another doctor, who works weekday afternoons."""
+    doctor = Doctor(clinic_id=graph.clinic_id, full_name=name, specialty=specialty, active=active)
+    session.add(doctor)
+    await session.flush()
+    session.add_all(
+        AvailabilityRule(
+            clinic_id=graph.clinic_id,
+            doctor_id=doctor.id,
+            location_id=location_id or graph.location_id,
+            weekday=weekday,
+            start_time=dt.time(14, 0),
+            end_time=dt.time(18, 0),
+            valid_from=dt.date(2026, 1, 1),
+        )
+        for weekday in range(5)
+    )
+    await session.flush()
+    return doctor
+
+
+async def test_the_list_offers_every_doctor_of_the_specialty_and_books_the_one_picked(
+    session: AsyncSession,
+) -> None:
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    other = await _colleague(session, graph, "Luis Rojas Paz")
+    deps = _by_intent_deps(session)
+    now = _before_hours()
+
+    offered = await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
+
+    slots = offered["verified_facts"].offered_slots
+    assert {s.doctor_id for s in slots} == {graph.doctor_id, other.id}
+    for number, slot in enumerate(slots, start=1):
+        line = f"{number}. {slot.date_text}, {slot.time_text}, {slot.doctor_name}"
+        assert line in offered["outbound_text"]
+    index = next(i for i, s in enumerate(slots, start=1) if s.doctor_id == other.id)
+
+    chosen = await _run(session, graph, str(index), deps=deps, now=now + dt.timedelta(minutes=1))
+
+    assert "con Luis Rojas Paz." in chosen["outbound_text"]
+    moved = (
+        await session.scalars(
+            select(Appointment).where(
+                Appointment.rescheduled_from_appointment_id == original.id,
+                Appointment.status == AppointmentStatus.CONFIRMED,
+            )
+        )
+    ).one()
+    assert moved.doctor_id == other.id
+    # The reply was its first message, so the clinic sends no other.
+    assert moved.first_message_sent_at is not None
+
+
+async def test_the_list_leaves_out_other_specialties_sites_and_inactive_doctors(
+    session: AsyncSession,
+) -> None:
+    graph = await _clinic_with_patient(session)
+    await _bookable_week(session, graph)
+    north = Location(clinic_id=graph.clinic_id, name="Sede Norte", address="Calle 9 # 1-1")
+    session.add(north)
+    await session.flush()
+    await _colleague(session, graph, "Otra Especialidad", specialty="Cardiología")
+    await _colleague(session, graph, "Otra Sede", location_id=north.id)
+    await _colleague(session, graph, "Ya Retirado", active=False)
+
+    offered = await _run(
+        session, graph, "Quiero otra fecha", deps=_by_intent_deps(session), now=_before_hours()
+    )
+
+    assert {s.doctor_id for s in offered["verified_facts"].offered_slots} == {graph.doctor_id}
+
+
+async def test_a_cancellation_by_the_patient_records_the_clients_words(
+    session: AsyncSession,
+) -> None:
+    graph, original, deps, now = await _reminded(session, "48h")
+
+    await _cancel_confirmed(session, graph, "2", deps=deps, now=now)
+
+    await session.refresh(original)
+    assert original.cancellation_reason == "Cancelado por paciente"

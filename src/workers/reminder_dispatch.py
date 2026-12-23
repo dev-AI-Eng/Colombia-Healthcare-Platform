@@ -1,20 +1,23 @@
-"""Send the reminders that are due (M4, ADR-06, ADR-19).
+"""Send the first messages and reminders that are due (M4, ADR-06, ADR-19).
 
-`scheduling.reminders.reminders_due` says which appointments are inside a reminder window,
-have not had that reminder, and belong to a patient with a live consent; it locks them with
-`FOR UPDATE SKIP LOCKED` so two workers divide the work. This module is the dispatcher its
-docstring was waiting for: for each one it builds the verified facts, renders the approved
-reminder, passes it through the deterministic gate, sends it as a template (a reminder is
-business-initiated, so no window exists), and only then marks it sent.
+`scheduling.reminders` says which appointments are due which message and belong to a patient
+with a live consent; it locks them with `FOR UPDATE SKIP LOCKED` so two workers divide the
+work. This module is the dispatcher: for each one it builds the verified facts, renders the
+approved text, passes it through the deterministic gate, sends it as a template (the clinic
+starts the conversation, so no window exists), and only then marks it sent.
+
+Reminders go first: they have an hour to keep. First messages take what is left of the
+clinic's daily allowance (`DAILY_LIMIT_SETTING`), the nearest appointments first.
 
 The one transaction per clinic sweep is deliberate. Committing after each message would
 release the locks on the rest, and a second worker would send them again. The price is
-at-least-once delivery: a crash after a send and before the commit repeats that reminder on
+at-least-once delivery: a crash after a send and before the commit repeats that message on
 the next sweep. A provider message id and a transactional outbox would make it exactly-once;
-until then the duplicate is bounded to one reminder per crash and never a missed one.
+until then the duplicate is bounded to one sweep per crash and never a missed one.
 
-Nothing here decides what a reminder says: the wording is `templates.REMINDER*`, approved by
-the client and by Meta, and what fills it is read from records (rule 4).
+Nothing here decides what a message says: the wording is `templates.FIRST_MESSAGE` and
+`templates.REMINDER`, approved by the client and to be approved by Meta, and what fills it is
+read from records (rule 4).
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import asyncio
 import datetime as dt
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,7 +36,8 @@ from src.channels import dispatch
 from src.channels.provider import Provider
 from src.conversation import appointment_facts
 from src.conversation import templates as T
-from src.conversation.validator import MessageKind, validate
+from src.conversation.facts import VerifiedFacts
+from src.conversation.validator import MessageKind, Verdict, validate
 from src.core.db import get_sessionmaker
 from src.core.logging import get_logger
 from src.core.tenancy import ClinicScope, apply_clinic_scope
@@ -42,10 +47,76 @@ from src.scheduling.models import Appointment
 
 log = get_logger(__name__)
 
-#: The name Meta approved the reminder under. One per detail level, because the two bodies
-#: differ; both are submitted from `templates.meta_body` so the text cannot drift.
-TEMPLATE_FULL = "recordatorio_cita_completo"
-TEMPLATE_MINIMAL = "recordatorio_cita_minimo"
+#: The names the two texts are submitted to Meta under, from `templates.meta_body` so the
+#: approved text and the one filled here cannot drift. Both approved by Meta on 22 December
+#: 2026, category Utility, language `es`. A changed text is a new name, never an edit.
+TEMPLATE_FIRST = "primer_mensaje_cita"
+TEMPLATE_REMINDER = "recordatorio_cita_v2"
+
+#: How many patients the clinic's number may write to first in 24 hours. Meta starts a number
+#: at 250 and raises it with use, so a clinic whose limit was raised sets its own.
+DAILY_LIMIT_SETTING = "whatsapp_daily_limit"
+DEFAULT_DAILY_LIMIT = 250
+
+
+def daily_limit(config: dict[str, Any]) -> int:
+    value = config.get(DAILY_LIMIT_SETTING)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return DEFAULT_DAILY_LIMIT
+
+
+@dataclass(frozen=True)
+class Reminder:
+    """One appointment's reminder, rendered and judged, ready to send or to show."""
+
+    text: str
+    #: The values of the Meta template, in order: what the provider is sent instead of `text`.
+    params: tuple[str, ...]
+    #: The name Meta approved the template under.
+    template_name: str
+    facts: VerifiedFacts
+    #: The deterministic gate's decision on `text` (rule 1). Only an approved one is sent.
+    verdict: Verdict
+
+
+async def compose(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    appointment: Appointment,
+    given_name: str | None,
+    kind: reminders.ReminderKind,
+) -> Reminder:
+    """Build the verified facts, render the approved text, and pass it through the gate.
+
+    The dispatcher and the review screen's simulator both call this, so the reminder the
+    simulator shows is the one a patient would receive. Raises `T.MissingFact` when the
+    template needs a fact the records do not hold.
+    """
+    builder, _ = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
+    builder.set(
+        **await appointment_facts.location_facts(
+            session, clinic_id=clinic_id, location_id=appointment.location_id
+        ),
+        **await appointment_facts.doctor_facts(
+            session, clinic_id=clinic_id, doctor_id=appointment.doctor_id
+        ),
+        patient_given_name=given_name,
+        appointment_starts_at=appointment.during.lower,
+        appointment_duration_minutes=_minutes(appointment),
+    )
+    facts = builder.build()
+    template = T.FIRST_MESSAGE if kind == "first" else T.REMINDER
+    text = T.render(template, facts)
+    return Reminder(
+        text=text,
+        params=T.meta_params(template, facts),
+        template_name=TEMPLATE_FIRST if kind == "first" else TEMPLATE_REMINDER,
+        facts=facts,
+        # Rule 1: templated text passes deterministic validation, with no third path.
+        verdict=validate(text, facts, MessageKind.REMINDER),
+    )
 
 
 @dataclass(frozen=True)
@@ -65,9 +136,15 @@ async def dispatch_due(
     now: dt.datetime,
     provider: Provider,
 ) -> Outcome:
-    """Send every reminder due for this clinic. Commits nothing: the caller owns the transaction."""
+    """Send every message due for this clinic. Commits nothing: the caller owns the transaction."""
     sent = failed = skipped = 0
-    for due in await reminders.reminders_due(session, clinic_id=clinic_id, now=now):
+    _, config = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
+    due_now = await reminders.reminders_due(session, clinic_id=clinic_id, now=now)
+    used = await reminders.sent_in_last_day(session, clinic_id=clinic_id, now=now)
+    due_now += await reminders.first_messages_due(
+        session, clinic_id=clinic_id, now=now, limit=daily_limit(config) - used - len(due_now)
+    )
+    for due in due_now:
         appointment = await session.get(Appointment, due.appointment_id)
         patient = await session.get(Patient, due.patient_id)
         if appointment is None or patient is None or not patient.phone_e164:
@@ -81,30 +158,21 @@ async def dispatch_due(
             Access(resource="patients", resource_id=str(patient.id), patient_id=patient.id),
         )
 
-        builder, config = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
-        builder.set(
-            **await appointment_facts.doctor_facts(
-                session, clinic_id=clinic_id, doctor_id=appointment.doctor_id
-            ),
-            patient_given_name=patient.given_names.split()[0] if patient.given_names else None,
-            appointment_starts_at=due.starts_at,
-            appointment_duration_minutes=_minutes(appointment),
-        )
-        facts = builder.build()
-        detail = "full" if config.get(T.REMINDER_DETAIL_SETTING) == "full" else "minimal"
-        template = T.REMINDER if detail == "full" else T.REMINDER_MINIMAL
-
         try:
-            text = T.render(template, facts)
-            params = T.meta_params(template, facts)
+            reminder = await compose(
+                session,
+                clinic_id=clinic_id,
+                appointment=appointment,
+                given_name=patient.given_names.split()[0] if patient.given_names else None,
+                kind=due.kind,
+            )
         except T.MissingFact as error:
             log.warning(
                 "reminder.missing_fact", appointment_id=str(due.appointment_id), detail=str(error)
             )
             skipped += 1
             continue
-        # Rule 1: templated text passes deterministic validation, with no third path.
-        if not validate(text, facts, MessageKind.REMINDER).approved:
+        if not reminder.verdict.approved:
             log.warning("reminder.refused_by_gate", appointment_id=str(due.appointment_id))
             skipped += 1
             continue
@@ -114,8 +182,8 @@ async def dispatch_due(
                 dispatch.send_template,
                 provider,
                 to=patient.phone_e164,
-                template=TEMPLATE_FULL if detail == "full" else TEMPLATE_MINIMAL,
-                params=params,
+                template=reminder.template_name,
+                params=reminder.params,
                 # `reminders_due` lists only patients with a live consent to appointment
                 # messages, and the check is repeated by the query, not remembered here.
                 opted_in=True,

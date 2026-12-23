@@ -67,8 +67,9 @@ class TextSender(Protocol):
     the patient back to WhatsApp or the clinic's phone.
     """
 
-    def send_text(self, *, to: str, text: str) -> str:
-        """Send it and return the provider's message id. Raises on failure."""
+    def send_text(self, *, to: str, text: str, subject: str = "") -> str:
+        """Send it and return the provider's message id. Raises on failure. SMS has no
+        subject and ignores it."""
         ...
 
 
@@ -80,7 +81,7 @@ class FakeTextSender:
     #: Set to make every send raise, as a provider outage would.
     failing: bool = False
 
-    def send_text(self, *, to: str, text: str) -> str:
+    def send_text(self, *, to: str, text: str, subject: str = "") -> str:
         if self.failing:
             raise ConnectionError("fake sender is down")
         self.sent.append((to, text))

@@ -148,8 +148,8 @@ def test_an_offer_is_bounded() -> None:
 def test_the_search_covers_the_rest_of_this_month_and_all_of_the_next(
     today: dt.date, last: dt.date
 ) -> None:
-    """The client's window, across a year end, a short month and a leap year."""
-    assert tools.offer_window(today) == (today, last)
+    """The client's window, from tomorrow, across a year end, a short month and a leap year."""
+    assert tools.offer_window(today) == (today + dt.timedelta(days=1), last)
 
 
 def test_tool_results_carry_facts_not_sentences() -> None:
@@ -208,4 +208,4 @@ def test_a_clinic_can_choose_how_many_months_ahead_the_search_reaches(
 ) -> None:
     """The window is a clinic setting: its doctors open their agendas as far
     ahead as they like. It never exceeds what the availability engine accepts."""
-    assert tools.offer_window(today, months_ahead=months) == (today, last)
+    assert tools.offer_window(today, months_ahead=months) == (today + dt.timedelta(days=1), last)

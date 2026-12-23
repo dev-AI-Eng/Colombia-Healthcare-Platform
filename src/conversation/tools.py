@@ -81,14 +81,14 @@ OFFER_MONTHS_AHEAD_MAX: Final = 3
 def offer_window(
     today: dt.date, months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT
 ) -> tuple[dt.date, dt.date]:
-    """The dates a reschedule searches: the rest of this month and `months_ahead`
-    whole months after it (one by default, as the client asked). Clinic-local
+    """The dates a reschedule searches: from tomorrow (the client's rule) to the end of this
+    month and `months_ahead` whole months after it (one by default, as the client asked). Clinic-local
     dates, so "this month" is the month in Bogotá. Never longer than the
     availability engine accepts."""
     month_index = today.year * 12 + (today.month - 1) + months_ahead + 1
     first_after = dt.date(month_index // 12, month_index % 12 + 1, 1)
     last = first_after - dt.timedelta(days=1)
-    return today, min(last, today + dt.timedelta(days=MAX_HORIZON_DAYS - 1))
+    return today + dt.timedelta(days=1), min(last, today + dt.timedelta(days=MAX_HORIZON_DAYS - 1))
 
 
 async def confirm_appointment(
@@ -218,6 +218,7 @@ async def find_slots(
     *,
     clinic_id: uuid.UUID,
     doctor_id: uuid.UUID,
+    location_id: uuid.UUID,
     appointment_type_id: uuid.UUID,
     now: dt.datetime,
     months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT,
@@ -226,7 +227,8 @@ async def find_slots(
     earliest: dt.time | None = None,
     latest: dt.time | None = None,
 ) -> ToolResult:
-    """Compute offerable times, one per date and spread through the day (the
+    """Compute offerable times with any doctor of the same specialty as `doctor_id` at that
+    site (the client's rule), one per date and spread through the day (the
     client's condition on the offer: not every date at the same early hour),
     never on `exclude_dates` and, when `only_dates` is given, only on those.
     Nothing is reserved.
@@ -236,10 +238,14 @@ async def find_slots(
     a holiday is declared (CLAUDE.md §11).
     """
     begins, ends = offer_window(now.astimezone(BOGOTA).date(), months_ahead)
+    if begins > ends:
+        # The last day of the month, at a clinic that offers this month only.
+        return ToolResult(ok=False, facts=FactsBuilder(), detail="no_slots")
     search = offers.SlotSearch(
         clinic_id=clinic_id,
         doctor_id=doctor_id,
         appointment_type_id=appointment_type_id,
+        location_id=location_id,
         start_date=begins,
         end_date=ends,
         earliest=earliest,
@@ -249,11 +255,16 @@ async def find_slots(
         one_per_day=True,
         spread_times=True,
     )
-    found = await offers.find_slots(session, search, now=now, limit=MAX_OFFERED_SLOTS)
+    found = await offers.find_slots_for_specialty(session, search, now=now, limit=MAX_OFFERED_SLOTS)
 
     facts = FactsBuilder()
-    for slot in found:
-        facts.offer(slot.start, _minutes(slot.start, slot.end))
+    for slot, doctor in found:
+        facts.offer(
+            slot.start,
+            _minutes(slot.start, slot.end),
+            doctor_name=doctor.full_name,
+            doctor_id=doctor.id,
+        )
     # No slots is an answer, not a failure: it is M2's escalation path, and the
     # graph routes it to a person rather than to a model.
     return ToolResult(ok=bool(found), facts=facts, detail="" if found else "no_slots")

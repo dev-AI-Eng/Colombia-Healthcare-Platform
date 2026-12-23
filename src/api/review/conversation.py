@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Annotated, Final
+from typing import Annotated, Final, cast
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
@@ -34,10 +34,15 @@ from pydantic import BaseModel, Field
 from src.api.dependencies import ClinicScopeDep, SessionDep, SettingsDep
 from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
 from src.api.review.patient_auth import canonical_phone
-from src.conversation import runner
-from src.conversation.state import ConversationState, Intent
+from src.conversation import graph, runner
+from src.conversation import templates as T
+from src.conversation.facts import VerifiedFacts
+from src.conversation.state import ConversationState, Intent, Stop, initial
+from src.conversation.validator import MessageKind
 from src.core.crypto import blind_index
+from src.scheduling import reminders
 from src.scheduling.events import CHANNEL_SIMULATOR
+from src.workers import reminder_dispatch
 
 router = APIRouter()
 
@@ -112,14 +117,13 @@ class TurnOut(BaseModel):
     verified_facts: dict[str, str]
 
 
-def _facts_for_display(state: ConversationState) -> dict[str, str]:
+def _facts_for_display(facts: VerifiedFacts) -> dict[str, str]:
     """The verified facts, flattened for a screen.
 
     Rendered through the same helpers the templates use, so what a reviewer
     reads is what a message could have said -- not a different formatting of
     the same instant.
     """
-    facts = state["verified_facts"]
     out: dict[str, str] = {}
     for name in ("doctor_name", "specialty", "clinic_name", "clinic_phone", "patient_given_name"):
         value = getattr(facts, name, None)
@@ -198,5 +202,155 @@ async def run_turn(
         reason_codes=list(final.get("reason_codes", ())),
         patient_resolved=final["patient"].is_resolved,
         escalation_id=final.get("escalation_id"),
-        verified_facts=_facts_for_display(final),
+        verified_facts=_facts_for_display(final["verified_facts"]),
+    )
+
+
+class ReminderIn(BaseModel):
+    """Whose reminder to send: the patient's number, resolved exactly as a turn resolves it."""
+
+    sender_phone: Annotated[str, Field(min_length=5, max_length=20)]
+    now: dt.datetime | None = None
+
+
+#: The reminder is not an answer to anything, so it has no intent of its own.
+REMINDER_INTENT: Final = "reminder"
+
+
+def _no_reminder(state: ConversationState, stop: Stop) -> TurnOut:
+    """Nothing sent: the clinic sends no reminder to this number, and says so."""
+    return TurnOut(
+        intent=REMINDER_INTENT,
+        stop=stop.value,
+        outbound_text=None,
+        drafts=[],
+        attempts=0,
+        reason_codes=[],
+        patient_resolved=state["patient"].is_resolved,
+        escalation_id=None,
+        verified_facts={},
+    )
+
+
+@router.post(
+    "/conversation/reminder",
+    response_model=TurnOut,
+    status_code=status.HTTP_200_OK,
+    summary="Send the appointment reminder that opens the conversation",
+)
+async def send_reminder(
+    body: ReminderIn,
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    settings: SettingsDep,
+) -> TurnOut:
+    """The first message of the flow: the reminder the clinic sends, as the patient sees it.
+
+    The client's M4 request: without it the simulator started at the patient's reply. The
+    patient comes from the number by the graph's own `identify` and `consent` nodes, the
+    appointment is the one a reply would act on, and the text comes from the dispatcher's
+    `compose`: the approved template, filled from verified facts and passed through the
+    deterministic gate. Nothing reaches a provider; the simulator is the channel.
+
+    An approved reminder is recorded as sent, as the dispatcher records it. That is what
+    makes a following "1", "2" or "3" an answer to the reminder's options (`graph.act`
+    reads a bare number that way only once a reminder went out), and it starts the
+    no-reply clock, as a real reminder would.
+    """
+    now = body.now or dt.datetime.now(tz=dt.UTC)
+    sender = blind_index(canonical_phone(body.sender_phone))
+    deps = runner.dependencies(session, settings, channel=CHANNEL_SIMULATOR)
+    state = initial(
+        thread_id=f"{scope.clinic_id}:{sender.hex()[:16]}",
+        clinic_id=scope.clinic_id,
+        channel=CHANNEL_SIMULATOR,
+        sender_bidx=sender,
+        inbound_text="",
+        now=now,
+    )
+    for node in (graph.identify, graph.consent):
+        state = cast(ConversationState, {**state, **await node(state, deps=deps)})
+        if (stop := state.get("stop")) is not None:
+            return _no_reminder(state, stop)
+    patient = state["patient"]
+    if patient.consent_withdrawn or patient.patient_id is None:
+        return _no_reminder(state, Stop.OPTED_OUT)
+
+    appointment = await graph.active_appointment(state, deps, patient.patient_id)
+    if appointment is None or appointment.status not in reminders.REMINDABLE:
+        return _no_reminder(state, Stop.NO_APPOINTMENT)
+
+    # The message the dispatcher would send at this moment: the first one until it has gone out,
+    # then a reminder (the 24h one wins inside both windows; an appointment further out is
+    # reminded as if 48h away).
+    starts_at = appointment.during.lower
+    soon = starts_at is not None and starts_at - now <= reminders.WINDOWS["24h"]
+    kind: reminders.ReminderKind = "24h" if soon else "48h"
+    if appointment.first_message_sent_at is None:
+        kind = "first"
+
+    try:
+        reminder = await reminder_dispatch.compose(
+            session,
+            clinic_id=scope.clinic_id,
+            appointment=appointment,
+            given_name=patient.given_name,
+            kind=kind,
+        )
+    except T.MissingFact as error:
+        # Shown as a refused draft, as a turn shows one: the dispatcher skips this reminder.
+        return TurnOut(
+            intent=REMINDER_INTENT,
+            stop=None,
+            outbound_text=None,
+            drafts=[
+                DraftOut(
+                    text=f"[no renderizable: {error}]",
+                    authored=None,
+                    kind=MessageKind.REMINDER.value,
+                    approved=False,
+                    templated=True,
+                    findings=[],
+                )
+            ],
+            attempts=1,
+            reason_codes=[],
+            patient_resolved=True,
+            escalation_id=None,
+            verified_facts={},
+        )
+
+    approved = reminder.verdict.approved
+    if approved:
+        await reminders.mark_sent(
+            session,
+            clinic_id=scope.clinic_id,
+            appointment_id=appointment.id,
+            kind=kind,
+            now=now,
+        )
+        notify(scope.clinic_id, TOPIC_APPOINTMENTS)
+
+    return TurnOut(
+        intent=REMINDER_INTENT,
+        stop=None,
+        outbound_text=reminder.text if approved else None,
+        drafts=[
+            DraftOut(
+                text=reminder.text,
+                authored=None,
+                kind=MessageKind.REMINDER.value,
+                approved=approved,
+                templated=True,
+                findings=[
+                    FindingOut(reason=f.reason.value, span=f.span, detail=f.detail)
+                    for f in reminder.verdict.findings
+                ],
+            )
+        ],
+        attempts=1,
+        reason_codes=list(reminder.verdict.reason_codes),
+        patient_resolved=True,
+        escalation_id=None,
+        verified_facts=_facts_for_display(reminder.facts),
     )

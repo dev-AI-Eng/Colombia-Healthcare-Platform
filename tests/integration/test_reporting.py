@@ -267,6 +267,33 @@ async def test_cancellations_split_by_who_cancelled(session: AsyncSession) -> No
     assert by_actor[("doctor_unavailable", ACTOR_STAFF)] == 1
 
 
+async def test_a_rate_counts_only_the_appointments_of_its_period(session: AsyncSession) -> None:
+    """Every figure is about the appointments dated in the range, whenever their events were
+    recorded. Counting events by when they happened over appointments by their date put a
+    cancellation made today for an appointment of another month into this month's rate, and
+    the client's demo showed "Cancelación 1300%". Each appointment has at most one cancelled,
+    completed or no-show event, so with both sides on the same appointments no rate passes 100.
+    """
+    graph = await create_graph(session)
+    inside = await _booked(session, graph, 3)
+    outside = await _booked(session, graph, 5)
+    for row in (inside, outside):
+        await booking.cancel(
+            session, clinic_id=graph.clinic_id, appointment_id=row.id, actor=ACTOR_PATIENT
+        )
+
+    day = inside.during.lower.astimezone(BOGOTA).date()
+    filters = ReportFilter(clinic_id=graph.clinic_id, start_date=day, end_date=day)
+    summary = await reporting.summary(session, filters)
+
+    assert summary.funnel.scheduled == 1
+    assert summary.funnel.cancelled == 1
+    assert summary.percentages["cancellation_pct"] == 100.0
+    rows, total = await reporting.detail(session, filters, figure="cancelled")
+    assert total == len(rows) == 1
+    assert rows[0].appointment_id == inside.id
+
+
 async def test_the_funnel_is_isolated_per_clinic(session: AsyncSession) -> None:
     """Row-level security (§7). One clinic's funnel must not contain
     another's rows."""

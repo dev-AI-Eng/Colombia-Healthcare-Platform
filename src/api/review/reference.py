@@ -25,6 +25,7 @@ from src.api.review.schemas import (
     to_page,
 )
 from src.audit.models import AccessLogEntry
+from src.conversation.appointment_facts import CLINIC_PHONE_SETTING
 from src.core.db import count_rows
 from src.identity.models import Consent, PhoneBinding
 from src.registry import repository as registry
@@ -63,12 +64,15 @@ async def summary(session: SessionDep, settings: SettingsDep, scope: ClinicScope
     """
     counts = {name: await count_rows(session, model) for name, model in _CLINIC_TABLES}
     counts["audit_log"] = await count_rows(session, AccessLogEntry)
+    clinic = await registry.get_clinic(session, scope.clinic_id)
+    configured = (clinic.settings or {}) if clinic is not None else {}
     return Summary(
         clinic_id=scope.clinic_id,
         app_env=settings.app_env,
         real_patient_data_allowed=settings.allow_real_patient_data,
         row_counts=counts,
         appointments_by_status=await scheduling.count_by_status(session, clinic_id=scope.clinic_id),
+        missing_setup=[] if configured.get(CLINIC_PHONE_SETTING) else [CLINIC_PHONE_SETTING],
     )
 
 

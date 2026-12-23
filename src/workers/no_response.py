@@ -1,4 +1,4 @@
-"""The no-reply ladder (M4): WhatsApp reminder, then SMS or email, then a person.
+"""The no-reply ladder (M4): WhatsApp, then SMS and email, then a person.
 
     Rev3, M4 deliverable: "Fallback-channel escalation logic (e.g., no response on
     primary channel after N hours)."
@@ -6,30 +6,40 @@
 Three steps, each measured from the one before, every N hours (`no_response_hours` in
 the clinic's settings, 6 by default):
 
-1. The WhatsApp reminder goes out (`reminder_dispatch`), which sets `reminded_at`.
+1. The first message or a reminder goes out by WhatsApp (`reminder_dispatch`), which sets
+   `reminded_at`.
 2. N hours later, still no message from the patient and the appointment still neither
-   confirmed nor cancelled: the reminder again by **SMS**, or by **email** when there is
-   no SMS sender, each only where the patient consented to that channel (ADR-19). This
-   sets `fallback_sent_at`. When neither channel is possible the ladder goes straight
-   to step 3, because waiting another N hours for a message that cannot be sent only
-   shortens the time staff have to call.
+   confirmed nor cancelled: a reminder by **email** and, where the clinic switched it on
+   (`sms_enabled`, off by default), by **SMS**, each only where the patient consented to that
+   channel (ADR-19). This sets `fallback_sent_at`. When no channel is possible the ladder
+   goes straight to step 3, because waiting another N hours for a message that cannot be
+   sent only shortens the time staff have to call.
 3. N hours after the fallback, still nothing: a staff case (`no_response`), one per
    appointment, enforced by a partial unique index. With it, where the patient's
    recorded authorization covers it, their emergency contact gets a "please contact the
    clinic" notice on WhatsApp, with nothing about the patient or the appointment.
 
+Silence after the *first* message stops at step 2 when reminders are still to come: an
+appointment three weeks away needs no call yet. An appointment too close for a reminder has
+only that message, so its silence goes on to step 3.
+
 Any message from the patient stops the ladder (`reminders.record_reply`), as does
 confirming, cancelling or moving the appointment, and the appointment's start: a case
 raised after the visit helps nobody.
 
-The fallback text is `templates.FALLBACK_REMINDER`, minimal detail whatever the clinic's
-reminder setting, and like every templated message it passes deterministic validation
-before it is sent (rule 1). Neither SMS nor email is read for replies: the text sends the
-patient back to WhatsApp or to the clinic's phone.
+A patient who asked for other dates and did not choose one is the other silence
+(`close_unanswered_lists`): after N hours the offered times go back to the diary, the
+appointment stays as it was, and staff get a case.
 
-A provider failure on the fallback leaves it undone, so the next sweep tries it again, as
-the reminder dispatcher does. The emergency-contact notice is tried once: by then the
-staff case is open, and a person decides what happens next.
+The fallback texts are `templates.SMS_REMINDER` and `templates.EMAIL_REMINDER`, and like
+every templated message they pass deterministic validation before they are sent (rule 1).
+Neither SMS nor email is read for replies: both send the patient back to WhatsApp or to the
+clinic's phone.
+
+When every channel tried fails, the fallback is left undone, so the next sweep tries it
+again, as the reminder dispatcher does; when one of the two went out, it is done, because
+repeating it would send that one twice. The emergency-contact notice is tried once: by then
+the staff case is open, and a person decides what happens next.
 """
 
 from __future__ import annotations
@@ -37,8 +47,8 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import uuid
-from dataclasses import dataclass
-from typing import Any, Final, Literal
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -58,12 +68,14 @@ from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
 from src.identity.models import Consent, ConsentChannel, ConsentPurpose
 from src.registry.models import Patient
+from src.scheduling import booking, offers, reminders
 from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
     Escalation,
     EscalationReason,
     EscalationStatus,
+    Menu,
 )
 
 log = get_logger(__name__)
@@ -72,6 +84,10 @@ NO_RESPONSE_SETTING: Final = "no_response_hours"
 DEFAULT_HOURS: Final = 6
 #: A reminder goes out 24 to 48 hours ahead, so a step longer than a day would never be reached.
 MAX_HOURS: Final = 24
+
+#: Whether this clinic sends the SMS fallback. Off unless it is exactly `true`: each SMS is
+#: charged, and the client decided the software keeps it but starts without it.
+SMS_SETTING: Final = "sms_enabled"
 
 #: The name Meta approves the emergency-contact notice under.
 TEMPLATE_EMERGENCY_NOTICE: Final = "aviso_contacto_emergencia"
@@ -128,17 +144,18 @@ def _allows(
 
 
 async def _facts(
-    session: AsyncSession, *, clinic_id: uuid.UUID, appointment: Appointment
-) -> tuple[VerifiedFacts, dict[str, Any]]:
-    builder, config = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
+    session: AsyncSession, *, clinic_id: uuid.UUID, appointment: Appointment, patient: Patient
+) -> VerifiedFacts:
+    builder, _ = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
     start, end = appointment.during.lower, appointment.during.upper
     builder.set(
+        patient_given_name=patient.given_names.split()[0] if patient.given_names else None,
         appointment_starts_at=start,
         appointment_duration_minutes=(
             int((end - start).total_seconds() // 60) if start and end else None
         ),
     )
-    return builder.build(), config
+    return builder.build()
 
 
 def _approved(template: str, facts: VerifiedFacts, kind: MessageKind) -> str | None:
@@ -150,35 +167,50 @@ def _approved(template: str, facts: VerifiedFacts, kind: MessageKind) -> str | N
     return text if validate(text, facts, kind).approved else None
 
 
-#: What the fallback step did: the channel it used, `none` when no channel could reach the
-#: patient, or `failed` when one could and its provider failed.
-FallbackResult = Literal["sms", "email", "none", "failed"]
+@dataclass(frozen=True)
+class FallbackResult:
+    """What the fallback step did. Nothing sent and nothing failed means no channel could
+    reach this patient."""
+
+    sent: tuple[ConsentChannel, ...] = ()
+    failed: bool = False
 
 
 async def _fallback(
     *,
     patient: Patient,
     consents: set[tuple[ConsentPurpose, ConsentChannel]],
-    text: str,
+    facts: VerifiedFacts,
     senders: Senders,
+    sms_enabled: bool,
 ) -> FallbackResult:
-    """SMS first, then email, each only with a sender, an address and the patient's consent."""
-    options: tuple[tuple[FallbackResult, TextSender | None, str | None, ConsentChannel], ...] = (
-        ("sms", senders.sms, patient.phone_e164, ConsentChannel.SMS),
-        ("email", senders.email, patient.email, ConsentChannel.EMAIL),
+    """SMS and email, each only with a sender, an address, the patient's consent and a text
+    the gate approves."""
+    options = (
+        (ConsentChannel.SMS, senders.sms if sms_enabled else None, patient.phone_e164),
+        (ConsentChannel.EMAIL, senders.email, patient.email),
     )
-    for name, sender, address, channel in options:
+    sent: list[ConsentChannel] = []
+    failed = False
+    for channel, sender, address in options:
         if sender is None or not address:
             continue
         if not _allows(consents, ConsentPurpose.APPOINTMENT_MESSAGING, channel):
             continue
+        template = T.SMS_REMINDER if channel is ConsentChannel.SMS else T.EMAIL_REMINDER
+        text = _approved(template, facts, MessageKind.REMINDER)
+        if text is None:
+            continue
         try:
-            await asyncio.to_thread(sender.send_text, to=address, text=text)
+            await asyncio.to_thread(
+                sender.send_text, to=address, text=text, subject=T.render(T.EMAIL_SUBJECT, facts)
+            )
         except Exception:
-            log.exception("no_response.fallback_failed", channel=name)
-            return "failed"
-        return name
-    return "none"
+            log.exception("no_response.fallback_failed", channel=channel.value)
+            failed = True
+            continue
+        sent.append(channel)
+    return FallbackResult(sent=tuple(sent), failed=failed)
 
 
 async def _escalate(
@@ -193,7 +225,7 @@ async def _escalate(
         else ""
     )
     detail = (
-        "El paciente no respondió al recordatorio de WhatsApp"
+        "El paciente no respondió al mensaje de WhatsApp"
         + (" ni al recordatorio de respaldo por SMS o correo" if fallback_sent else "")
         + f" de la cita{when}. Llámelo para confirmar si asistirá."
     )
@@ -280,6 +312,63 @@ async def _emergency_notice(
     return True
 
 
+def _reminders_to_come(appointment: Appointment) -> bool:
+    """The first message is the last one sent, and it left room for a reminder."""
+    start, first = appointment.during.lower, appointment.first_message_sent_at
+    return (
+        appointment.last_menu is Menu.FIRST
+        and start is not None
+        and first is not None
+        and start - first >= reminders.FIRST_MESSAGE_ONLY
+    )
+
+
+async def close_unanswered_lists(
+    session: AsyncSession, *, clinic_id: uuid.UUID, now: dt.datetime
+) -> int:
+    """End each list of dates nobody chose from in N hours: the offered times go back, the
+    appointment stays as it was, and staff get a case. Returns how many. Commits nothing."""
+    _, config = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
+    rows = (
+        await session.scalars(
+            select(Appointment)
+            .where(
+                Appointment.clinic_id == clinic_id,
+                Appointment.status.in_(reminders.REMINDABLE),
+                Appointment.last_menu == Menu.OFFER,
+                Appointment.menu_misses.is_not(None),
+                Appointment.menu_sent_at <= now - step_hours(config),
+                func.lower(Appointment.during) > now,
+            )
+            .with_for_update(skip_locked=True)
+        )
+    ).all()
+    for appointment in rows:
+        await booking.release_offers(session, clinic_id=clinic_id, appointment_id=appointment.id)
+        appointment.menu_misses = None
+        await record_access(
+            session,
+            AccessAction.UPDATE,
+            Access(
+                resource="appointments",
+                resource_id=str(appointment.id),
+                patient_id=appointment.patient_id,
+            ),
+        )
+        await offers.escalate(
+            session,
+            clinic_id=clinic_id,
+            reason=EscalationReason.NO_VALID_ANSWER,
+            detail_es=(
+                "El paciente pidió reprogramar su cita y no escogió ninguna de las fechas "
+                "ofrecidas. Su cita actual se mantiene. Llámelo para ayudarle."
+            ),
+            patient_id=appointment.patient_id,
+            appointment_id=appointment.id,
+        )
+    return len(rows)
+
+
 async def climb(
     session: AsyncSession, *, clinic_id: uuid.UUID, now: dt.datetime, senders: Senders
 ) -> LadderOutcome:
@@ -294,6 +383,12 @@ async def climb(
         Escalation.clinic_id == Appointment.clinic_id,
         Escalation.appointment_id == Appointment.id,
         Escalation.reason == EscalationReason.NO_RESPONSE,
+    )
+    #: Its silence ends with a call: a reminder, or a first message with no reminder to follow.
+    ends_with_a_person = or_(
+        Appointment.last_menu.is_distinct_from(Menu.FIRST),
+        func.lower(Appointment.during) - Appointment.first_message_sent_at
+        < reminders.FIRST_MESSAGE_ONLY,
     )
     waiting = (
         await session.scalars(
@@ -314,7 +409,7 @@ async def climb(
                         Appointment.fallback_sent_at.is_(None),
                         Appointment.reminded_at <= now - step,
                     ),
-                    Appointment.fallback_sent_at <= now - step,
+                    and_(Appointment.fallback_sent_at <= now - step, ends_with_a_person),
                 ),
             )
             .order_by(func.lower(Appointment.during))
@@ -338,19 +433,17 @@ async def climb(
         if patient is None or patient.deleted_at is not None:
             continue
         consents = await _consents(session, clinic_id=clinic_id, patient_id=patient.id)
-        facts, _ = await _facts(session, clinic_id=clinic_id, appointment=appointment)
+        facts = await _facts(session, clinic_id=clinic_id, appointment=appointment, patient=patient)
 
         if appointment.fallback_sent_at is None:
-            text = _approved(T.FALLBACK_REMINDER, facts, MessageKind.REMINDER)
-            sent: FallbackResult = (
-                "none"
-                if text is None
-                else await _fallback(patient=patient, consents=consents, text=text, senders=senders)
+            fallback = await _fallback(
+                patient=patient,
+                consents=consents,
+                facts=facts,
+                senders=senders,
+                sms_enabled=config.get(SMS_SETTING) is True,
             )
-            if sent == "failed":
-                failed += 1
-                continue
-            if sent != "none":
+            if fallback.sent:
                 # The phone or the email was handed to a provider: a disclosure (rule 8).
                 await record_access(
                     session,
@@ -359,11 +452,22 @@ async def climb(
                         resource="patients",
                         resource_id=str(patient.id),
                         patient_id=patient.id,
-                        fields_disclosed=("phone_e164",) if sent == "sms" else ("email",),
+                        fields_disclosed=tuple(
+                            "phone_e164" if channel is ConsentChannel.SMS else "email"
+                            for channel in fallback.sent
+                        ),
                     ),
                 )
                 appointment.fallback_sent_at = now
                 fallbacks += 1
+                continue
+            if fallback.failed:
+                failed += 1
+                continue
+            if _reminders_to_come(appointment):
+                # Nothing to send and no call needed yet: the clock stops until the reminder
+                # starts it again, rather than finding this row at every sweep.
+                appointment.reminded_at = None
                 continue
             # No channel can reach this patient: straight to a person, rather than
             # waiting N hours for a message that cannot be sent.
@@ -400,6 +504,8 @@ async def sweep_clinic(
             try:
                 await apply_clinic_scope(session, ClinicScope(clinic_id=clinic_id))
                 outcome = await climb(session, clinic_id=clinic_id, now=now, senders=senders)
+                closed = await close_unanswered_lists(session, clinic_id=clinic_id, now=now)
+                outcome = replace(outcome, escalated=outcome.escalated + closed)
                 await session.commit()
             except Exception:
                 await session.rollback()

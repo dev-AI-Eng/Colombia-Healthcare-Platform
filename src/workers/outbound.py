@@ -6,11 +6,11 @@ so one clinic's provider failing does not hold back another's reminders.
 
 What can be sent depends on what is configured, and nothing is pretended:
 
-- **Reminders** need a WhatsApp access token and the clinic's Meta number
+- **First messages and reminders** need a WhatsApp access token and the clinic's Meta number
   (`cloud.NUMBER_SETTING`). A clinic without either gets none, and they stay due.
 - **The SMS fallback** needs an SMS provider. None is integrated yet: the provider and
   the sender registration are the client's to choose (Rev3, client-side dependencies),
-  so the ladder skips SMS and tries email.
+  so the ladder sends email only, even for a clinic with `sms_enabled` on.
 - **The email fallback** needs an SMTP host and From address (`email.from_settings`).
 - **The emergency-contact notice** goes through WhatsApp, as the reminders do.
 """

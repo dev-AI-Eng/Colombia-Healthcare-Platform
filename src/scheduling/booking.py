@@ -78,6 +78,13 @@ UNIQUE_VIOLATION: Final = "23505"
 #: is the documented default.
 DEFAULT_HOLD_MINUTES: Final = 15
 
+#: The reason recorded when whoever cancelled gave none, in the client's words. A doctor's
+#: cancellation has no default: the clinic's reports ask why, and only staff can say.
+DEFAULT_REASON: Final[dict[CancelledBy, str]] = {
+    CancelledBy.PATIENT: "Cancelado por paciente",
+    CancelledBy.CLINIC: "Cancelado por la clínica",
+}
+
 
 class Outcome(StrEnum):
     """Why a booking attempt ended the way it did."""
@@ -787,6 +794,9 @@ async def move_into_hold(
 
     held.status = AppointmentStatus.CONFIRMED
     held.expires_at = None
+    # The reply to this pick states the new appointment in full, so it is its first message:
+    # no other goes out, and a new date less than 48 hours away gets no reminder either.
+    held.first_message_sent_at = now
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
     await session.flush()
@@ -875,6 +885,8 @@ async def cancel(
 
     found.status = AppointmentStatus.CANCELLED
     found.expires_at = None  # the CHECK ties an expiry to `hold` status
+    side = CancelledBy.PATIENT if actor == ACTOR_PATIENT else cancelled_by
+    reason = reason or (DEFAULT_REASON.get(side) if side else None)
     if reason:
         found.cancellation_reason = reason
     await session.flush()
@@ -887,7 +899,7 @@ async def cancel(
         actor=actor,
         channel=channel,
         reason=reason,
-        cancelled_by=CancelledBy.PATIENT if actor == ACTOR_PATIENT else cancelled_by,
+        cancelled_by=side,
     )
     await record_access(
         session,

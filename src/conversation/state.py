@@ -70,8 +70,11 @@ class Stop(StrEnum):
     GATE_EXHAUSTED = "gate_exhausted"
     #: The patient asked for no more messages, now or in an earlier turn.
     OPTED_OUT = "opted_out"
-    #: Both rounds of offered dates turned down (the client's reschedule rule).
-    OFFER_ROUNDS_EXHAUSTED = "offer_rounds_exhausted"
+    #: The answer was none of the options: a warning and the same message again, for each of
+    #: the menus that is not a list of dates (that one is an offer, repeated by `act`).
+    INVALID_FIRST = "invalid_first"
+    INVALID_REMINDER = "invalid_reminder"
+    INVALID_CANCEL = "invalid_cancel"
     #: A cancellation was asked for: nothing is cancelled until the patient answers a question.
     CONFIRM_CANCEL = "confirm_cancel"
     #: The patient answered "no": the appointment stays as it was.

@@ -28,6 +28,7 @@ from typing import Final
 
 from src.conversation.facts import normalise
 from src.conversation.state import Intent
+from src.scheduling.models import Menu
 
 #: Checked first and wins outright: rule 5. Symptom and medication words, not
 #: an attempt at diagnosis — the question is only "is this clinical", and a
@@ -309,9 +310,10 @@ def chosen_slot(inbound: str, offered: int) -> int | None:
 _ECHO_LABELS: Final = {
     "confirmo mi asistencia": 1,
     "no podre asistir": 2,
+    "cancelo mi cita": 2,
     "deseo reprogramar mi cita": 3,
 }
-_REMINDER_ECHO: Final = re.compile(
+_MENU_ECHO: Final = re.compile(
     r"^\s*([123])\s*[-.):]\s*(" + "|".join(_ECHO_LABELS) + r")\s*\.?\s*$"
 )
 
@@ -347,44 +349,57 @@ def cancel_answer(inbound: str) -> bool | None:
     return yes
 
 
-def reminder_option(inbound: str) -> Intent | None:
-    """The answer to a reminder's three numbered options, or None.
+#: What each number means under the two messages the clinic sends (`templates.FIRST_MESSAGE`,
+#: `templates.REMINDER`). The list of dates has its own reading (`offer_option`).
+_MENU_OPTIONS: Final[dict[Menu, dict[int, Intent]]] = {
+    Menu.FIRST: {1: Intent.CONFIRM, 2: Intent.CANCEL, 3: Intent.RESCHEDULE},
+    Menu.REMINDER: {1: Intent.CONFIRM, 2: Intent.CANCEL},
+}
 
-    Only called when the last thing we sent was a reminder, so a bare "2" can mean
-    "cannot attend" (with an offer open the same digit is a date, which is why the
-    graph decides which reading applies). The same clear-number rule as every pick:
-    "2 y 3", "no la 2" and "a las 2" answer nothing.
+
+def menu_option(inbound: str, menu: Menu) -> Intent | None:
+    """The answer to the numbered options of the last message we sent, or None.
+
+    Only called with the menu that message carried, so a bare "2" can mean "cannot attend"
+    (with a list of dates open the same digit is a date, which is why the graph decides which
+    reading applies). The same clear-number rule as every pick: "2 y 3", "no la 2" and
+    "a las 2" answer nothing.
     """
-    options = {1: Intent.CONFIRM, 2: Intent.CANCEL, 3: Intent.RESCHEDULE}
+    options = _MENU_OPTIONS.get(menu, {})
     # A patient who types back the whole line ("2 - No podré asistir") is answering clearly,
     # but its own words would trip the negation rule. Accepted only when the number and the
     # label are the pair we printed.
-    echoed = _REMINDER_ECHO.match(normalise(inbound))
+    echoed = _MENU_ECHO.match(normalise(inbound))
     if echoed is not None:
-        return (
-            options[int(echoed.group(1))]
-            if _ECHO_LABELS[echoed.group(2)] == int(echoed.group(1))
-            else None
-        )
+        number = int(echoed.group(1))
+        return options.get(number) if _ECHO_LABELS[echoed.group(2)] == number else None
     return options.get(_option_number(inbound) or 0)
 
 
-def offer_option(inbound: str, shown: int) -> OfferOption | None:
+def answers_menu(inbound: str, menu: Menu, intent: Intent) -> bool:
+    """Whether clear words ("confirmo", "cancelar") name an option that menu carries.
+
+    A reply with a number in it answers by its number or not at all: "1 y 2" is not an answer
+    however its words read.
+    """
+    return intent in _MENU_OPTIONS.get(menu, {}).values() and not re.search(r"\d", inbound)
+
+
+def offer_option(inbound: str, shown: int, *, last: bool = False) -> OfferOption | None:
     """Whether the reply picked "other dates" or "cancel", the two numbers that
     follow the `shown` dates of an offer, or neither.
 
     Numbered after the last date, wherever that is: 6 and 7 after five dates, 4
-    and 5 after three. The same clear-number rule as a pick, so "no la 6" and "6
-    y 7" are neither.
+    and 5 after three. The last group has no "other dates", so there "cancel" is
+    the first number after the dates. The same clear-number rule as a pick, so
+    "no la 6" and "6 y 7" are neither.
     """
     if shown <= 0:
         return None
     number = _option_number(inbound)
-    if number == shown + 1:
-        return OfferOption.OTHER_DATES
-    if number == shown + 2:
-        return OfferOption.CANCEL
-    return None
+    options = (OfferOption.CANCEL,) if last else (OfferOption.OTHER_DATES, OfferOption.CANCEL)
+    position = (number or 0) - shown
+    return options[position - 1] if 1 <= position <= len(options) else None
 
 
 #: What makes a reply containing a number something other than a choice: a

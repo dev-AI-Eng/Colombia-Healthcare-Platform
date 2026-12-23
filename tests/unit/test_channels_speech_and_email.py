@@ -68,12 +68,24 @@ def test_an_answer_without_segments_has_no_confidence_rather_than_a_made_up_one(
 
 
 def test_no_speech_engine_is_built_without_a_key_and_a_model() -> None:
-    assert speech.transcriber_from(Settings(speech_to_text_model="whisper-1")) is None
-    assert speech.transcriber_from(Settings(speech_to_text_api_key=SecretStr("k"))) is None
-    assert speech.synthesizer_from(Settings(text_to_speech_api_key=SecretStr("k"))) is None
+    # `_env_file=None`: a developer's .env with a real speech key would otherwise
+    # supply the half this test leaves out.
+    assert (
+        speech.transcriber_from(Settings(_env_file=None, speech_to_text_model="whisper-1")) is None
+    )
+    assert (
+        speech.transcriber_from(Settings(_env_file=None, speech_to_text_api_key=SecretStr("k")))
+        is None
+    )
+    assert (
+        speech.synthesizer_from(Settings(_env_file=None, text_to_speech_api_key=SecretStr("k")))
+        is None
+    )
 
     built = speech.transcriber_from(
-        Settings(speech_to_text_api_key=SecretStr("k"), speech_to_text_model="whisper-1")
+        Settings(
+            _env_file=None, speech_to_text_api_key=SecretStr("k"), speech_to_text_model="whisper-1"
+        )
     )
     assert built is not None and built.model == "whisper-1"
 
@@ -118,7 +130,9 @@ def test_an_email_is_sent_over_a_certificate_checked_connection(smtp: type[FakeS
         host="smtp.example", port=587, sender="citas@clinica.example", username="u", password="p"
     )
 
-    message_id = sender.send_text(to="paciente@example.com", text="Le recordamos su cita.")
+    message_id = sender.send_text(
+        to="paciente@example.com", text="Le recordamos su cita.", subject="Recordatorio de su cita"
+    )
 
     [session] = smtp.sessions
     assert session.address == ("smtp.example", 587)
@@ -129,7 +143,7 @@ def test_an_email_is_sent_over_a_certificate_checked_connection(smtp: type[FakeS
     [message] = session.sent
     assert message["To"] == "paciente@example.com"
     assert message["From"] == "citas@clinica.example"
-    assert message["Subject"] == email.SUBJECT
+    assert message["Subject"] == "Recordatorio de su cita"
     assert message["Message-ID"] == message_id
     assert message.get_content().strip() == "Le recordamos su cita."
 

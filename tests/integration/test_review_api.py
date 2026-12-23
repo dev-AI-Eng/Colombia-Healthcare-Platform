@@ -325,6 +325,8 @@ async def test_summary_and_audit_chain(session: AsyncSession, client: TestClient
     summary = client.get("/review/summary").json()
     assert summary["row_counts"]["patients"] == 2
     assert summary["appointments_by_status"] == {"scheduled": 1}
+    # The test clinic has no public phone, so no first message or reminder could go out.
+    assert summary["missing_setup"] == ["public_phone_e164"]
 
     client.get("/review/patients")
     log = client.get("/review/audit-log").json()

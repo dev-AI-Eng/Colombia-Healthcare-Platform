@@ -31,9 +31,17 @@ TEMPLATE_FOR: Final[dict[str, tuple[MessageKind, str]]] = {
     "confirm": (MessageKind.CONFIRMATION, T.CONFIRMED),
     "cancel": (MessageKind.CANCELLATION, T.CANCELLED),
     "reschedule": (MessageKind.SLOT_OFFER, T.OFFER_INTRO),
-    "choose": (MessageKind.CONFIRMATION, T.CONFIRMED),
+    "choose": (MessageKind.CONFIRMATION, T.RESCHEDULED),
     "unclear": (MessageKind.FALLBACK, T.NOT_UNDERSTOOD),
 }
+
+
+#: The client's own texts go out in his exact words, so no model writes a sentence in front of
+#: them, even where one is configured (ADR-01a): the list of dates, the message for a chosen
+#: date, and (his decision of 22 December) the confirmation and the cancellation. With a model
+#: writing their courtesy sentence, a provider failure turned a done cancellation into "staff
+#: will call you". A reply the patient wrote that matches none of these is still model-written.
+CLIENT_WORDED: Final = frozenset({"reschedule", "choose", "confirm", "cancel"})
 
 
 def prototype_generator() -> Callable[[ConversationState], Draft]:
@@ -79,13 +87,34 @@ def generator_for(settings: Settings) -> Callable[[ConversationState], Draft]:
     judge; a templated one does not, because ADR-01a exempts wording a person
     already approved.
     """
+    templated = prototype_generator()
     if settings.openai_api_key.get_secret_value():
 
         def model_backed(state: ConversationState) -> Draft:
+            if state["intent"].value in CLIENT_WORDED:
+                return templated(state)
             return generate_draft(state, settings=settings)
 
         return model_backed
-    return prototype_generator()
+    return templated
+
+
+def dependencies(session: AsyncSession, settings: Settings, *, channel: str) -> Dependencies:
+    """What the graph and its nodes need: the generator this install uses, and the judge."""
+
+    def judge(message: str) -> Verdict:
+        # The real judge when both provider keys are set; otherwise it reports
+        # unavailable and the graph escalates. Templated drafts never reach it
+        # (ADR-01a), so the prototype runs either way.
+        return model_judge(message, settings=settings)
+
+    return Dependencies(
+        session=session,
+        settings=settings,
+        generate=generator_for(settings),
+        judge=judge,
+        channel=channel,
+    )
 
 
 async def run(
@@ -106,21 +135,7 @@ async def run(
     dependencies, which stamp it on every event the turn causes.
     """
 
-    def judge(message: str) -> Verdict:
-        # The real judge when both provider keys are set; otherwise it reports
-        # unavailable and the graph escalates. Templated drafts never reach it
-        # (ADR-01a), so the prototype runs either way.
-        return model_judge(message, settings=settings)
-
-    graph = build_graph(
-        Dependencies(
-            session=session,
-            settings=settings,
-            generate=generator_for(settings),
-            judge=judge,
-            channel=channel,
-        )
-    )
+    graph = build_graph(dependencies(session, settings, channel=channel))
     state = initial(
         thread_id=f"{clinic_id}:{sender_bidx.hex()[:16]}",
         clinic_id=clinic_id,
