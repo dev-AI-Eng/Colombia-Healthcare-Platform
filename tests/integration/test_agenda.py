@@ -257,7 +257,7 @@ async def test_saying_why_skips_the_hours_and_nothing_else(
         return client.post("/review/appointments", json=wanted).status_code
 
     assert answer(start=at(6, 15, 10).isoformat()) == 409, "somebody is there then"
-    assert answer(duration_minutes=40) == 422, "that consultation lasts 20 minutes"
+    assert answer(duration_minutes=37) == 422, "lengths go in steps of 5"
     assert answer(doctor_id=str(gone.id)) == 422, "the doctor left"
     assert answer(patient_id=str(graph.doctor_id)) == 422, "no such patient"
     assert answer(location_id=str(graph.doctor_id)) == 422, "no such site"
@@ -417,13 +417,13 @@ async def test_reception_resolves_a_stuck_change_without_touching_the_database(
         return answer
 
     patient_says("necesito cambiar la cita")
-    # The second list is the last one: what is not on it is not an answer, and at the third
-    # the agent hands over.
+    # The second list is the last one: turning it down gets the closing message and one case,
+    # however many times the patient says it again.
     for _ in range(4):
         patient_says("ninguna de esas")
 
     [case] = client.get("/review/escalations", params={"status": "open"}).json()["items"]
-    assert case["reason"] == "no_valid_answer"
+    assert case["reason"] == "no_acceptable_slot"
     assert case["appointment"]["id"] == str(stuck.id)
     contact = client.post(
         f"/review/patients/{case['patient_id']}/contact", json={"escalation_id": case["id"]}

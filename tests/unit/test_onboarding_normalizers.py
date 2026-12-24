@@ -74,7 +74,7 @@ def test_scientific_notation_is_rejected_not_repaired() -> None:
     """
     outcome = n.document_number("1.23457E+11")
     assert outcome.status is n.Status.INVALID
-    assert "text" in outcome.message
+    assert "texto" in outcome.message
 
 
 def test_a_passport_keeps_its_letters() -> None:
@@ -155,7 +155,7 @@ def test_a_three_part_name_is_refused_because_it_is_genuinely_ambiguous() -> Non
     """
     outcome = n.split_full_name("Carlos Pérez Gómez")
     assert outcome.status is n.Status.REVIEW
-    assert "confirm" in outcome.message.lower()
+    assert "confirme" in outcome.message.lower()
 
 
 @pytest.mark.parametrize("raw", ["Ana", "Luis Carlos Vélez de Uribe Restrepo", ""])
@@ -381,7 +381,7 @@ def test_a_numbered_day_is_asked_about_never_guessed(raw: str) -> None:
     """
     outcome = n.weekday(raw)
     assert outcome.status is n.Status.REVIEW
-    assert "ambiguous" in outcome.message
+    assert "ambiguo" in outcome.message
 
 
 def test_an_unrecognised_day_is_refused() -> None:
@@ -476,7 +476,7 @@ def test_a_serial_too_large_to_be_a_date_is_refused() -> None:
     """
     outcome = n.date("2958466", order=n.DayFirst.UNDECIDED)
     assert outcome.status is n.Status.REVIEW
-    assert "too large" in outcome.message
+    assert "demasiado grande" in outcome.message
 
 
 def test_surnames_first_with_a_comma_is_not_swapped() -> None:
@@ -566,7 +566,7 @@ def test_a_document_number_with_a_space_or_a_dash_goes_to_a_person(raw: str) -> 
     assert outcome.status is n.Status.REVIEW
     assert outcome.rule == "document_number.spacing"
     assert outcome.value is None
-    assert "without spaces or dashes" in outcome.message
+    assert "sin espacios ni guiones" in outcome.message
 
 
 def test_scientific_notation_with_a_minus_sign_is_still_scientific_notation() -> None:

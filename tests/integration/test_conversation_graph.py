@@ -20,6 +20,7 @@ import uuid
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction, AuditContext
@@ -56,6 +57,7 @@ from src.scheduling.models import (
     AppointmentStatus,
     AvailabilityRule,
     Escalation,
+    EscalationReason,
 )
 from tests.integration.factories import Graph, appointment, at, create_graph
 
@@ -1419,11 +1421,7 @@ async def test_a_date_picked_in_the_second_round_is_booked(session: AsyncSession
     assert moved.during.lower == second["verified_facts"].offered_slots[2].starts_at
 
 
-@pytest.mark.parametrize("reply", ["ninguna", "no", "otras fechas", "7", "gracias"])
-async def test_the_last_group_is_repeated_until_one_of_its_options_is_picked(
-    session: AsyncSession, reply: str
-) -> None:
-    """The client's rule: no third group and no closing message."""
+async def test_a_reply_that_is_no_option_gets_the_last_group_again(session: AsyncSession) -> None:
     graph = await _clinic_with_patient(session)
     original = await _bookable_week(session, graph)
     deps = _by_intent_deps(session)
@@ -1431,7 +1429,7 @@ async def test_the_last_group_is_repeated_until_one_of_its_options_is_picked(
 
     await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
     last = await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
-    again = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=2))
+    again = await _run(session, graph, "gracias", deps=deps, now=now + dt.timedelta(minutes=2))
 
     assert again["stop"] is None and again["escalation_id"] is None
     assert again["outbound_text"] == (
@@ -1442,6 +1440,59 @@ async def test_the_last_group_is_repeated_until_one_of_its_options_is_picked(
     assert original.status is AppointmentStatus.SCHEDULED
     chosen = await _run(session, graph, "2", deps=deps, now=now + dt.timedelta(minutes=3))
     assert chosen["intent"] is Intent.CHOOSE
+
+
+@pytest.mark.parametrize("reply", ["ninguna", "no", "otras fechas", "7"])
+async def test_turning_down_the_last_group_gets_the_closing_message(
+    session: AsyncSession, reply: str
+) -> None:
+    """The client's point 12 (24 December): no third group. The appointment stays, the held
+    times go back, staff get a case, and asking again the same day changes nothing."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    deps = _by_intent_deps(session)
+    now = _before_hours()
+
+    await _run(session, graph, "Quiero otra fecha", deps=deps, now=now)
+    await _run(session, graph, "ninguna", deps=deps, now=now + dt.timedelta(minutes=1))
+    closed = await _run(session, graph, reply, deps=deps, now=now + dt.timedelta(minutes=2))
+
+    assert closed["stop"] is Stop.NO_MORE_OFFERS
+    assert closed["outbound_text"].startswith(
+        "Señor(a) Ana, por el momento no tenemos más fechas disponibles. "
+        "Por favor comuníquese con la clínica al "
+    )
+    case = await session.get(Escalation, closed["escalation_id"])
+    assert case is not None and case.reason == EscalationReason.NO_ACCEPTABLE_SLOT
+    assert case.appointment_id == original.id
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
+    assert await _offer_holds(session, original) == []
+
+    more = await _run(
+        session, graph, "Quiero otra fecha", deps=deps, now=now + dt.timedelta(minutes=3)
+    )
+    assert more["stop"] is Stop.NO_MORE_OFFERS
+    assert more["escalation_id"] == closed["escalation_id"], "one call to make, one case"
+
+
+async def test_dates_offered_for_a_longer_appointment_keep_its_length(
+    session: AsyncSession,
+) -> None:
+    """Staff gave this one 40 minutes where its type lasts 20: moving it keeps the 40."""
+    graph = await _clinic_with_patient(session)
+    original = await _bookable_week(session, graph)
+    start = original.during.lower
+    original.during = Range(start, start + dt.timedelta(minutes=40), bounds="[)")
+    await session.flush()
+
+    offered = await _run(
+        session, graph, "Quiero otra fecha", deps=_by_intent_deps(session), now=_before_hours()
+    )
+
+    assert {s.duration_minutes for s in offered["verified_facts"].offered_slots} == {40}
+    holds = await _offer_holds(session, original)
+    assert {h.during.upper - h.during.lower for h in holds} == {dt.timedelta(minutes=40)}
 
 
 async def test_a_bare_no_to_an_offer_asks_again_rather_than_cancelling(
@@ -2058,7 +2109,7 @@ async def test_option_six_brings_the_second_group_and_it_is_the_last(
     assert len(_dates(second)) == 5
     assert not set(_dates(first)) & set(_dates(second)), "the second group repeated a date"
     lines = second["outbound_text"].splitlines()
-    assert lines[-1] == "6. Cancelar la cita" and "Otras fechas disponibles" not in lines
+    assert lines[-2:] == ["6. Cancelar la cita", "7. Otras fechas disponibles"]
     assert second["verified_facts"].last_offer is True
 
 

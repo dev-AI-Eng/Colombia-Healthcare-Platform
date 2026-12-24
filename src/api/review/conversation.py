@@ -26,20 +26,24 @@ import datetime as dt
 import uuid
 from typing import Annotated, Final, cast
 
-from fastapi import APIRouter, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, status
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import func, select
 
 from src.api.dependencies import ClinicScopeDep, SessionDep, SettingsDep
 from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
 from src.api.review.patient_auth import canonical_phone
+from src.api.review.schemas import AppointmentOut
 from src.conversation import graph, runner
 from src.conversation import templates as T
 from src.conversation.facts import VerifiedFacts
 from src.conversation.state import ConversationState, Intent, Stop, initial
 from src.conversation.validator import MessageKind
 from src.core.crypto import blind_index
-from src.scheduling import reminders
+from src.identity.models import PhoneBinding
+from src.scheduling import reminders, repository
 from src.scheduling.events import CHANNEL_SIMULATOR
+from src.scheduling.models import Appointment
 from src.workers import reminder_dispatch
 
 router = APIRouter()
@@ -53,20 +57,27 @@ CHANGES_THE_DIARY: Final = frozenset(
 )
 
 
-#: Which template the prototype's generator renders for each intent. In M4 a
-#: model drafts these; the mapping is what makes M3 runnable without one, and
-#: it is deliberately explicit rather than inferred, so a reviewer can see
-#: which wording a given reply produced.
-class TurnIn(BaseModel):
-    """What a patient would send.
+class SenderIn(BaseModel):
+    """Whose phone a message comes from: a number typed in, or a patient picked from a list.
 
-    `sender_phone` is a phone number, not a patient id, and that is the point:
-    the graph resolves the patient from the number's blind index exactly as a
-    real channel would (ADR-18). Letting the caller name a patient directly
-    would skip the step the demo is meant to show.
+    Picking a patient only looks their number up. The graph still resolves who is writing
+    from the number's blind index, exactly as a real channel does (ADR-18), so a shared
+    handset is asked about here too.
     """
 
-    sender_phone: Annotated[str, Field(min_length=5, max_length=20)]
+    sender_phone: Annotated[str | None, Field(min_length=5, max_length=20)] = None
+    patient_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _one_of_them(self) -> SenderIn:
+        if (self.sender_phone is None) == (self.patient_id is None):
+            raise ValueError("Elija un paciente de la lista o escriba su número, uno de los dos.")
+        return self
+
+
+class TurnIn(SenderIn):
+    """What a patient would send."""
+
     text: Annotated[str, Field(min_length=0, max_length=2000)]
     #: Overridable so a reviewer can drive a hold to its expiry without
     #: waiting fifteen minutes. The engine takes the clock as a parameter
@@ -113,6 +124,46 @@ class TurnOut(BaseModel):
     #: Facts the message was allowed to state, so a reviewer can see that the
     #: reply contains nothing else (rule 4).
     verified_facts: dict[str, str]
+    #: The appointment this turn is about, as it stands now. None when there is none.
+    appointment: AppointmentOut | None = None
+
+
+async def _sender(session: SessionDep, clinic_id: uuid.UUID, body: SenderIn) -> bytes:
+    """The blind index of the number a message comes from.
+
+    A typed number is canonicalised first (§7): "300 111 2233" and "+573001112233" are one
+    patient, and an uncanonicalised lookup would answer the first as an unknown number.
+    A malformed one is a 422.
+    """
+    if body.sender_phone is not None:
+        return blind_index(canonical_phone(body.sender_phone))
+    found = await session.scalar(
+        select(PhoneBinding.phone_e164_bidx)
+        .where(
+            PhoneBinding.clinic_id == clinic_id,
+            PhoneBinding.patient_id == body.patient_id,
+            PhoneBinding.revoked_at.is_(None),
+        )
+        .order_by(PhoneBinding.created_at.desc())
+        .limit(1)
+    )
+    if found is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Este paciente no tiene un celular vinculado. Agréguelo en su ficha.",
+        )
+    return found
+
+
+async def _appointment(
+    session: SessionDep, clinic_id: uuid.UUID, appointment_id: uuid.UUID | None
+) -> AppointmentOut | None:
+    if appointment_id is None:
+        return None
+    view = await repository.get_appointment(
+        session, clinic_id=clinic_id, appointment_id=appointment_id
+    )
+    return AppointmentOut.build(view) if view else None
 
 
 def _facts_for_display(facts: VerifiedFacts) -> dict[str, str]:
@@ -155,10 +206,7 @@ async def run_turn(
     where it is working.
     """
     now = body.now or dt.datetime.now(tz=dt.UTC)
-    # Canonicalised before the blind index (§7): "300 111 2233" and
-    # "+573001112233" are one patient, and an uncanonicalised lookup would
-    # answer the first as an unknown number. A malformed number is a 422.
-    sender = blind_index(canonical_phone(body.sender_phone))
+    sender = await _sender(session, scope.clinic_id, body)
 
     final = await runner.run(
         session,
@@ -178,7 +226,14 @@ async def run_turn(
     if final.get("escalation_id") is not None:
         notify(scope.clinic_id, TOPIC_ESCALATIONS)
 
+    about = final.get("appointment_id")
+    if about is None and (patient_id := final["patient"].patient_id) is not None:
+        deps = runner.dependencies(session, settings, channel=CHANNEL_SIMULATOR)
+        active = await graph.active_appointment(final, deps, patient_id)
+        about = active.id if active else None
+
     return TurnOut(
+        appointment=await _appointment(session, scope.clinic_id, about),
         intent=final["intent"].value,
         stop=stopped.value if (stopped := final.get("stop")) else None,
         outbound_text=final.get("outbound_text"),
@@ -204,10 +259,12 @@ async def run_turn(
     )
 
 
-class ReminderIn(BaseModel):
-    """Whose reminder to send: the patient's number, resolved exactly as a turn resolves it."""
+class ReminderIn(SenderIn):
+    """Whose reminder to send, resolved exactly as a turn resolves it."""
 
-    sender_phone: Annotated[str, Field(min_length=5, max_length=20)]
+    #: Which of the patient's appointments it is about. The replies that follow are read as
+    #: answers about this one. Left out, it is the one a reply would act on.
+    appointment_id: uuid.UUID | None = None
     now: dt.datetime | None = None
 
 
@@ -256,7 +313,7 @@ async def send_reminder(
     no-reply clock, as a real reminder would.
     """
     now = body.now or dt.datetime.now(tz=dt.UTC)
-    sender = blind_index(canonical_phone(body.sender_phone))
+    sender = await _sender(session, scope.clinic_id, body)
     deps = runner.dependencies(session, settings, channel=CHANNEL_SIMULATOR)
     state = initial(
         thread_id=f"{scope.clinic_id}:{sender.hex()[:16]}",
@@ -274,7 +331,18 @@ async def send_reminder(
     if patient.consent_withdrawn or patient.patient_id is None:
         return _no_reminder(state, Stop.OPTED_OUT)
 
-    appointment = await graph.active_appointment(state, deps, patient.patient_id)
+    if body.appointment_id is None:
+        appointment = await graph.active_appointment(state, deps, patient.patient_id)
+    else:
+        # Read again as patient data, and recorded, by `_appointment` below.
+        appointment = await session.scalar(
+            select(Appointment).where(
+                Appointment.clinic_id == scope.clinic_id,
+                Appointment.id == body.appointment_id,
+                Appointment.patient_id == patient.patient_id,
+                func.lower(Appointment.during) > now,
+            )
+        )
     if appointment is None or appointment.status not in reminders.REMINDABLE:
         return _no_reminder(state, Stop.NO_APPOINTMENT)
 
@@ -330,6 +398,7 @@ async def send_reminder(
         notify(scope.clinic_id, TOPIC_APPOINTMENTS)
 
     return TurnOut(
+        appointment=await _appointment(session, scope.clinic_id, appointment.id),
         intent=REMINDER_INTENT,
         stop=None,
         outbound_text=reminder.text if approved else None,

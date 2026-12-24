@@ -8,10 +8,10 @@
 # holds anything: to go back in time on a live server, set up a second one and compare first.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-[ $# -eq 2 ] && [ -f "$1" ] && [ -f "$2" ] || {
+if [ $# -ne 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
   echo "usage: restore.sh <copy> <private key file>" >&2
   exit 2
-}
+fi
 clinic() { "$HERE/deploy.sh" compose "$@"; }
 ask() { clinic exec -T db psql -U postgres -d clinic -AtXq -c "$1"; }
 

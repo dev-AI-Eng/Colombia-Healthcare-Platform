@@ -36,11 +36,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Final
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_accesses
+from src.core.pagination import PageRequest, PageResult, fetch_page
 from src.core.timezones import BOGOTA
 from src.registry.models import Doctor, Patient
 from src.scheduling.events import (
@@ -448,11 +449,25 @@ class FollowUpRow:
     reminded: bool
 
 
+#: The four answers as conditions, so the limit counts rows of the answer asked for.
+#: Only appointments an answer is still about are listed: one that was moved is there as
+#: the appointment that replaced it, and one already attended or missed is past calling.
+_REMINDED = or_(Appointment.reminder_48h_sent, Appointment.reminder_24h_sent)
+_RESPONSE_IS: Final = {
+    RESPONSE_CONFIRMED: Appointment.status == AppointmentStatus.CONFIRMED,
+    RESPONSE_CANCELLED: Appointment.status == AppointmentStatus.CANCELLED,
+    RESPONSE_NO_RESPONSE: and_(Appointment.status == AppointmentStatus.SCHEDULED, _REMINDED),
+    RESPONSE_NOT_YET_REMINDED: and_(
+        Appointment.status == AppointmentStatus.SCHEDULED, not_(_REMINDED)
+    ),
+}
+
+
 def _response_of(appointment: Appointment, *, reminded: bool) -> str:
     """A status plus the reminder flags, as one of four answers."""
     if appointment.status is AppointmentStatus.CONFIRMED:
         return RESPONSE_CONFIRMED
-    if appointment.status in (AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED):
+    if appointment.status is AppointmentStatus.CANCELLED:
         return RESPONSE_CANCELLED
     return RESPONSE_NO_RESPONSE if reminded else RESPONSE_NOT_YET_REMINDED
 
@@ -462,9 +477,11 @@ async def follow_up(
     filters: ReportFilter,
     *,
     response: str | None = None,
+    patient_id: uuid.UUID | None = None,
     limit: int = 200,
-) -> tuple[FollowUpRow, ...]:
-    """Who confirmed, cancelled, or has not answered.
+    offset: int = 0,
+) -> PageResult[FollowUpRow]:
+    """Who confirmed, cancelled, or has not answered, soonest first.
 
     The third category is the point. A `scheduled` appointment means one of
     two different things -- "we reminded them and they went quiet" or "we have
@@ -476,18 +493,20 @@ async def follow_up(
         select(Appointment, Doctor.full_name, Patient)
         .join(Doctor, Doctor.id == Appointment.doctor_id)
         .join(Patient, Patient.id == Appointment.patient_id)
-        .where(Patient.deleted_at.is_(None))
-        .order_by(func.lower(Appointment.during))
-        .limit(limit),
+        .where(
+            Patient.deleted_at.is_(None),
+            or_(*_RESPONSE_IS.values()) if response is None else _RESPONSE_IS[response],
+        )
+        .order_by(func.lower(Appointment.during), Appointment.id),
         filters,
     )
+    if patient_id is not None:
+        statement = statement.where(Appointment.patient_id == patient_id)
+    rows, total = await fetch_page(session, statement, PageRequest(limit=limit, offset=offset))
 
     out: list[FollowUpRow] = []
-    for appointment, doctor_name, patient in (await session.execute(statement)).all():
+    for appointment, doctor_name, patient in rows:
         reminded = bool(appointment.reminder_48h_sent or appointment.reminder_24h_sent)
-        state = _response_of(appointment, reminded=reminded)
-        if response is not None and state != response:
-            continue
         out.append(
             FollowUpRow(
                 appointment_id=appointment.id,
@@ -495,7 +514,7 @@ async def follow_up(
                 patient_name=f"{patient.given_names} {patient.family_names}".strip(),
                 starts_at=appointment.during.lower,
                 doctor_name=doctor_name,
-                response=state,
+                response=_response_of(appointment, reminded=reminded),
                 reminded=reminded,
             )
         )
@@ -515,7 +534,7 @@ async def follow_up(
                 for row in out
             ],
         )
-    return tuple(out)
+    return PageResult(items=out, total=total, limit=limit, offset=offset)
 
 
 # ------------------------------------------------------------ drill-down list

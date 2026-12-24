@@ -390,14 +390,15 @@ def offer_option(inbound: str, shown: int, *, last: bool = False) -> OfferOption
     follow the `shown` dates of an offer, or neither.
 
     Numbered after the last date, wherever that is: 6 and 7 after five dates, 4
-    and 5 after three. The last group has no "other dates", so there "cancel" is
-    the first number after the dates. The same clear-number rule as a pick, so
+    and 5 after three. In the last group "cancel" comes first. The same clear-number rule as a pick, so
     "no la 6" and "6 y 7" are neither.
     """
     if shown <= 0:
         return None
     number = _option_number(inbound)
-    options = (OfferOption.CANCEL,) if last else (OfferOption.OTHER_DATES, OfferOption.CANCEL)
+    options = (OfferOption.OTHER_DATES, OfferOption.CANCEL)
+    if last:
+        options = options[::-1]
     position = (number or 0) - shown
     return options[position - 1] if 1 <= position <= len(options) else None
 

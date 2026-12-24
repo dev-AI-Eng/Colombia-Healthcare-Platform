@@ -550,6 +550,25 @@ def test_the_operator_creates_a_clinic_that_can_send_a_message(
     assert page.json()["clinic_name"] == "Clínica Nueva"
 
 
+async def test_the_operator_adds_an_appointment_type(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, session: AsyncSession
+) -> None:
+    import asyncio
+
+    graph = await create_graph(session)
+    await session.commit()
+    run = _operator(monkeypatch, capsys)
+
+    async def add(name: str, minutes: str) -> int:
+        clinic = str(graph.clinic_id)
+        arguments = ("--clinic", clinic, "--name", name, "--minutes", minutes)
+        return (await asyncio.to_thread(run, "add-appointment-type", *arguments))[0]
+
+    assert await add("Terapia física", "45") == 0
+    assert await add("terapia  física", "45") == 1, "the same name twice"
+    assert await add("Otra", "7") == 1
+
+
 async def test_the_operator_connects_a_number_to_one_clinic_only(
     monkeypatch: pytest.MonkeyPatch, capsys: Any, session: AsyncSession
 ) -> None:

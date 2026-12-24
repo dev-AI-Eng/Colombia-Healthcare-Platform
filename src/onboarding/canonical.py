@@ -739,3 +739,58 @@ def field_for(entity: Entity, name: str) -> Field | None:
 
 def required_fields(entity: Entity) -> tuple[Field, ...]:
     return tuple(f for f in FIELDS_BY_ENTITY[entity] if f.requirement is Requirement.REQUIRED)
+
+
+#: What a sheet can hold and what a column can be, as the people importing read it.
+ENTITY_ES: Final[dict[Entity, str]] = {
+    Entity.PATIENT: "pacientes",
+    Entity.DOCTOR: "médicos",
+    Entity.SPECIALTY: "especialidades",
+    Entity.APPOINTMENT: "citas",
+    Entity.AVAILABILITY: "horarios",
+}
+
+FIELD_ES: Final[dict[str, str]] = {
+    "document_type": "Tipo de documento",
+    "document_number": "Número de documento",
+    "full_name": "Nombre completo",
+    "given_names": "Nombres",
+    "family_names": "Apellidos",
+    "birth_date": "Fecha de nacimiento",
+    "phone_e164": "Celular",
+    "phone_fixed": "Teléfono fijo",
+    "email": "Correo",
+    "eps": "EPS",
+    "consent_purpose": "Propósito del consentimiento",
+    "consent_granted_at": "Fecha del consentimiento",
+    "consent_evidence": "Evidencia del consentimiento",
+    "secondary_contact_name": "Nombre del contacto de emergencia",
+    "secondary_contact_phone": "Teléfono del contacto de emergencia",
+    "telegram_chat_id": "Telegram",
+    "external_ref": "Código",
+    "specialty": "Especialidad",
+    "office_number": "Consultorio",
+    "phone": "Teléfono",
+    "secondary_phone": "Segundo teléfono",
+    "name": "Nombre",
+    "doctor_ref": "Médico",
+    "weekday": "Día de la semana",
+    "start_time": "Hora de inicio",
+    "end_time": "Hora de fin",
+    "valid_from": "Válido desde",
+    "valid_to": "Válido hasta",
+    "patient_document": "Documento del paciente",
+    "appointment_date": "Fecha de la cita",
+    "appointment_time": "Hora de la cita",
+    "status": "Estado",
+    "consultation_type": "Tipo de consulta",
+    "source": "Origen",
+    "cancellation_reason": "Motivo de cancelación",
+    "slot_ref": "Código del turno",
+}
+
+
+def field_label(target: str) -> str:
+    """The Spanish name of a mapping target, which may carry another entity's prefix."""
+    name = target.rpartition(".")[2]
+    return FIELD_ES.get(name, name)

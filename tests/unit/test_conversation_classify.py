@@ -228,9 +228,15 @@ def test_the_two_options_after_the_dates_are_read(
 
 @pytest.mark.parametrize(
     ("reply", "shown", "expected"),
-    [("6", 5, OfferOption.CANCEL), ("7", 5, None), ("4", 3, OfferOption.CANCEL), ("5", 5, None)],
+    [
+        ("6", 5, OfferOption.CANCEL),
+        ("7", 5, OfferOption.OTHER_DATES),
+        ("4", 3, OfferOption.CANCEL),
+        ("5", 5, None),
+        ("8", 5, None),
+    ],
 )
-def test_the_last_group_has_only_the_cancel_option(
+def test_in_the_last_group_cancel_comes_first(
     reply: str, shown: int, expected: OfferOption | None
 ) -> None:
     assert offer_option(reply, shown, last=True) is expected

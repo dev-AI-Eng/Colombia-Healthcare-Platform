@@ -509,11 +509,14 @@ async def list_escalations(
     clinic_id: uuid.UUID,
     page: PageRequest,
     status: EscalationStatus | None = None,
+    patient_id: uuid.UUID | None = None,
 ) -> PageResult[EscalationView]:
     """The queue staff work from. Open first, newest first."""
     statement = _escalation_statement(clinic_id)
     if status is not None:
         statement = statement.where(Escalation.status == status)
+    if patient_id is not None:
+        statement = statement.where(Escalation.patient_id == patient_id)
 
     rows, total = await fetch_page(session, statement, page)
     views = [EscalationView(*row) for row in rows]

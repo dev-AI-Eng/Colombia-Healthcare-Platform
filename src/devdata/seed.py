@@ -61,6 +61,7 @@ from src.identity.models import (
 from src.registry.models import Clinic, Doctor, DocumentType, Location, Patient
 from src.scheduling.availability import colombian_holidays
 from src.scheduling.models import (
+    COMMON_APPOINTMENT_TYPES,
     Appointment,
     AppointmentStatus,
     AppointmentType,
@@ -290,7 +291,17 @@ async def seed_synthetic_data(
         )
         for index in range(doctors)
     ]
-    session.add_all([location, appointment_type, *doctor_rows])
+    session.add_all(
+        [
+            location,
+            appointment_type,
+            *(
+                AppointmentType(clinic_id=clinic.id, name=name, duration_minutes=minutes)
+                for name, minutes in COMMON_APPOINTMENT_TYPES
+            ),
+            *doctor_rows,
+        ]
+    )
     await session.flush()
 
     session.add_all(

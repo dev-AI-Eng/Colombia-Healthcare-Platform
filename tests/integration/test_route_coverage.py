@@ -304,7 +304,9 @@ ROUTES: dict[str, Route] = {
         Who.STAFF, "pending cases", ("update escalations",), body=lambda _: RESOLVED
     ),
     # ------------------------------------------------------------------- reports
-    "GET /review/reports/follow-up": Route(Who.STAFF, _NAMES, ("read appointments",)),
+    "GET /review/reports/follow-up": Route(
+        Who.STAFF, _NAMES, ("read appointments",), params={"end_date": "2030-12-31"}
+    ),
     "GET /review/reports/summary": Route(Who.ADMIN, "totals", ("read reports/summary",)),
     "GET /review/reports/zones": Route(Who.ADMIN, "totals", ("read reports/zones",)),
     "GET /review/reports/punctuality": Route(Who.ADMIN, "totals", ("read reports/punctuality",)),

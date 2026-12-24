@@ -79,11 +79,11 @@ def _answer_hint(reason: str) -> str:
     importer wants "Surnames, Given names", and nothing on screen said so.
     """
     text = reason.casefold()
-    if "surname" in text or "split" in text:
+    if "apellido" in text:
         return "Surnames, Given names"
-    if "reached" in text or "phone" in text:
+    if "contactar" in text or "teléfono" in text:
         return "A reachable number, e.g. 3101234567"
-    if "year" in text or "date" in text:
+    if "fecha" in text or "aaaa" in text:
         return "yyyy-mm-dd"
     return ""
 

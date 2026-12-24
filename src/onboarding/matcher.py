@@ -28,7 +28,7 @@ from typing import Final
 
 from rapidfuzz import fuzz, process
 
-from src.onboarding.canonical import ALL_FIELDS, Entity, Field, Requirement
+from src.onboarding.canonical import ALL_FIELDS, ENTITY_ES, Entity, Field, Requirement
 from src.onboarding.normalizers import strip_accents
 
 # Above this, a fuzzy match is proposed as confident. Below the floor it is not
@@ -145,11 +145,13 @@ def match_column(header: str, entity: Entity, *, taken: set[str] | None = None) 
     joined = words.replace(" ", "")
 
     if words in _EMPTY_HEADERS:
-        return Proposal(header, None, Confidence.NONE, 0.0, "The column has no heading.")
+        return Proposal(header, None, Confidence.NONE, 0.0, "La columna no tiene encabezado.")
 
     available = tuple(f for f in _candidates(entity) if f.name not in taken)
     if not available:
-        return Proposal(header, None, Confidence.NONE, 0.0, "Every field is already mapped.")
+        return Proposal(
+            header, None, Confidence.NONE, 0.0, ("Todos los campos ya están asignados.")
+        )
 
     # A date column is decided by its own words before general matching, so
     # "fecha de nacimiento" can never be taken for the appointment date.
@@ -159,14 +161,19 @@ def match_column(header: str, entity: Entity, *, taken: set[str] | None = None) 
             decided,
             Confidence.STRONG,
             98.0,
-            f"The heading says {'birth' if decided.name == 'birth_date' else 'appointment'}.",
+            (
+                "El encabezado indica que es la fecha "
+                f"{'de nacimiento' if decided.name == 'birth_date' else 'de la cita'}."
+            ),
         )
 
     # 1. exact
     for field in available:
         forms = _alias_forms(field)
         if words in forms or joined in forms:
-            return Proposal(header, field, Confidence.EXACT, 100.0, "The heading is a known name.")
+            return Proposal(
+                header, field, Confidence.EXACT, 100.0, ("El encabezado es un nombre conocido.")
+            )
 
     # 2. whole-word containment, longest alias first so "tipo de documento"
     #    beats "documento" for the same header.
@@ -189,7 +196,9 @@ def match_column(header: str, entity: Entity, *, taken: set[str] | None = None) 
                 best_contained = (len(alias), field, alias)
     if best_contained:
         _, field, alias = best_contained
-        return Proposal(header, field, Confidence.STRONG, 95.0, f"The heading contains {alias!r}.")
+        return Proposal(
+            header, field, Confidence.STRONG, 95.0, (f"El encabezado contiene «{alias}».")
+        )
 
     # 3. fuzzy, against every alias of every candidate
     lookup: dict[str, Field] = {}
@@ -215,12 +224,16 @@ def match_column(header: str, entity: Entity, *, taken: set[str] | None = None) 
         field = lookup[alias]
         if score >= FUZZY_CONFIDENT:
             return Proposal(
-                header, field, Confidence.STRONG, float(score), f"Very close to {alias!r}."
+                header, field, Confidence.STRONG, float(score), f"Muy parecido a «{alias}»."
             )
         if score >= FUZZY_FLOOR:
-            return Proposal(header, field, Confidence.WEAK, float(score), f"Similar to {alias!r}.")
+            return Proposal(
+                header, field, Confidence.WEAK, float(score), (f"Parecido a «{alias}».")
+            )
 
-    return Proposal(header, None, Confidence.NONE, 0.0, "No canonical field resembles this column.")
+    return Proposal(
+        header, None, Confidence.NONE, 0.0, ("Ningún campo del sistema se parece a esta columna.")
+    )
 
 
 def match_sheet(headers: tuple[str, ...], entity: Entity) -> SheetMapping:
@@ -318,7 +331,7 @@ def guess_entity(sheet_name: str, headers: tuple[str, ...]) -> tuple[Entity, str
     ]
     if hits:
         _, entity = max(hits)
-        return entity, f"The sheet is called {sheet_name!r}."
+        return entity, f"La hoja se llama «{sheet_name}»."
 
     # Fall back to whichever entity the headers satisfy best.
     scores: list[tuple[float, Entity]] = []
@@ -336,6 +349,9 @@ def guess_entity(sheet_name: str, headers: tuple[str, ...]) -> tuple[Entity, str
         # are what a clinic imports, so that is the default, and the reason says
         # plainly that the reviewer has to choose.
         return Entity.PATIENT, (
-            "No column matched any known field, so this is a guess: choose what the sheet holds."
+            "Ninguna columna coincide con un campo conocido, así que esto es una suposición: "
+            "elija qué contiene la hoja."
         )
-    return best_entity, f"{best_share:.0%} of the columns match {best_entity.value} fields."
+    return best_entity, (
+        f"El {best_share:.0%} de las columnas coincide con campos de {ENTITY_ES[best_entity]}."
+    )

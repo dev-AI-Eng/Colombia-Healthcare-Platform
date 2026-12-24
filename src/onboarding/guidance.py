@@ -1,10 +1,9 @@
 """Explain a refusal to the receptionist who has to act on it.
 
 A normalizer's message says what is wrong with a cell, in the shortest form
-that is accurate: *"'3067891234' is not an assigned Colombian number, so it
-cannot be reached."* That is correct and it is evidence, but it does not say
-what the person should now do, and it is in English while the people reading it
-work in Spanish.
+that is accurate: *"«3067891234» no es un número asignado en Colombia, así que
+no se puede contactar."* That is correct and it is evidence, but it does not say
+what the person should now do.
 
 This module adds that second half. The refusal itself is unchanged -- it is
 what the transform log holds, and it stays the authority on what happened --

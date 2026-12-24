@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import uuid
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.review.reporting import _REFUSAL_DETAIL, _REFUSAL_STATUS
@@ -28,7 +30,7 @@ from src.scheduling.attendance import Refusal, Step
 from src.scheduling.events import ACTOR_PATIENT, ACTOR_STAFF
 from src.scheduling.models import Appointment, AppointmentStatus, CancelledBy
 from src.scheduling.reporting import FORMULAS, MIN_GROUP_SIZE, ReportFilter
-from tests.integration.factories import Graph, appointment, at, create_graph
+from tests.integration.factories import Graph, appointment, at, create_graph, scope_client
 
 
 @pytest.fixture(autouse=True)
@@ -537,3 +539,34 @@ async def test_roi_is_its_components_and_nothing_else(session: AsyncSession) -> 
     )
     assert without_baseline.no_shows_avoided == 0
     assert without_baseline.roi_pct is None
+
+
+async def test_the_call_list_looks_ahead_and_drops_a_moved_appointment(
+    session: AsyncSession, client: TestClient
+) -> None:
+    """It ended today by default, so the appointments still worth a call never showed, and
+    a rescheduled one was listed as cancelled."""
+    graph = await create_graph(session)
+    today = dt.datetime.now(tz=BOGOTA).replace(hour=9, minute=0, second=0, microsecond=0)
+    rows = []
+    for days, status in ((3, "scheduled"), (4, "rescheduled"), (5, "cancelled"), (-3, "scheduled")):
+        row = appointment(graph, today + dt.timedelta(days=days))
+        row.status = AppointmentStatus(status)
+        session.add(row)
+        rows.append(row)
+    await session.commit()
+
+    listed = scope_client(client, graph).get("/review/reports/follow-up").json()["items"]
+    assert [(r["appointment_id"], r["response"]) for r in listed] == [
+        (str(rows[0].id), "not_yet_reminded"),
+        (str(rows[2].id), "cancelled"),
+    ]
+    one = client.get("/review/reports/follow-up", params={"response": "cancelled", "limit": 1})
+    assert [r["appointment_id"] for r in one.json()["items"]] == [str(rows[2].id)]
+    second = client.get("/review/reports/follow-up", params={"limit": 1, "offset": 1}).json()
+    assert ([r["appointment_id"] for r in second["items"]], second["total"]) == (
+        [str(rows[2].id)],
+        2,
+    )
+    other = client.get("/review/reports/follow-up", params={"patient_id": str(uuid.uuid4())})
+    assert other.json()["total"] == 0

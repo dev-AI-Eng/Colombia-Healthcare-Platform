@@ -42,7 +42,8 @@ from src.core.logging import configure_logging
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
 from src.registry.models import Clinic, Location
-from src.scheduling.models import AppointmentType
+from src.scheduling.booking import DURATIONS
+from src.scheduling.models import COMMON_APPOINTMENT_TYPES, AppointmentType
 
 #: `CLINIC_PHONE_SETTING` in src/conversation/appointment_facts.py, which reads it.
 _PHONE_SETTING = "public_phone_e164"
@@ -68,8 +69,8 @@ def _phone(raw: str) -> str:
 async def create_clinic(
     session: AsyncSession, args: argparse.Namespace, now: datetime
 ) -> Invitation:
-    """A clinic that can receive an import and send a message: one site, one kind of
-    appointment, and the phone every message has to give (required, so nobody finds out from
+    """A clinic that can receive an import and send a message: one site, the usual kinds
+    of appointment, and the phone every message has to give (required, so nobody finds out from
     a refused reminder that it was missing)."""
     clinic = Clinic(name=args.name.strip(), settings={_PHONE_SETTING: _phone(args.phone)})
     session.add(clinic)
@@ -81,6 +82,11 @@ async def create_clinic(
             AppointmentType(
                 clinic_id=clinic.id, name=args.appointment_type, duration_minutes=args.minutes
             ),
+            *(
+                AppointmentType(clinic_id=clinic.id, name=name, duration_minutes=minutes)
+                for name, minutes in COMMON_APPOINTMENT_TYPES
+                if name.lower() != args.appointment_type.lower()
+            ),
         ]
     )
     await session.flush()
@@ -89,6 +95,30 @@ async def create_clinic(
     )
     print(f"Clinic {clinic.name}: {clinic.id}")
     return await _invite(session, clinic.id, args.admin_name, args.admin_email, now)
+
+
+async def add_appointment_type(
+    session: AsyncSession, args: argparse.Namespace, now: datetime
+) -> None:
+    """Another kind of appointment for a clinic, until it has a screen of its own for this."""
+    if await session.get(Clinic, args.clinic) is None:
+        raise AccountError(f"No clinic {args.clinic}.")
+    if args.minutes not in DURATIONS:
+        raise AccountError("The length is 10 to 60 minutes, in steps of 5.")
+    await apply_clinic_scope(session, ClinicScope(clinic_id=args.clinic))
+    name = " ".join(args.name.split())
+    if not name:
+        raise AccountError("The appointment type needs a name.")
+    if await session.scalar(
+        select(AppointmentType.id).where(
+            AppointmentType.clinic_id == args.clinic,
+            func.lower(AppointmentType.name) == name.lower(),
+        )
+    ):
+        raise AccountError(f"This clinic already has {name!r}.")
+    session.add(AppointmentType(clinic_id=args.clinic, name=name, duration_minutes=args.minutes))
+    await session.flush()
+    print(f"{name}: {args.minutes} minutes")
 
 
 async def _invite(
@@ -252,6 +282,11 @@ def _parser() -> argparse.ArgumentParser:
     first.add_argument("--name", required=True)
     first.add_argument("--email", required=True)
 
+    kind = commands.add_parser("add-appointment-type", help="another kind of appointment")
+    kind.add_argument("--clinic", type=uuid.UUID, required=True)
+    kind.add_argument("--name", required=True)
+    kind.add_argument("--minutes", type=int, default=20, help="its usual length, 10 to 60")
+
     restore = commands.add_parser("restore-access", help="an administrator who lost access")
     restore.add_argument("--email", required=True)
     restore.add_argument(
@@ -272,6 +307,7 @@ async def _run(args: argparse.Namespace) -> None:
     )
     actions: dict[str, Callable[..., Awaitable[Invitation | None]]] = {
         "create-clinic": create_clinic,
+        "add-appointment-type": add_appointment_type,
         "connect-whatsapp": connect_whatsapp,
         "invite": invite,
         "restore-access": restore_access,

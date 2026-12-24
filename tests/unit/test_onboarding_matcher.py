@@ -310,5 +310,5 @@ def test_an_entity_guess_with_no_evidence_says_so() -> None:
     entity, reason = guess_entity("export", ("column 1", "column 2", "column 3"))
 
     assert entity is Entity.PATIENT
-    assert "guess" in reason.lower()
+    assert "suposición" in reason.lower()
     assert "0%" not in reason

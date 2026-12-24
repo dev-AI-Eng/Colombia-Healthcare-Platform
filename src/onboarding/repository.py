@@ -292,6 +292,7 @@ async def transform_log(
     session_id: uuid.UUID,
     status: str | None = None,
     limit: int = 500,
+    offset: int = 0,
 ) -> list[TransformLogEntry]:
     statement = select(TransformLogEntry).where(
         TransformLogEntry.clinic_id == clinic_id, TransformLogEntry.session_id == session_id
@@ -299,7 +300,9 @@ async def transform_log(
     if status:
         statement = statement.where(TransformLogEntry.status == status)
     result = await session.scalars(
-        statement.order_by(TransformLogEntry.row_number, TransformLogEntry.id).limit(limit)
+        statement.order_by(TransformLogEntry.row_number, TransformLogEntry.id)
+        .limit(limit)
+        .offset(offset)
     )
     entries = list(result.all())
     await _record_staging_reads(
@@ -462,8 +465,8 @@ async def _apply_patients(
                 # Deletion is usually a privacy request. Reversing it because a
                 # stale spreadsheet still lists the person needs a human.
                 conflicts.append(
-                    f"Row {row.row_number}: this patient was deleted on "
-                    f"{existing.deleted_at:%Y-%m-%d}. Confirm before restoring them."
+                    f"Fila {row.row_number}: este paciente se eliminó el "
+                    f"{existing.deleted_at:%d/%m/%Y}. Confirme antes de restaurarlo."
                 )
                 skipped += 1
                 continue
@@ -835,8 +838,10 @@ async def _apply_appointments(
         return ApplyResult(
             skipped=len(rows),
             conflicts=(
-                "appointment rows were not applied: the clinic must have exactly one "
-                "location for an import to know where they happen.",
+                (
+                    "No se importaron las citas: la clínica debe tener una sola sede para saber "
+                    "dónde son."
+                ),
             ),
         )
     appointment_type = await _default_appointment_type(session, clinic_id=clinic_id)
@@ -844,8 +849,10 @@ async def _apply_appointments(
         return ApplyResult(
             skipped=len(rows),
             conflicts=(
-                "appointment rows were not applied: the clinic has no appointment type, "
-                "so there is no duration to book them for.",
+                (
+                    "No se importaron las citas: la clínica no tiene tipos de cita, así que no "
+                    "se sabe cuánto duran."
+                ),
             ),
         )
 
@@ -905,8 +912,8 @@ async def _apply_appointments(
         if doctor_id is None or patient_id is None or on_date is None or at_time is None:
             skipped += 1
             conflicts.append(
-                f"Row {row.row_number}: the appointment names a doctor, patient, date or "
-                "time this clinic does not have."
+                f"Fila {row.row_number}: la cita indica un médico, un paciente, una fecha o "
+                "una hora que esta clínica no tiene."
             )
             continue
 
@@ -920,8 +927,8 @@ async def _apply_appointments(
             # loses data nobody notices.
             skipped += 1
             conflicts.append(
-                f"Row {row.row_number}: that doctor already has an appointment at "
-                f"{start:%d/%m/%Y %H:%M}, so this row was not imported again."
+                f"Fila {row.row_number}: ese médico ya tiene una cita el "
+                f"{start:%d/%m/%Y %H:%M}, así que esta fila no se importó de nuevo."
             )
             continue
 
@@ -979,8 +986,8 @@ async def _apply_appointments(
         else:
             skipped += 1
             conflicts.append(
-                f"Row {row.row_number}: {start:%d/%m/%Y %H:%M} is already taken for that "
-                "doctor, so the appointment was not created."
+                f"Fila {row.row_number}: el {start:%d/%m/%Y %H:%M} ya está ocupado para ese "
+                "médico, así que la cita no se creó."
             )
 
     return ApplyResult(created=created, skipped=skipped, conflicts=tuple(conflicts))
@@ -1004,8 +1011,10 @@ async def _apply_availability(
         return ApplyResult(
             skipped=len(rows),
             conflicts=(
-                "availability rows were not applied: the clinic must have exactly one "
-                "location for a rule to say where it applies.",
+                (
+                    "No se importaron los horarios: la clínica debe tener una sola sede para "
+                    "saber dónde aplican."
+                ),
             ),
         )
 
@@ -1045,8 +1054,8 @@ async def _apply_availability(
         if doctor_id is None or weekday is None or start_time is None or end_time is None:
             skipped += 1
             conflicts.append(
-                f"Row {row.row_number}: the rule names a doctor this clinic does not have, "
-                "or is missing its day or hours."
+                f"Fila {row.row_number}: el horario indica un médico que esta clínica no "
+                "tiene, o le falta el día o las horas."
             )
             continue
 

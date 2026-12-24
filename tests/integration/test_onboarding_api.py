@@ -24,7 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
-from src.identity.models import Consent, ConsentChannel, ConsentPurpose, EvidenceKind
+from src.identity.models import (
+    Consent,
+    ConsentChannel,
+    ConsentPurpose,
+    EvidenceKind,
+    PhoneBinding,
+)
 from src.registry.models import DocumentType, Patient
 from tests.integration.factories import create_graph, scope_client
 
@@ -100,8 +106,8 @@ async def test_structural_findings_are_reported_to_the_reviewer(scoped: TestClie
     """Hidden rows and a header below title rows change what was imported."""
     body = _upload(scoped, "2_receptionist.xlsx")
     warnings = " ".join(w for s in body["sheets"] for w in s["warnings"])
-    assert "hidden row" in warnings
-    assert "Header found on row" in warnings
+    assert "oculta(s)" in warnings
+    assert "Los encabezados están en la fila" in warnings
 
 
 async def test_a_spanish_csv_is_read_with_the_right_encoding(scoped: TestClient) -> None:
@@ -181,7 +187,7 @@ async def test_rows_needing_review_explain_themselves(scoped: TestClient) -> Non
     rows = response.json()
     assert len(rows) == 2
     assert all(row["row_number"] for row in rows)
-    assert any("cannot be reached" in reason for row in rows for reason in row["reviews"])
+    assert any("no se puede contactar" in reason for row in rows for reason in row["reviews"])
 
 
 @pytest.mark.parametrize("path", ["rows", "transform-log"])
@@ -217,7 +223,7 @@ async def test_commit_refuses_while_a_question_is_unanswered(scoped: TestClient,
     before = await _patient_count(session, scoped)
     response = scoped.post(f"/onboarding/uploads/{body['session_id']}/commit")
     assert response.status_code == 409
-    assert "Refusing to commit" in response.json()["detail"]
+    assert "No se puede importar todavía" in response.json()["detail"]
     # The exit criterion is that nothing is written, which only a count can show.
     assert await _patient_count(session, scoped) == before
 
@@ -242,7 +248,7 @@ async def test_answering_the_question_unblocks_the_import(scoped: TestClient) ->
         # question is answered with the kind the column really holds, a date
         # question with the order its values read in.
         decisions = {
-            q.split(":")[0]: ("mobile" if "mobile" in q else "day_first") for q in questions
+            q.split(":")[0]: ("mobile" if "celular" in q else "day_first") for q in questions
         }
         scoped.put(
             f"/onboarding/uploads/{session_id}/mapping",
@@ -295,7 +301,7 @@ async def test_two_columns_cannot_be_mapped_to_one_field(scoped: TestClient) -> 
         },
     )
     assert response.status_code == 422
-    assert "overwrite" in response.json()["detail"]
+    assert "reemplazaría" in response.json()["detail"]
 
 
 async def test_a_column_the_sheet_does_not_have_is_rejected(scoped: TestClient) -> None:
@@ -508,7 +514,7 @@ async def test_a_committed_import_cannot_be_committed_twice(scoped: TestClient) 
 
     repeated = scoped.post(f"/onboarding/uploads/{body['session_id']}/commit")
     assert repeated.status_code == 409
-    assert "already committed" in repeated.json()["detail"]
+    assert "ya se completó" in repeated.json()["detail"]
 
 
 # ------------------------------------------------------- confirmation screen
@@ -532,7 +538,7 @@ async def test_the_review_screen_shows_the_mapping_and_its_reasons(
         assert column in page
     assert page.count("<select") >= 8
     # And the reason each proposal was made, so a reviewer can judge it.
-    assert "known name" in page
+    assert "nombre conocido" in page
 
 
 async def test_the_screen_shows_percent_valid_after_validation(scoped: TestClient) -> None:
@@ -686,7 +692,7 @@ async def test_a_deleted_patient_is_never_silently_restored(scoped: TestClient, 
     scoped.post(f"/onboarding/uploads/{again['session_id']}/validate")
     response = scoped.post(f"/onboarding/uploads/{again['session_id']}/commit")
     assert response.status_code == 200, response.text
-    assert any("deleted" in c for c in response.json()["conflicts"])
+    assert any("se eliminó" in c for c in response.json()["conflicts"])
 
     await session.commit()
     await apply_clinic_scope(session, ClinicScope(clinic_id=_clinic_of(scoped)))
@@ -772,9 +778,9 @@ async def test_rows_below_the_table_can_be_excluded(scoped: TestClient) -> None:
     # Two of fifteen rows fail to convert, which is inside the allowance the
     # client agreed, so they no longer refuse the sheet. They are still reported
     # -- that is the part that matters, and the reviewer acts on it below.
-    assert any("could not be converted" in reason for reason in with_junk["tolerated"]), with_junk[
-        "tolerated"
-    ]
+    assert any("no se pudieron convertir" in reason for reason in with_junk["tolerated"]), (
+        with_junk["tolerated"]
+    )
     # None of the four is written: two cannot convert at all and two are held
     # for a person. Either way the totals line and the pasted table stay out of
     # the clinic's patients, which is what this test exists for.
@@ -1058,7 +1064,7 @@ async def test_a_refused_row_can_be_answered_from_the_screen(scoped: TestClient)
 
     page = scoped.get(f"/onboarding/uploads/{session_id}/review").text
     assert "Rows needing an answer" in page
-    assert "cannot be reached" in page
+    assert "no se puede contactar" in page
 
     rows = scoped.get(f"/onboarding/uploads/{session_id}/rows", params={"status": "review"}).json()
     for row in rows:
@@ -1382,7 +1388,7 @@ async def test_a_duplicated_patient_blocks_the_commit(scoped: TestClient, sessio
 
     validation = scoped.post(f"/onboarding/uploads/{session_id}/validate").json()
     assert validation["can_commit"] is False
-    assert any("row 4" in reason and "row 2" in reason for reason in validation["blocking"]), (
+    assert any("fila 4" in reason and "fila 2" in reason for reason in validation["blocking"]), (
         validation["blocking"]
     )
 
@@ -1392,8 +1398,8 @@ async def test_a_duplicated_patient_blocks_the_commit(scoped: TestClient, sessio
     # The refusal must be the duplicate, not the generic "validate it first".
     # Both guards answer 409, so without this the test passes when the guard it
     # exists for has been removed, and only the status guard is holding.
-    assert "Refusing to commit" in refused.json()["detail"]
-    assert "row 4" in refused.json()["detail"], refused.json()["detail"]
+    assert "No se puede importar todavía" in refused.json()["detail"]
+    assert "fila 4" in refused.json()["detail"], refused.json()["detail"]
     # The status code is not the guarantee. A commit that wrote the rows and then
     # answered 409 would satisfy the assertions above and lose the clinic's data.
     assert await _patient_count(session, scoped) == before
@@ -1449,9 +1455,9 @@ async def test_a_reference_to_a_doctor_nobody_defines_blocks_the_commit(
     validation = scoped.post(f"/onboarding/uploads/{session_id}/validate").json()
 
     assert validation["can_commit"] is False
-    assert any("not in this file" in reason for reason in validation["blocking"]), validation[
-        "blocking"
-    ]
+    assert any("no está en este archivo" in reason for reason in validation["blocking"]), (
+        validation["blocking"]
+    )
 
 
 async def test_a_file_can_be_uploaded_from_a_page(scoped: TestClient) -> None:
@@ -1665,7 +1671,9 @@ async def test_the_same_patients_in_one_column_need_a_human(
 
     rows = scoped.get(f"/onboarding/uploads/{session_id}/rows", params={"status": "review"}).json()
     assert len(rows) == 2
-    assert all(any("given name" in reason for reason in row["reviews"]) for row in rows)
+    assert all(
+        any("dos nombres y un apellido" in reason for reason in row["reviews"]) for row in rows
+    )
 
 
 async def test_the_start_page_leads_to_the_accounts_own_clinic(scoped: TestClient) -> None:
@@ -1902,7 +1910,7 @@ async def test_two_commits_of_one_import_admit_exactly_one(
 
     assert first.status_code == 200, first.text
     assert second.status_code == 409
-    assert "already committed" in second.json()["detail"]
+    assert "ya se completó" in second.json()["detail"]
 
 
 # ----------------------------------------- rule 8 over the staging tables
@@ -2140,8 +2148,8 @@ async def test_overwriting_an_existing_patient_is_reported_not_hidden(
     body = again.json()
     assert sum(body["updated"].values()) > 0, "replacements were not counted"
     assert sum(body["created"].values()) == 0, "nothing should be new the second time"
-    assert "replaced" in body["message"], body["message"]
-    assert "overwritten" in body["message"], body["message"]
+    assert "reemplazaron" in body["message"], body["message"]
+    assert "se perdió" in body["message"], body["message"]
 
 
 async def test_an_appointment_can_name_a_patient_imported_earlier(
@@ -2181,7 +2189,7 @@ async def test_an_appointment_can_name_a_patient_imported_earlier(
     )
     report = scoped.post(f"/onboarding/uploads/{appointments['session_id']}/validate").json()
     blocking = " ".join(report["blocking"])
-    assert "the patient document" not in blocking, blocking
+    assert "el documento del paciente" not in blocking, blocking
 
 
 async def test_a_hidden_row_is_actually_flagged_not_just_announced(
@@ -2196,7 +2204,7 @@ async def test_a_hidden_row_is_actually_flagged_not_just_announced(
     """
     body = _upload(scoped, "2_receptionist.xlsx")
     agenda = next(s for s in body["sheets"] if s["sheet"] == "AGENDA")
-    assert any("hidden row" in w for w in agenda["warnings"]), agenda["warnings"]
+    assert any("oculta(s)" in w for w in agenda["warnings"]), agenda["warnings"]
 
     scoped.post(f"/onboarding/uploads/{body['session_id']}/validate")
     rows = scoped.get(
@@ -2396,8 +2404,8 @@ async def test_a_sheet_of_visits_imports_its_patients_and_stages_its_appointment
     # they cannot be booked, and each row is reported with that reason rather
     # than being silently dropped or counted as imported.
     conflicts = " ".join(committed.json()["conflicts"])
-    assert "names a doctor" in conflicts, committed.json()
-    assert "Row 2" in conflicts and "Row 3" in conflicts, committed.json()
+    assert "indica un médico" in conflicts, committed.json()
+    assert "Fila 2" in conflicts and "Fila 3" in conflicts, committed.json()
 
 
 async def test_a_file_with_one_bad_row_imports_the_rest(scoped: TestClient, session) -> None:  # type: ignore[no-untyped-def]
@@ -2426,7 +2434,7 @@ async def test_a_file_with_one_bad_row_imports_the_rest(scoped: TestClient, sess
     assert report["can_commit"] is True, report["blocking"]
     # Named, not hidden: the client asked that staff always see the reasons.
     assert report["tolerated"], "the failed row was not reported to the reviewer"
-    assert "1 of 10" in " ".join(report["tolerated"]), report["tolerated"]
+    assert "1 de 10" in " ".join(report["tolerated"]), report["tolerated"]
 
     before = await _patient_count(session, scoped)
     committed = scoped.post(f"/onboarding/uploads/{session_id}/commit")
@@ -2460,9 +2468,9 @@ async def test_a_mostly_broken_file_is_still_refused(scoped: TestClient, session
 
     assert report["can_commit"] is False
     reasons = " ".join(report["blocking"])
-    assert "3 of 6" in reasons, reasons
+    assert "3 de 6" in reasons, reasons
     # The refusal says what to do, not just that it failed.
-    assert "export itself looks wrong" in reasons, reasons
+    assert "parece estar mal" in reasons, reasons
 
     before = await _patient_count(session, scoped)
     refused = scoped.post(f"/onboarding/uploads/{session_id}/commit")
@@ -2556,8 +2564,8 @@ async def test_an_import_cannot_double_book_a_doctor(scoped: TestClient, session
     booked = await session.scalar(select(func.count()).select_from(Appointment))
     assert booked == 1, "the overlap must not have been written"
     conflicts = " ".join(committed.json()["conflicts"])
-    assert "already has an appointment" in conflicts, committed.json()
-    assert "Row 3" in conflicts, committed.json()
+    assert "ya tiene una cita" in conflicts, committed.json()
+    assert "Fila 3" in conflicts, committed.json()
 
 
 async def test_an_availability_sheet_now_writes_its_rules(scoped: TestClient, session) -> None:  # type: ignore[no-untyped-def]
@@ -2611,3 +2619,76 @@ async def test_re_importing_the_same_hours_does_not_duplicate_them(
     await apply_clinic_scope(session, ClinicScope(clinic_id=_clinic_of(scoped)))
     rules = await session.scalar(select(func.count()).select_from(AvailabilityRule))
     assert rules == 1, "the second import must not have duplicated the rule"
+
+
+# ------------------------------------------------- what the client's M4 review found
+PATIENT_CSV = (
+    "TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\nCC;1020304050;Ana;Perez Gomez;{}\n"
+)
+
+
+def _import_patient(client: TestClient, phone: str, document: str) -> None:
+    raw = PATIENT_CSV.format(phone).replace("1020304050", document)
+    body = _upload_bytes(client, f"p{phone}.csv", raw.encode())
+    path = f"/onboarding/uploads/{body['session_id']}"
+    assert client.post(f"{path}/validate").json()["can_commit"]
+    assert client.post(f"{path}/commit").status_code == 200
+
+
+@pytest.mark.parametrize("document", ["1020304050", "1055667788"], ids=["known", "new"])
+async def test_an_imported_patient_is_recognised_at_their_number(
+    session: AsyncSession, scoped: TestClient, document: str
+) -> None:
+    """A sender is found only through `phone_bindings`, and the import wrote none, so every
+    imported patient was a stranger to the conversation. Importing twice adds nothing, and
+    a file with a new number moves the patient to it."""
+
+    async def live() -> list[bytes]:
+        await session.commit()
+        await apply_clinic_scope(session, ClinicScope(clinic_id=_clinic_of(scoped)))
+        found = await session.scalars(
+            select(PhoneBinding.phone_e164_bidx).where(PhoneBinding.revoked_at.is_(None))
+        )
+        return list(found)
+
+    before = await live()
+    for phone in ("3005550101", "3005550101", "3005550102"):
+        _import_patient(scoped, phone, document)
+        added = [index for index in await live() if index not in before]
+        assert added == [blind_index(f"+57{phone}")]
+
+
+async def test_a_correction_names_the_cell_the_row_reports(scoped: TestClient) -> None:
+    """The screen offered only what had converted, under names the route refuses, so the
+    one cell that needed correcting could not be corrected."""
+    raw = PATIENT_CSV.format("123").encode() + b"CC;1020304051;Luis;Gomez;3109876543\n"
+    body = _upload_bytes(scoped, "corregir.csv", raw)
+    path = f"/onboarding/uploads/{body['session_id']}"
+    scoped.post(f"{path}/validate")
+    (row,) = scoped.get(f"{path}/rows", params={"status": "review"}).json()
+    assert row["cells"]["CELULAR"] == "123"
+    assert "None" not in row["values"].values()
+
+    answer = {"sheet": body["sheets"][0]["sheet"], "row_number": row["row_number"]}
+    fixed = scoped.post(f"{path}/rows/correct", json={**answer, "cells": {"CELULAR": "3005550101"}})
+    assert fixed.status_code == 200, fixed.text
+    scoped.post(f"{path}/validate")
+    assert scoped.get(f"{path}/rows", params={"status": "review"}).json() == []
+    corrected = scoped.get(f"{path}/rows").json()[0]
+    assert corrected["cells"]["CELULAR"] == "3005550101"
+
+
+async def test_answering_the_second_date_column_keeps_the_first(scoped: TestClient) -> None:
+    raw = (
+        "TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;FECHA NACIMIENTO;FECHA CONSENTIMIENTO\n"
+        "CC;1020304050;Ana;Perez Gomez;03/04/1980;05/06/2024\n"
+    )
+    body = _upload_bytes(scoped, "fechas.csv", raw.encode())
+    sheet, path = body["sheets"][0], f"/onboarding/uploads/{body['session_id']}"
+    asked = [question.split(":")[0] for question in sheet["questions"]]
+    assert asked == ["FECHA NACIMIENTO", "FECHA CONSENTIMIENTO"]
+    for column in asked:
+        answer = {"sheet": sheet["sheet"], "mapping": {}, "decisions": {column: "day_first"}}
+        assert scoped.put(f"{path}/mapping", json=answer).status_code == 200
+    validated = scoped.post(f"{path}/validate").json()
+    assert validated["can_commit"], validated["blocking"]

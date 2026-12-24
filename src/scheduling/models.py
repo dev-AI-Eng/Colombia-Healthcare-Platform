@@ -22,7 +22,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, time
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import (
     BigInteger,
@@ -103,6 +103,17 @@ class AppointmentType(Base):
         string_enum(Sensitivity, "sensitivity_valid"), server_default=Sensitivity.NORMAL.value
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+#: What a clinic starts with beside its general consultation: name and usual minutes, each
+#: longer than it, because an import books against the shortest one the clinic has. The
+#: client's example is the first one; the operator adds others (`manage add-appointment-type`).
+COMMON_APPOINTMENT_TYPES: Final = (
+    ("Cita con especialista", 30),
+    ("Cita de primera vez", 40),
+    ("Cita de control", 30),
+    ("Procedimiento menor", 60),
+)
 
 
 class AvailabilityRule(Base):

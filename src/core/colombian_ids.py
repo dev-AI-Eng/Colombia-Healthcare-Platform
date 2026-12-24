@@ -92,30 +92,38 @@ def check_document_for_age(
     if code == "RC" and age >= TI_MIN_AGE:
         return AgeMismatch(
             "document.age.rc_outgrown",
-            f"A Registro Civil (RC) identifies a child only up to 6 years 11 months, "
-            f"and this patient is {age}. From the seventh birthday the document is a "
-            f"Tarjeta de Identidad (TI), so the record is probably out of date. "
-            f"Check the patient's current document.",
+            (
+                "El Registro Civil (RC) identifica solo hasta los 6 años y 11 meses, y este "
+                f"paciente tiene {age}. Desde los 7 años el documento es la Tarjeta de Identidad "
+                "(TI), así que el registro puede estar desactualizado. Revise el documento "
+                "actual del paciente."
+            ),
         )
     if code == "TI" and age < TI_MIN_AGE:
         return AgeMismatch(
             "document.age.ti_too_young",
-            f"A Tarjeta de Identidad (TI) is issued from age 7, and this patient is "
-            f"{age}. Either the document type or the birth date is wrong; check "
-            f"which against the document.",
+            (
+                "La Tarjeta de Identidad (TI) se expide desde los 7 años, y este paciente tiene "
+                f"{age}. El tipo de documento o la fecha de nacimiento está mal; compárelos con "
+                "el documento."
+            ),
         )
     if code == "TI" and age >= MAJORITY_AGE:
         return AgeMismatch(
             "document.age.ti_expired",
-            f"A Tarjeta de Identidad (TI) lapses at 18, and this patient is {age}. "
-            f"They should now hold a Cédula de Ciudadanía (CC), so the record is "
-            f"probably out of date. Check the patient's current document.",
+            (
+                f"La Tarjeta de Identidad (TI) vence a los 18 años, y este paciente tiene {age}. "
+                "Ya debe tener Cédula de Ciudadanía (CC), así que el registro puede estar "
+                "desactualizado. Revise el documento actual del paciente."
+            ),
         )
     if code == "CC" and age < MAJORITY_AGE:
         return AgeMismatch(
             "document.age.cc_under_majority",
-            f"A Cédula de Ciudadanía (CC) is issued from age 18, and this patient is "
-            f"{age}. Either the document type or the birth date is wrong; check "
-            f"which against the document.",
+            (
+                "La Cédula de Ciudadanía (CC) se expide desde los 18 años, y este paciente tiene "
+                f"{age}. El tipo de documento o la fecha de nacimiento está mal; compárelos con "
+                "el documento."
+            ),
         )
     return None

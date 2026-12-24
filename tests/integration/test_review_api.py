@@ -89,8 +89,12 @@ async def _audit_count(session: AsyncSession) -> int:
 
 
 #: Routes that cannot answer without a parameter only the caller knows: the ROI
-#: calculator needs the clinic's own prices.
+#: calculator needs the clinic's own prices. The call list looks 30 days ahead, and
+#: the appointments of these tests are in a month further on.
 REQUIRED_PARAMS: dict[str, dict[str, str]] = {
+    "/review/reports/follow-up": {
+        "end_date": (dt.datetime.now(tz=BOGOTA) + dt.timedelta(days=400)).date().isoformat()
+    },
     "/review/reports/roi": {"consultation_price": "60000", "monthly_cost": "300000"},
     "/review/doctors/{doctor_id}/calendar": {"month": at(5, 9).strftime("%Y-%m")},
 }

@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, model_validator
 from src.api.dependencies import ClinicScopeDep, Day, SessionDep, download
 from src.api.review.live import TOPIC_APPOINTMENTS, notify
 from src.api.review.masking import mask_email, mask_tail
+from src.api.review.schemas import Page, to_page
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core import tabular
@@ -115,10 +116,19 @@ class FollowUpIn(RangeIn):
     FastAPI stops expanding a flattened model's fields when a sibling query
     parameter is declared next to it, and then demands `filters` itself as one
     opaque argument.
+
+    Unlike the reports it looks ahead: today and the 30 days after it. A list of people
+    to call about their appointment that ends today shows nobody who can still be called.
     """
 
-    response: str | None = None
+    start_date: dt.date = Field(default_factory=lambda: dt.datetime.now(tz=BOGOTA).date())
+    end_date: dt.date = Field(
+        default_factory=lambda: dt.datetime.now(tz=BOGOTA).date() + dt.timedelta(days=30)
+    )
+    response: Literal["confirmed", "cancelled", "no_response", "not_yet_reminded"] | None = None
+    patient_id: uuid.UUID | None = None
     limit: int = Field(default=200, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
 
 
 class FunnelOut(BaseModel):
@@ -391,14 +401,14 @@ async def report_punctuality(
 
 @router.get(
     "/reports/follow-up",
-    response_model=list[FollowUpOut],
+    response_model=Page[FollowUpOut],
     summary="Who confirmed, cancelled, or has not answered",
 )
 async def report_follow_up(
     session: SessionDep,
     scope: ClinicScopeDep,
     filters: Annotated[FollowUpIn, Query()],
-) -> list[FollowUpOut]:
+) -> Page[FollowUpOut]:
     """The follow-up list.
 
     `no_response` is the one that fills slots, and it is only answerable
@@ -411,24 +421,29 @@ async def report_follow_up(
     record where unmasking it is audited as a disclosure (ADR-13).
     """
     await _audit_report(session, clinic_id=scope.clinic_id, view="follow-up", filters=filters)
-    rows = await reporting.follow_up(
+    found = await reporting.follow_up(
         session,
         _to_filter(scope.clinic_id, filters),
         response=filters.response,
+        patient_id=filters.patient_id,
         limit=filters.limit,
+        offset=filters.offset,
     )
-    return [
-        FollowUpOut(
-            appointment_id=row.appointment_id,
-            patient_id=row.patient_id,
-            patient_name=row.patient_name,
-            starts_at=row.starts_at,
-            doctor_name=row.doctor_name,
-            response=row.response,
-            reminded=row.reminded,
-        )
-        for row in rows
-    ]
+    return to_page(
+        found,
+        [
+            FollowUpOut(
+                appointment_id=row.appointment_id,
+                patient_id=row.patient_id,
+                patient_name=row.patient_name,
+                starts_at=row.starts_at,
+                doctor_name=row.doctor_name,
+                response=row.response,
+                reminded=row.reminded,
+            )
+            for row in found.items
+        ],
+    )
 
 
 # ------------------------------------------------- drill-down, doctors, ROI
