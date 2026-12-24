@@ -125,6 +125,7 @@ class FollowUpIn(RangeIn):
     response: Literal["confirmed", "cancelled", "no_response", "not_yet_reminded"] | None = None
     patient_id: uuid.UUID | None = None
     limit: int = Field(default=200, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
 
 
 class FunnelOut(BaseModel):
@@ -424,6 +425,7 @@ async def report_follow_up(
         response=filters.response,
         patient_id=filters.patient_id,
         limit=filters.limit,
+        offset=filters.offset,
     )
     return [
         FollowUpOut(

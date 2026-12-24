@@ -65,6 +65,8 @@ class Stop(StrEnum):
     NO_CONSENT = "no_consent"
     NO_APPOINTMENT = "no_appointment"
     NO_SLOTS = "no_slots"
+    #: Both groups of dates turned down: the client's closing message, and a case for staff.
+    NO_MORE_OFFERS = "no_more_offers"
     CLINICAL_CONCERN = "clinical_concern"
     ASKED_FOR_HUMAN = "asked_for_human"
     GATE_EXHAUSTED = "gate_exhausted"

@@ -547,3 +547,5 @@ async def test_the_call_list_looks_ahead_and_drops_a_moved_appointment(
     ]
     one = client.get("/review/reports/follow-up", params={"response": "cancelled", "limit": 1})
     assert [r["appointment_id"] for r in one.json()] == [str(rows[2].id)]
+    second = client.get("/review/reports/follow-up", params={"limit": 1, "offset": 1})
+    assert [r["appointment_id"] for r in second.json()] == [str(rows[2].id)]

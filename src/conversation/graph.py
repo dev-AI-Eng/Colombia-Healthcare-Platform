@@ -16,7 +16,7 @@
      ├ cancel ─────► [act: cancel_appointment] ──┤
      ├ reschedule ─► [act: find_slots ──► hold_slot per date ──► record_offer_round]
      │   (5 dates, one per day; a second round never repeats the first;
-     │    after two rounds turned down: templated NO_MORE_OFFERS + escalate ──► END)
+     │    a second round turned down: templated NO_MORE_OFFERS + escalate ──► END)
      └ unclear ────────────────────────────────► │
                                                  ▼
                                             [compose]
@@ -108,7 +108,9 @@ from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
     AppointmentStatus,
+    Escalation,
     EscalationReason,
+    EscalationStatus,
     Menu,
     OfferRound,
 )
@@ -139,8 +141,8 @@ MAX_RETRIES: Final = 2
 #: Total compositions allowed per turn, derived rather than written twice.
 MAX_ATTEMPTS: Final = MAX_RETRIES + 1
 
-#: The client's reschedule rule: five dates, then five different ones. The second
-#: group is the last: it is repeated until the patient picks one of its options.
+#: The client's reschedule rule: five dates, then five different ones. Turning the second
+#: group down gets the closing message (`Stop.NO_MORE_OFFERS`), not a third group.
 MAX_OFFER_ROUNDS: Final = 2
 
 #: How many answers in a row may be none of the options before staff also get a case.
@@ -394,13 +396,12 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             # by the "other dates" number: the next round, never a cancellation
             # of the appointment it would replace. Checked before a number is
             # read as a date, so "el 3 no me sirve" is a refusal rather than a
-            # pick of the third date. The last group has no such option.
+            # pick of the third date.
             intent = Intent.RESCHEDULE
         elif option is OfferOption.CANCEL:
             # The "cancel" number: the real appointment, which the cancel branch
             # below asks about before anything is given back.
             intent = Intent.CANCEL
-        repeated = intent is Intent.RESCHEDULE and last_group and awaiting
     elif appointment is not None and menu is not None and not pending_cancel:
         # The last message sent carried numbered options: they are the reading of a bare
         # number, and while it is unanswered nothing else is an answer.
@@ -514,9 +515,22 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
         acted: ConversationState = {"intent": Intent.RESCHEDULE}
         if appointment is None:
             return {**acted, "stop": Stop.NO_APPOINTMENT, "verified_facts": facts.build()}
-        if repeated or last_group:
-            # There is no third group: the last one stands until the patient picks from it.
+        if repeated:
             again = tuple(rounds[-1].offered_dates) if rounds else ()
+        if last_group and not again:
+            # There is no third group. The appointment stays as it is, and staff take it from
+            # here; a late pick of a date, or a reply that is none of the options, does not
+            # come this way: the list is sent again for both.
+            appointment.menu_misses = None
+            await booking.release_offers(
+                deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
+            )
+            return {
+                **acted,
+                "stop": Stop.NO_MORE_OFFERS,
+                "appointment_id": appointment.id,
+                "verified_facts": facts.build(),
+            }
         # Never the appointment's own date: the patient is asking for another.
         starts = appointment.during.lower
         refused = set() if starts is None else {starts.astimezone(BOGOTA).date()}
@@ -533,6 +547,8 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             doctor_id=appointment.doctor_id,
             location_id=appointment.location_id,
             appointment_type_id=appointment.appointment_type_id,
+            # Staff may have given this one its own length.
+            duration_minutes=tools._minutes(appointment.during.lower, appointment.during.upper),
             now=state["now"],
             months_ahead=_offer_months_ahead(clinic_config),
             exclude_dates=tuple(sorted(refused)),
@@ -590,8 +606,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
         if misses is not None:
             appointment.menu_misses = misses
             acted["escalation_id"] = await _count_miss(state, deps, appointment)
-        # The group just offered is the last one when no further round is left:
-        # it then has no "other dates" option.
+        # The last group numbers its two extra options the other way round.
         facts.set(
             last_offer=(len(rounds) if again else len(rounds) + 1) >= MAX_OFFER_ROUNDS,
             offer_repeated=repeated,
@@ -1025,7 +1040,22 @@ async def stop_with_template(state: ConversationState, *, deps: Dependencies) ->
     text, escalate_as = _STOP_REPLIES[reason]
 
     escalation_id = state.get("escalation_id")
-    if escalate_as is not None:
+    open_case: uuid.UUID | None = None
+    if reason is Stop.NO_MORE_OFFERS:
+        # Said once more, the closing message is about the call already asked for.
+        open_case = await deps.session.scalar(
+            select(Escalation.id)
+            .where(
+                Escalation.clinic_id == state["clinic_id"],
+                Escalation.appointment_id == state.get("appointment_id"),
+                Escalation.reason == EscalationReason.NO_ACCEPTABLE_SLOT,
+                Escalation.status == EscalationStatus.OPEN,
+            )
+            .limit(1)
+        )
+    if open_case is not None:
+        escalation_id = open_case
+    elif escalate_as is not None:
         row = await offers.escalate(
             deps.session,
             clinic_id=state["clinic_id"],
@@ -1077,6 +1107,7 @@ _STOP_REPLIES: Final[dict[Stop, tuple[str, EscalationReason | None]]] = {
     Stop.NO_CONSENT: (T.NO_CONSENT, EscalationReason.MISSING_CONSENT),
     Stop.NO_APPOINTMENT: (T.NO_APPOINTMENT, None),
     Stop.NO_SLOTS: (T.NO_SLOTS, EscalationReason.NO_ACCEPTABLE_SLOT),
+    Stop.NO_MORE_OFFERS: (T.NO_MORE_OFFERS, EscalationReason.NO_ACCEPTABLE_SLOT),
     Stop.CLINICAL_CONCERN: (T.CLINICAL_TO_HUMAN, EscalationReason.CLINICAL_CONCERN),
     Stop.ASKED_FOR_HUMAN: (T.STAFF_WILL_CALL, EscalationReason.PATIENT_ASKED_FOR_A_HUMAN),
     Stop.GATE_EXHAUSTED: (T.STAFF_WILL_CALL, EscalationReason.EVALUATOR_EXHAUSTED),
@@ -1095,6 +1126,10 @@ _STOP_REPLIES: Final[dict[Stop, tuple[str, EscalationReason | None]]] = {
 _ESCALATION_DETAIL: Final[dict[Stop, str]] = {
     Stop.NO_CONSENT: "El paciente escribió sin autorización vigente para este canal.",
     Stop.NO_SLOTS: "No hay horarios disponibles que el paciente pueda tomar.",
+    Stop.NO_MORE_OFFERS: (
+        "El paciente quiere cambiar su cita y no aceptó ninguna de las fechas ofrecidas. "
+        "La cita actual sigue igual."
+    ),
     Stop.CLINICAL_CONCERN: "El paciente hizo una consulta clínica por este canal.",
     Stop.ASKED_FOR_HUMAN: "El paciente pidió hablar con una persona.",
     Stop.GATE_EXHAUSTED: "El evaluador rechazó el mensaje en todos los intentos; no se envió nada generado.",

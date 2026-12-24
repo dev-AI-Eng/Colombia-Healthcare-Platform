@@ -478,8 +478,9 @@ async def follow_up(
     response: str | None = None,
     patient_id: uuid.UUID | None = None,
     limit: int = 200,
+    offset: int = 0,
 ) -> tuple[FollowUpRow, ...]:
-    """Who confirmed, cancelled, or has not answered.
+    """Who confirmed, cancelled, or has not answered, soonest first.
 
     The third category is the point. A `scheduled` appointment means one of
     two different things -- "we reminded them and they went quiet" or "we have
@@ -496,8 +497,9 @@ async def follow_up(
             or_(*_RESPONSE_IS.values()) if response is None else _RESPONSE_IS[response],
             true() if patient_id is None else Appointment.patient_id == patient_id,
         )
-        .order_by(func.lower(Appointment.during))
-        .limit(limit),
+        .order_by(func.lower(Appointment.during), Appointment.id)
+        .limit(limit)
+        .offset(offset),
         filters,
     )
 

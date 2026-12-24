@@ -51,13 +51,13 @@ def test_the_first_group_is_the_clients_text() -> None:
     )
 
 
-def test_the_second_group_has_no_other_dates_option() -> None:
+def test_the_second_group_keeps_cancel_on_the_clients_number() -> None:
     text = T.render_offer(_offer(5, last=True))
 
     assert text.startswith(
         "Señor(a) Ana, a continuación otras fechas disponibles para Cardiología:\n\n1. "
     )
-    assert text.endswith("\n\n6. Cancelar la cita")
+    assert text.endswith("\n\n6. Cancelar la cita\n7. Otras fechas disponibles")
 
 
 def test_a_list_sent_again_opens_with_the_warning() -> None:
@@ -76,9 +76,10 @@ def test_the_options_follow_however_many_dates_there_are(dates: int) -> None:
         f"{dates + 1}. Otras fechas disponibles",
         f"{dates + 2}. Cancelar la cita",
     ]
-    assert T.render_offer(_offer(dates, last=True)).splitlines()[-1] == (
-        f"{dates + 1}. Cancelar la cita"
-    )
+    assert T.render_offer(_offer(dates, last=True)).splitlines()[-2:] == [
+        f"{dates + 1}. Cancelar la cita",
+        f"{dates + 2}. Otras fechas disponibles",
+    ]
 
 
 @pytest.mark.parametrize("last", [False, True])

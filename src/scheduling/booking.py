@@ -235,6 +235,16 @@ class Ineligible(Exception):
         self.detail_es = detail_es
 
 
+#: The lengths staff may give one appointment, whatever its type usually lasts: 10 to 60
+#: minutes in steps of 5, the client's list.
+DURATIONS: Final = range(10, 61, 5)
+
+
+def duration_allowed(minutes: float, appointment_type: AppointmentType) -> bool:
+    """The type's own length, or one from the list staff choose from."""
+    return minutes == appointment_type.duration_minutes or minutes in DURATIONS
+
+
 async def check_eligible(
     session: AsyncSession,
     *,
@@ -248,8 +258,9 @@ async def check_eligible(
 ) -> None:
     """Raise `Ineligible` unless the clinic actually offers this time.
 
-    Checks what the constraint cannot: the appointment type's duration, the
-    doctor's weekly rules, the dated exceptions, and Colombian public holidays.
+    Checks what the constraint cannot: a duration the clinic uses, the doctor's
+    weekly rules, the dated exceptions, and Colombian public holidays.
+
     What it deliberately does *not* check is whether the time is still free --
     that is the constraint's job, decided at the moment of writing, and asking
     here would be the check-then-act race this module exists to avoid.
@@ -287,12 +298,12 @@ async def check_eligible(
         )
 
     minutes = (end - start).total_seconds() / 60
-    if minutes != appointment_type.duration_minutes:
+    if not duration_allowed(minutes, appointment_type):
         raise Ineligible(
-            f"{appointment_type.name} lasts {appointment_type.duration_minutes} minutes, "
-            f"not {minutes:g}",
-            f"Una cita de {appointment_type.name} dura "
-            f"{appointment_type.duration_minutes} minutos. "
+            f"an appointment lasts 10 to 60 minutes in steps of 5, or the "
+            f"{appointment_type.duration_minutes} of its type, not {minutes:g}",
+            f"La duración debe ser de 10 a 60 minutos, de 5 en 5, o los "
+            f"{appointment_type.duration_minutes} minutos de {appointment_type.name}. "
             f"La solicitud pedía {minutes:g}.",
         )
 

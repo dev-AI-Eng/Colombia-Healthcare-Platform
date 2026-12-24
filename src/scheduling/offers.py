@@ -104,6 +104,9 @@ class SlotSearch:
     #: `TIME_OF_DAY_SPREAD`) instead of always taking the earliest. The client's
     #: condition on the date offer: every date at 8:00 a.m. is not a choice of times.
     spread_times: bool = False
+    #: How long the appointment being moved lasts, when staff gave it its own length.
+    #: `None`, or a length no appointment can be booked for: the type's.
+    duration_minutes: int | None = None
 
 
 async def _load_rules(
@@ -325,13 +328,16 @@ async def _open_slots(
         end_date=search.end_date,
     )
 
+    minutes = search.duration_minutes
+    if minutes is None or not booking.duration_allowed(minutes, appointment_type):
+        minutes = appointment_type.duration_minutes
     slots = bookable_slots(
         start_date=search.start_date,
         end_date=search.end_date,
         rules=rules,
         exceptions=exceptions,
         busy=busy,
-        duration_minutes=appointment_type.duration_minutes,
+        duration_minutes=minutes,
         buffer_minutes=appointment_type.buffer_minutes,
         now=now,
     )

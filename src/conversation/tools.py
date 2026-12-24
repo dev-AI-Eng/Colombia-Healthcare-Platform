@@ -221,6 +221,7 @@ async def find_slots(
     location_id: uuid.UUID,
     appointment_type_id: uuid.UUID,
     now: dt.datetime,
+    duration_minutes: int | None = None,
     months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT,
     exclude_dates: tuple[dt.date, ...] = (),
     only_dates: tuple[dt.date, ...] = (),
@@ -254,6 +255,7 @@ async def find_slots(
         only_dates=frozenset(only_dates),
         one_per_day=True,
         spread_times=True,
+        duration_minutes=duration_minutes,
     )
     found = await offers.find_slots_for_specialty(session, search, now=now, limit=MAX_OFFERED_SLOTS)
 

@@ -66,7 +66,8 @@ OFFER_MORE_INTRO: Final = (
 )
 
 #: The numbered choices that follow the dates, on the numbers after the last date: 6 and 7
-#: after five dates. The second group is the last one, so there only "cancel" follows, as 6.
+#: after five dates. The second group is the last one: there "cancel" keeps the 6 the client
+#: gave it, and "other dates" is 7, answered with `NO_MORE_OFFERS`.
 #: `classify.offer_option` reads the reply against exactly this numbering.
 OFFER_OTHER_DATES: Final = "Otras fechas disponibles"
 OFFER_CANCEL: Final = "Cancelar la cita"
@@ -216,6 +217,13 @@ NO_SLOTS: Final = (
     "Un miembro del personal de la clínica se pondrá en contacto con usted."
 )
 
+#: Both groups of dates turned down. The words are the client's (24 December 2026). The
+#: appointment stays as it was, and a case is opened so staff see who wanted another date.
+NO_MORE_OFFERS: Final = (
+    "Señor(a) {name}, por el momento no tenemos más fechas disponibles. "
+    "Por favor comuníquese con la clínica al {clinic_phone}."
+)
+
 #: Said when a patient confirms or cancels something that is not there. Not an
 #: error message: a patient tapping a stale button has done nothing wrong.
 NO_APPOINTMENT: Final = (
@@ -332,7 +340,8 @@ def meta_params(template: str, facts: VerifiedFacts) -> tuple[str, ...]:
 
 def render_offer(facts: VerifiedFacts) -> str:
     """The list of dates, numbered so a reply of "2" is unambiguous: the dates, each with its
-    time and doctor, then "other dates" (first group only) and "cancel" on the next numbers.
+    time and doctor, then "other dates" and "cancel" on the next numbers (the other way round
+    in the last group).
 
     Numbered rather than relying on the patient retyping a date: a reply of
     "2" is a choice this code can resolve against the offer it sent, while
@@ -347,6 +356,7 @@ def render_offer(facts: VerifiedFacts) -> str:
         for slot in facts.offered_slots
     ]
     dates = len(options)
-    options += [OFFER_CANCEL] if facts.last_offer else [OFFER_OTHER_DATES, OFFER_CANCEL]
+    extra = [OFFER_OTHER_DATES, OFFER_CANCEL]
+    options += extra[::-1] if facts.last_offer else extra
     numbered = [f"{number}. {option}" for number, option in enumerate(options, start=1)]
     return "\n".join([*lines, *numbered[:dates], "", *numbered[dates:]])
