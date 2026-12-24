@@ -24,6 +24,7 @@ echo "==> restoring $(basename "$1")"
 # The key travels in the environment of a container that lives as long as this line.
 AGE_IDENTITY=$(cat "$2")
 export AGE_IDENTITY
+# shellcheck disable=SC2016 # expanded in the container, not here
 clinic run --rm -T --no-deps -e AGE_IDENTITY backup \
   bash -c 'age --decrypt -i <(printf "%s\n" "$AGE_IDENTITY") -' < "$1" \
   | clinic exec -T db pg_restore -U postgres -d clinic --exit-on-error --single-transaction

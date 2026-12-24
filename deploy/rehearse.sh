@@ -189,6 +189,7 @@ check "and what the application wrote" grep -qE 'user=clinic_app.*AUDIT: SESSION
 check "and who connected" grep -q 'connection authorized: user=clinic_backup' "$WORK/session.log"
 
 say "a restore into a clean server"
+# shellcheck disable=SC2016 # expanded in the container, not here
 one compose run --rm -T --no-deps backup bash -c 'cat "$(ls /backups/clinic-*.dump.age | tail -1)"' > "$WORK/copy.dump.age" 2> /dev/null
 check "the copy cannot be read without the key" refused grep -aq 'PGDMP\|CREATE TABLE' "$WORK/copy.dump.age"
 two postgres one > /dev/null
