@@ -1,0 +1,221 @@
+# One environment on one server: staging has one, production has another. Started and changed
+# through deploy.sh, never by hand; RUNBOOK.md says how.
+#
+# Values come from two files on the server: `settings.env` (settings.env.example, nothing
+# secret) and `versions.env` (deploy.sh writes which versions run). Secrets are files in the
+# `files` volume, put there by `setup` from the secrets manager, each readable by one service.
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "10" }
+
+# What the API, the worker and the migrations share.
+x-app-settings: &app-settings
+  APP_ENV: ${APP_ENV:?staging or production}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SECRETS_DIR: /run/secrets
+  ALLOW_REAL_PATIENT_DATA: ${ALLOW_REAL_PATIENT_DATA:-false}
+  POSTGRES_HOST: db
+  POSTGRES_DB: clinic
+  POSTGRES_USER: clinic_owner
+  APP_DB_USER: clinic_app
+  POSTGRES_SSLMODE: verify-full
+  POSTGRES_SSLROOTCERT: /certs/ca.pem
+  AUDIT_ANCHOR_DIR: /anchors
+  APP_BASE_URL: https://${DOMAIN:?the public name of this environment}
+  WHATSAPP_API_VERSION: ${WHATSAPP_API_VERSION:-v23.0}
+
+services:
+  # ---- the public side -------------------------------------------------------
+  caddy:
+    <<: *service
+    image: caddy:2.11.9
+    user: "10002:10002"
+    # Not to use it: the program carries this capability as a file attribute, and Linux
+    # refuses to start it in a container where it does not exist.
+    cap_add: [NET_BIND_SERVICE]
+    environment:
+      DOMAIN: ${DOMAIN}
+      # `tls <e-mail>` of whoever is told about a certificate problem, or `internal`.
+      CADDY_TLS: ${CADDY_TLS:?an e-mail address, or internal}
+      SITE_ROBOTS: ${SITE_ROBOTS:-all}
+      XDG_CONFIG_HOME: /tmp
+    ports:
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-80}:80"
+      - "${HTTP_BIND:-0.0.0.0}:${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - { type: volume, source: files, target: /data, volume: { subpath: caddy } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/ca } }
+    tmpfs: [/tmp]
+    networks: [front]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  web:
+    <<: *service
+    image: ${WEB_IMAGE:?}:${WEB_TAG:-none}
+    environment:
+      API_BASE_URL: https://api:8000
+      NODE_EXTRA_CA_CERTS: /certs/ca.pem
+      TLS_CERT: /certs/server.pem
+      TLS_KEY: /certs/server.key
+    volumes:
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/web } }
+    tmpfs: [/tmp]
+    networks: [front]
+    healthcheck:
+      test: [CMD, node, healthcheck.mjs]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  api:
+    <<: *service
+    image: ${API_IMAGE:?}:${API_TAG:-none}
+    environment:
+      <<: *app-settings
+      API_TLS_CERT: /certs/server.pem
+      API_TLS_KEY: /certs/server.key
+      ALLOWED_HOSTS: ${DOMAIN},api,localhost
+      # The dashboard and the proxy say whose address a request came from; nobody else is
+      # on this network.
+      FORWARDED_ALLOW_IPS: ${FRONT_SUBNET:-172.31.250.0/24}
+      GENERATOR_MODEL: ${GENERATOR_MODEL:-gpt-5-mini}
+      EVALUATOR_MODEL: ${EVALUATOR_MODEL:-qwen/qwen3.8-27b}
+      SPEECH_TO_TEXT_BASE_URL: ${SPEECH_TO_TEXT_BASE_URL:-}
+      SPEECH_TO_TEXT_MODEL: ${SPEECH_TO_TEXT_MODEL:-}
+      TEXT_TO_SPEECH_BASE_URL: ${TEXT_TO_SPEECH_BASE_URL:-}
+      TEXT_TO_SPEECH_MODEL: ${TEXT_TO_SPEECH_MODEL:-}
+      TEXT_TO_SPEECH_VOICE: ${TEXT_TO_SPEECH_VOICE:-}
+    volumes:
+      - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/api } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/api } }
+      - { type: volume, source: files, target: /anchors, read_only: true, volume: { subpath: anchors } }
+    # An uploaded spreadsheet is read from here, up to 50 MB each.
+    tmpfs: ["/tmp:size=512m"]
+    networks: [front, data]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import ssl, urllib.request
+          trust = ssl.create_default_context(cafile="/certs/ca.pem")
+          urllib.request.urlopen("https://localhost:8000/readyz", context=trust, timeout=3)
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  # ---- behind it -------------------------------------------------------------
+  worker:
+    <<: *service
+    image: ${API_IMAGE}:${API_TAG:-none}
+    command: [python, -m, src.scheduling.jobs, worker]
+    environment:
+      <<: *app-settings
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+      BACKUP_STATUS_FILE: /status/backup.json
+    volumes:
+      - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/worker } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/ca } }
+      - { type: volume, source: files, target: /anchors, volume: { subpath: anchors } }
+      - { type: volume, source: files, target: /status, read_only: true, volume: { subpath: status } }
+    tmpfs: [/tmp]
+    networks: [data, out]
+    # No check of its own: the monitor inside it calls HEARTBEAT_URL, and silence there is
+    # the alarm. Restarting it because of a check would hide what it was doing.
+
+  db:
+    <<: *service
+    image: ${POSTGRES_IMAGE:?}:${POSTGRES_TAG:-none}
+    shm_size: 256m
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - pglog:/var/log/clinic
+      - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/db } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/db } }
+    tmpfs: [/tmp, "/var/run/postgresql:uid=999,gid=999,mode=0775"]
+    networks: [data]
+    stop_grace_period: 60s
+    healthcheck:
+      # Over the network and not the socket: while the first start prepares the accounts,
+      # the server answers on the socket only.
+      test: [CMD, pg_isready, -q, -h, 127.0.0.1, -d, clinic]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  backup:
+    <<: *service
+    image: ${BACKUP_IMAGE:?}:${POSTGRES_TAG:-none}
+    environment:
+      BACKUP_RECIPIENT: ${BACKUP_RECIPIENT:?the public key of the backups}
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-}
+      ANCHOR_REMOTE: ${ANCHOR_REMOTE:-}
+      RCLONE_CONFIG: /run/secrets/rclone_config
+    volumes:
+      - pglog:/var/log/clinic
+      - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/backup } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/ca } }
+      - { type: volume, source: files, target: /backups, volume: { subpath: backups } }
+      - { type: volume, source: files, target: /anchors, read_only: true, volume: { subpath: anchors } }
+      - { type: volume, source: files, target: /status, volume: { subpath: status } }
+    tmpfs: [/tmp]
+    networks: [data, out]
+
+  # ---- run once and gone (deploy.sh) -----------------------------------------
+  setup:
+    profiles: [once]
+    image: ${API_IMAGE}:${API_TAG:-none}
+    command: [python, deploy/setup_volumes.py]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["files:/volumes"]
+
+  # The only container that ever has the password of the account that owns the tables.
+  migrate:
+    <<: *service
+    profiles: [once]
+    restart: "no"
+    image: ${API_IMAGE}:${API_TAG:-none}
+    command: [python, main.py, --no-serve, --skip-seed]
+    environment: *app-settings
+    volumes:
+      - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/migrate } }
+      - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/ca } }
+    tmpfs: [/tmp]
+    networks: [data]
+
+networks:
+  front:
+    ipam:
+      config: [{ subnet: "${FRONT_SUBNET:-172.31.250.0/24}" }]
+  # No way out to the internet and no way in.
+  data:
+    internal: true
+  # For what the worker sends and where the backups go.
+  out:
+
+volumes:
+  pgdata:
+  pglog:
+  files:

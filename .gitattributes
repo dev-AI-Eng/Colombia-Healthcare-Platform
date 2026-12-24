@@ -1,0 +1,4 @@
+# These run inside Linux containers, where a CRLF is part of the command.
+*.sh text eol=lf
+deploy/** text eol=lf
+Dockerfile text eol=lf

@@ -1,0 +1,14 @@
+# Only what the image needs. An allowlist, so a new folder of documents or secrets stays out
+# until somebody names it here.
+*
+!pyproject.toml
+!requirements.lock
+!alembic.ini
+!main.py
+!migrations
+!src
+!deploy
+**/__pycache__
+**/*.pyc
+deploy/server
+deploy/.new

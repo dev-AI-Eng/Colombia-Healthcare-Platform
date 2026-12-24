@@ -1,32 +1,46 @@
-FROM python:3.13-slim
+# The API, the worker and the migrations: one image, three commands (deploy/compose.yml).
+#
+#   docker build --target runtime .     staging and production
+#   docker build --target seed .        the same plus Faker, to fill staging with invented data
+FROM python:3.13-slim-trixie AS installed
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PIP_ROOT_USER_ACTION=ignore \
     PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
- && rm -rf /var/lib/apt/lists/*
-
-# The package build needs the source tree. "scheduling" is the holiday calendar and the
-# background worker; "mapping" is openpyxl for imports and report downloads plus the
-# openai client the generator, the judge and the speech adapters use; "seed" is Faker,
-# imported only when synthetic data is seeded (APP_ENV local or ci).
-COPY pyproject.toml README.md ./
-COPY src ./src
-RUN pip install ".[scheduling,mapping,seed]"
+# Dependencies first, against an empty package, so a change of code reuses this layer. The
+# lock is a constraint: the exact versions that were tested, and only the ones needed here.
+COPY pyproject.toml requirements.lock ./
+RUN mkdir src && touch src/__init__.py README.md \
+ && pip install -c requirements.lock ".[scheduling,mapping]" \
+ && pip uninstall -y clinic-scheduler
 
 COPY alembic.ini main.py ./
 COPY migrations ./migrations
+COPY src ./src
+# The server takes the deployment files from the image it is told to run (deploy/deploy.sh).
+COPY deploy ./deploy
 
-RUN useradd --create-home --uid 10001 appuser && chown -R appuser:appuser /app
-USER appuser
+# The files stay root's: the process can read its own code and not change it.
+RUN useradd --no-create-home --uid 10001 app
 
 EXPOSE 8000
-HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=5 \
-    CMD curl -fsS http://localhost:8000/healthz || exit 1
+CMD ["python", "-m", "src.api.server", "--host", "0.0.0.0"]
 
-CMD ["python", "main.py", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM installed AS seed
+RUN pip install -c requirements.lock faker
+USER app
+
+
+# Last, so it is what `docker build .` makes with no target: never the one with Faker.
+FROM installed AS runtime
+# Nothing here installs packages, and pip carries its own old copies of others.
+RUN pip uninstall -y pip && rm -rf /usr/local/lib/python3.13/ensurepip
+USER app

@@ -1,0 +1,79 @@
+# To production, or back. By hand, from main, by somebody on the list, naming the version that
+# staging runs at this moment. The migrations are a step of the deployment on the server,
+# which puts the previous version back by itself if the new one does not start.
+name: Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      commit:
+        description: "deploy: the commit that staging runs, all 40 characters"
+        required: false
+      confirm:
+        description: Write "production"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: production
+
+jobs:
+  production:
+    name: Production
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Who, from where, and on purpose
+        env:
+          # Comma separated. GitHub's own required reviewers need a paid plan in a private
+          # repository, so the list is checked here and works in any.
+          APPROVERS: ${{ vars.PRODUCTION_APPROVERS }}
+          CONFIRM: ${{ inputs.confirm }}
+          ACTION: ${{ inputs.action }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || stop "Only from main."
+          [ "$CONFIRM" = production ] || stop "It was not confirmed."
+          case ",${APPROVERS// /}," in
+            *",$GITHUB_TRIGGERING_ACTOR,"*) ;;
+            *) stop "$GITHUB_TRIGGERING_ACTOR is not in PRODUCTION_APPROVERS." ;;
+          esac
+          [ "$ACTION" = rollback ] || [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || stop "That is not a commit."
+      - name: Keys
+        env:
+          STAGING: ${{ secrets.STAGING_SSH_KEY }}
+          PRODUCTION: ${{ secrets.PRODUCTION_SSH_KEY }}
+          KNOWN_STAGING: ${{ vars.STAGING_KNOWN_HOSTS }}
+          KNOWN_PRODUCTION: ${{ vars.PRODUCTION_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          install -m 600 /dev/stdin ~/.ssh/staging <<< "$STAGING"
+          install -m 600 /dev/stdin ~/.ssh/production <<< "$PRODUCTION"
+          printf '%s\n%s\n' "$KNOWN_STAGING" "$KNOWN_PRODUCTION" > ~/.ssh/known_hosts
+      - name: It is what staging runs
+        if: inputs.action == 'deploy'
+        env:
+          SERVER: ${{ vars.STAGING_HOST }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          ssh -i ~/.ssh/staging -o StrictHostKeyChecking=yes "$SERVER" status | grep -qx "API_TAG=$COMMIT" \
+            || { echo "::error::Staging does not run $COMMIT."; exit 1; }
+      - name: Deploy, or go back
+        env:
+          SERVER: ${{ vars.PRODUCTION_HOST }}
+          COMMIT: ${{ inputs.commit }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          order="api $COMMIT"
+          [ "$ACTION" = deploy ] || order="rollback api"
+          ssh -i ~/.ssh/production -o StrictHostKeyChecking=yes "$SERVER" "$order"
+      - name: It answers
+        env:
+          DOMAIN: ${{ vars.PRODUCTION_DOMAIN }}
+        run: curl -fsS --retry 5 --retry-all-errors -o /dev/null "https://$DOMAIN/"

@@ -1,0 +1,6 @@
+# Known flaws the image scan lets through, each with its reason and a date when it fails again.
+
+# golang.org/x/net inside rclone 1.76.1: a very long invalid hostname costs CPU to convert.
+# rclone only connects to the storage address the operator wrote, never to one from outside.
+# Goes away with the first rclone built with x/net 0.64.0.
+CVE-2026-97044 exp:2027-02-28

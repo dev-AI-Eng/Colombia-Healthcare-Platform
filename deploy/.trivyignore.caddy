@@ -1,0 +1,26 @@
+# Known flaws of the official Caddy image, for that image only. 2.11.9 is its newest release,
+# so there is nothing to change to yet. None is critical, and each fails again on the date
+# below: by then, use the newest release in compose.yml and delete what it fixes.
+
+# In the system's own tools. busybox: its wget only asks Caddy itself, on the loopback
+# address, whether it is up; its web server and ifsbreakup are not used. OpenSSL: Caddy does
+# TLS with Go's library, and QUIC is off (Caddyfile, `protocols h1 h2`).
+CVE-2026-124747 exp:2027-01-31
+CVE-2026-140044 exp:2027-01-31
+CVE-2026-38754 exp:2027-01-31
+CVE-2026-107494 exp:2027-01-31
+CVE-2026-124709 exp:2027-01-31
+
+# In Caddy, for something this Caddyfile does not do: read zstd, parse HTML, read JSON from
+# outside (the admin address is the loopback one), go out through another proxy.
+CVE-2026-116591 exp:2027-01-31
+CVE-2026-78661 exp:2027-01-31
+CVE-2026-97050 exp:2027-01-31
+CVE-2026-97053 exp:2027-01-31
+
+# In Caddy, and not ruled out: a long host name or a crafted Content-Type or
+# Content-Disposition header can cost it memory or processor time. The site could be slowed;
+# nothing can be read or changed. These three are the reason to update soon.
+CVE-2026-97044 exp:2027-01-31
+CVE-2026-97048 exp:2027-01-31
+CVE-2026-97049 exp:2027-01-31

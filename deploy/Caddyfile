@@ -1,0 +1,71 @@
+# The only door. It ends TLS, sends one address to the API and everything else to the
+# dashboard, and speaks TLS to both.
+{
+	# Nothing else may tell it what to do; compose.yml checks its health through this.
+	admin 127.0.0.1:2019
+	persist_config off
+	servers {
+		protocols h1 h2
+	}
+}
+
+(internal_tls) {
+	transport http {
+		tls_trust_pool file /certs/ca.pem
+		tls_server_name {args[0]}
+	}
+}
+
+{$DOMAIN} {
+	tls {$CADDY_TLS}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Robots-Tag {$SITE_ROBOTS}
+		-Server
+		-Via
+	}
+
+	# A search is a query string and so is the key of a download, and neither is written
+	# down. Caddy already leaves out cookies and authorisation headers.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp \?.* "?"
+				request>headers>Referer delete
+				request>headers>Next-Url delete
+			}
+		}
+	}
+
+	# Meta, and nothing else of the API: the dashboard reaches the rest from inside.
+	@whatsapp path /webhooks/whatsapp
+	handle @whatsapp {
+		request_body {
+			max_size 3MB
+		}
+		reverse_proxy https://api:8000 {
+			import internal_tls api
+			header_up Host {http.request.hostport}
+		}
+	}
+
+	handle {
+		# The spreadsheet of a clinic is the only large thing anybody sends.
+		@file path /import /import/*
+		@form not path /import /import/*
+		request_body @file {
+			max_size 52MB
+		}
+		request_body @form {
+			max_size 1MB
+		}
+		reverse_proxy https://web:3000 {
+			import internal_tls web
+			header_up Host {http.request.hostport}
+			# The list of cases and the agenda update by themselves over an open response.
+			flush_interval -1
+		}
+	}
+}
