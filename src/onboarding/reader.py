@@ -229,27 +229,28 @@ def inspect_archive(path: Path) -> None:
         archive_context = zipfile.ZipFile(path)
     except zipfile.BadZipFile as error:
         raise UnreadableFile(
-            "File starts like a spreadsheet but is not a valid archive; it may be truncated."
+            "El archivo empieza como una hoja de cálculo pero está incompleto o dañado."
         ) from error
 
     with archive_context as archive:
         members = archive.infolist()
         if len(members) > MAX_ARCHIVE_MEMBERS:
             raise UnreadableFile(
-                f"Archive declares {len(members)} members, more than the {MAX_ARCHIVE_MEMBERS} allowed."
+                f"El archivo tiene {len(members)} partes internas, más de las "
+                f"{MAX_ARCHIVE_MEMBERS} permitidas."
             )
 
         declared = sum(member.file_size for member in members)
         compressed = sum(member.compress_size for member in members) or 1
         if declared > MAX_UNCOMPRESSED_BYTES:
             raise UnreadableFile(
-                f"Archive declares {declared:,} bytes uncompressed, "
-                f"more than the {MAX_UNCOMPRESSED_BYTES:,} allowed."
+                f"El archivo ocupa {declared:,} bytes descomprimido, más de los "
+                f"{MAX_UNCOMPRESSED_BYTES:,} permitidos."
             )
         if declared / compressed > MAX_COMPRESSION_RATIO:
             raise UnreadableFile(
-                f"Archive expands {declared / compressed:.0f}x, "
-                f"more than the {MAX_COMPRESSION_RATIO}x allowed."
+                f"El archivo se expande {declared / compressed:.0f} veces, más de las "
+                f"{MAX_COMPRESSION_RATIO} permitidas."
             )
 
         # The declaration may lie, so read the members and count what arrives.
@@ -260,8 +261,9 @@ def inspect_archive(path: Path) -> None:
                     total += len(chunk)
                     if total > MAX_UNCOMPRESSED_BYTES:
                         raise UnreadableFile(
-                            f"Archive expands past the {MAX_UNCOMPRESSED_BYTES:,} byte limit; "
-                            "its declared sizes understate it."
+                            "El archivo se expande más allá del límite de "
+                            f"{MAX_UNCOMPRESSED_BYTES:,} bytes; el tamaño que declara es "
+                            "falso."
                         )
 
 
@@ -339,11 +341,11 @@ def detect_kind(path: Path) -> str:
         return "xls"
     # Anything else must be text to be a CSV. An executable renamed .csv fails here.
     if head[:2] == b"MZ" or head[:4] == b"\x7fELF":
-        raise UnreadableFile("File is an executable, not a spreadsheet.")
+        raise UnreadableFile("El archivo es un programa ejecutable, no una hoja de cálculo.")
     if _looks_binary(head):
         raise UnreadableFile(
-            "File is not a spreadsheet: it looks like binary data, such as a PDF or an "
-            "image. Export the data from your system as .xlsx or .csv and upload that."
+            "El archivo no es una hoja de cálculo: parece un PDF o una imagen. Exporte los "
+            "datos de su sistema como .xlsx o .csv y suba ese archivo."
         )
     return "csv"
 
@@ -391,8 +393,7 @@ def decode(raw: bytes) -> tuple[str, str]:
                 return raw.decode(encoding), encoding
             except UnicodeDecodeError as error:
                 raise UnreadableFile(
-                    f"File begins with a {encoding} byte-order mark but is not valid "
-                    f"{encoding} ({error.reason})."
+                    f"El archivo dice estar en {encoding}, pero no lo está ({error.reason})."
                 ) from error
 
     if (found := _bomless_utf16(raw)) is not None:
@@ -403,7 +404,7 @@ def decode(raw: bytes) -> tuple[str, str]:
             return raw.decode(encoding), encoding
         except UnicodeDecodeError:
             continue
-    raise UnreadableFile("File is not decodable as text in any supported encoding.")
+    raise UnreadableFile("No se pudo leer el texto del archivo en ninguna codificación conocida.")
 
 
 def sniff_delimiter(sample: str) -> str:
@@ -416,7 +417,7 @@ def sniff_delimiter(sample: str) -> str:
     """
     lines = [line for line in sample.splitlines() if line.strip()][:20]
     if not lines:
-        raise UnreadableFile("File is empty.")
+        raise UnreadableFile("El archivo está vacío.")
 
     scored: list[tuple[float, int, str]] = []  # (agreement, width, delimiter)
     for delimiter in _CANDIDATE_DELIMITERS:
@@ -548,7 +549,7 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
     """
     raw = path.read_bytes()
     if raw[:2] == b"MZ":
-        raise UnreadableFile("File is an executable, not a spreadsheet.")
+        raise UnreadableFile("El archivo es un programa ejecutable, no una hoja de cálculo.")
 
     text, encoding = decode(raw)
 
@@ -561,9 +562,14 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
 
     warnings: list[str] = []
     if encoding == "latin-1":
-        warnings.append("Encoding could not be determined; read as latin-1. Check accented names.")
+        warnings.append(
+            "No se pudo determinar la codificación; se leyó como latin-1. Revise "
+            "los nombres con tilde."
+        )
     elif encoding == "cp1252":
-        warnings.append("Read as Windows-1252 (a Spanish Excel export). Check accented names.")
+        warnings.append(
+            "Se leyó como Windows-1252 (un Excel en español). Revise los nombres con tilde."
+        )
 
     decided = dict(answers or {})
     delimiter = sniff_delimiter(text[:64_000])
@@ -585,7 +591,7 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
         # Every csv.Error we can predict is handled above, so reaching here means
         # the file is malformed in a way we have not seen. It is reported as
         # unreadable rather than escaping as a 500.
-        raise UnreadableFile(f"File is not valid CSV: {error}") from error
+        raise UnreadableFile(f"El archivo no es un CSV válido: {error}") from error
     # Blank lines are dropped, but the line each surviving row came from is kept:
     # a row number is how a refusal points a receptionist at the line to fix, and
     # it is what `excluded_rows` names, so it has to mean the line in their file.
@@ -593,7 +599,7 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
         (number, row) for number, row in enumerate(rows, start=1) if any(cell for cell in row)
     ]
     if not numbered:
-        raise UnreadableFile("File contains no rows.")
+        raise UnreadableFile("El archivo no tiene filas.")
     line_numbers = [number for number, _ in numbered]
     rows = [row for _, row in numbered]
 
@@ -605,15 +611,15 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
                 id="csv.unbalanced_quote",
                 answered=decided.get("csv.unbalanced_quote"),
                 finding=(
-                    f'The file has an odd number of " characters, and {swallowed} '
-                    f"line(s) were read as part of a cell rather than as rows of "
-                    f"their own. A quote opened somewhere and was never closed."
+                    f"El archivo tiene un número impar de comillas, y {swallowed} línea(s) se "
+                    "leyeron como parte de una celda y no como filas. Unas comillas se "
+                    "abrieron y nunca se cerraron."
                 ),
                 applied_if_approved=(
-                    'Read " as an ordinary character, recovering those lines as rows.'
+                    "Leer las comillas como un carácter normal y recuperar esas líneas como filas."
                 ),
                 applied_if_declined=(
-                    "Keep the quoted reading, so those lines stay inside one cell."
+                    "Dejar la lectura con comillas: esas líneas quedan dentro de una celda."
                 ),
             )
         )
@@ -636,16 +642,16 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
                 id="csv.no_header_row",
                 answered=decided.get("csv.no_header_row"),
                 finding=(
-                    f"The first row does not look like column headings: "
-                    f"{list(rows[0])[:4]!r}. If this file has no heading row, "
-                    f"reading it as one would lose that record."
+                    "La primera fila no parece tener encabezados: "
+                    f"{', '.join(str(c) for c in list(rows[0])[:4])}. Si el archivo no "
+                    "tiene encabezados, leerla como encabezado perdería ese registro."
                 ),
                 applied_if_approved=(
-                    "Treat the first row as data and name the columns by position "
-                    "(column 1, column 2, ...), so nothing is lost."
+                    "Tratar la primera fila como datos y nombrar las columnas por su "
+                    "posición (columna 1, columna 2…), para no perder nada."
                 ),
                 applied_if_declined=(
-                    "Treat the first row as the headings, exactly as the file has it."
+                    "Tratar la primera fila como encabezados, tal como está en el archivo."
                 ),
             )
         )
@@ -656,14 +662,17 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
                 id="csv.header_row",
                 answered=decided.get("csv.header_row"),
                 finding=(
-                    f"The file opens with {detected_header} line(s) above the table: "
-                    f"{rows[0][0][:60]!r}. Row {detected_header + 1} looks like the "
-                    f"column headings."
+                    f"El archivo tiene {detected_header} línea(s) antes de la tabla: "
+                    f"«{rows[0][0][:60]}». La fila {detected_header + 1} parece tener los "
+                    "encabezados."
                 ),
                 applied_if_approved=(
-                    f"Use row {detected_header + 1} as the headings and ignore the line(s) above it."
+                    f"Usar la fila {detected_header + 1} como encabezados e ignorar lo que "
+                    "está encima."
                 ),
-                applied_if_declined="Use row 1 as the headings, exactly as the file has it.",
+                applied_if_declined=(
+                    "Usar la fila 1 como encabezados, tal como está en el archivo."
+                ),
             )
         )
 
@@ -697,14 +706,15 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
                 id="csv.duplicate_headers",
                 answered=decided.get("csv.duplicate_headers"),
                 finding=(
-                    f"More than one column is called {duplicated!r}. Only one of each "
-                    f"can be imported; the other would be silently ignored."
+                    "Hay más de una columna llamada "
+                    f"{', '.join(f'«{d}»' for d in duplicated)}. Solo se puede importar una "
+                    "de cada nombre; la otra se ignoraría."
                 ),
                 applied_if_approved=(
-                    "Number the repeats (NOMBRE, NOMBRE (2)) so each column can be "
-                    "mapped or skipped on its own."
+                    "Numerar las repetidas (NOMBRE, NOMBRE (2)) para asignar u omitir cada "
+                    "columna por separado."
                 ),
-                applied_if_declined="Leave the names as they are and import the first of each.",
+                applied_if_declined="Dejar los nombres así e importar la primera de cada una.",
             )
         )
 
@@ -728,13 +738,14 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
             if not keep_overlong:
                 if not header_question_pending:
                     warnings.append(
-                        f"Row {number} has {len(row)} fields, expected {width}; "
-                        f"left out until the extra fields are confirmed."
+                        f"La fila {number} tiene {len(row)} datos y se esperaban {width}; "
+                        "queda por fuera hasta que se confirme qué hacer con los datos de "
+                        "más."
                     )
                 continue
         if len(row) != width:
             if not header_question_pending:
-                warnings.append(f"Row {number} has {len(row)} fields, expected {width}.")
+                warnings.append(f"La fila {number} tiene {len(row)} datos y se esperaban {width}.")
             row = row[:width] + ("",) * max(0, width - len(row))
         body.append(row)
         body_numbers.append(number)
@@ -747,16 +758,14 @@ def read_csv(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResul
                 id="csv.overlong_rows",
                 answered=decided.get("csv.overlong_rows"),
                 finding=(
-                    f"Row(s) {shown}{more} have more fields than there are headings. "
-                    f"The extra values have nowhere to go, which usually means an "
-                    f"unquoted {delimiter!r} inside a value."
+                    f"La(s) fila(s) {shown}{more} tienen más datos que encabezados. Los datos "
+                    f"de más no tienen dónde ir; suele ser un «{delimiter}» sin comillas "
+                    "dentro de una celda."
                 ),
                 applied_if_approved=(
-                    "Drop the extra fields past the last heading and import the rest of those rows."
+                    "Descartar los datos de más e importar el resto de esas filas."
                 ),
-                applied_if_declined=(
-                    "Leave those rows out of the import so nothing is silently cut."
-                ),
+                applied_if_declined=("No importar esas filas, para no cortar nada sin avisar."),
             )
         )
 
@@ -935,14 +944,14 @@ def read_excel(path: Path, answers: Mapping[str, bool] | None = None) -> ReadRes
     except UnreadableFile:
         raise
     except Exception as error:  # openpyxl raises OSError, KeyError, zipfile errors...
-        raise UnreadableFile(f"File is not a readable workbook: {error}") from error
+        raise UnreadableFile(f"No se pudo abrir el libro de Excel: {error}") from error
 
     # data_only=True returns the cached result of a formula rather than its text.
     try:
         workbook = _openpyxl().load_workbook(path, read_only=True, data_only=True)
         formulas = _formula_text(path)
     except Exception as error:
-        raise UnreadableFile(f"File is not a readable workbook: {error}") from error
+        raise UnreadableFile(f"No se pudo abrir el libro de Excel: {error}") from error
     try:
         sheets: list[Sheet] = []
         warnings: list[str] = []
@@ -959,13 +968,14 @@ def read_excel(path: Path, answers: Mapping[str, bool] | None = None) -> ReadRes
             sheet_warnings: list[str] = []
             if found.state != "visible":
                 sheet_warnings.append(
-                    f"Sheet '{worksheet.title}' is hidden; it may hold stale data."
+                    f"La hoja «{worksheet.title}» está oculta; puede tener datos viejos."
                 )
 
             header_row = _find_header_row(worksheet)
             if header_row > 1:
                 sheet_warnings.append(
-                    f"Header found on row {header_row}; rows above it were skipped."
+                    f"Los encabezados están en la fila {header_row}; las filas de encima se "
+                    "omitieron."
                 )
 
             rows = list(worksheet.iter_rows(min_row=header_row, values_only=True))
@@ -986,16 +996,17 @@ def read_excel(path: Path, answers: Mapping[str, bool] | None = None) -> ReadRes
                         id="csv.no_header_row",
                         answered=decided.get("csv.no_header_row"),
                         finding=(
-                            f"Sheet '{worksheet.title}' row {header_row} does not look "
-                            f"like column headings: {list(headers)[:4]!r}. If this sheet "
-                            f"has no heading row, reading it as one would lose that record."
+                            f"La fila {header_row} de la hoja «{worksheet.title}» no parece "
+                            "tener encabezados: "
+                            f"{', '.join(str(h) for h in list(headers)[:4])}. Si la hoja no "
+                            "tiene encabezados, leerla como encabezado perdería ese registro."
                         ),
                         applied_if_approved=(
-                            "Treat the first row as data and name the columns by "
-                            "position (column 1, column 2, ...), so nothing is lost."
+                            "Tratar la primera fila como datos y nombrar las columnas por su "
+                            "posición (columna 1, columna 2…), para no perder nada."
                         ),
                         applied_if_declined=(
-                            "Treat the first row as the headings, as the sheet has it."
+                            "Tratar la primera fila como encabezados, tal como está en el archivo."
                         ),
                     )
                 )
@@ -1030,17 +1041,19 @@ def read_excel(path: Path, answers: Mapping[str, bool] | None = None) -> ReadRes
                     body_numbers.append(row_number)
             if uncalculated:
                 sheet_warnings.append(
-                    f"{uncalculated} cell(s) hold a formula with no calculated value; "
-                    "open the file in Excel, recalculate and save before importing."
+                    f"{uncalculated} celda(s) tienen una fórmula sin calcular; abra el "
+                    "archivo en Excel, recalcule y guarde antes de importar."
                 )
 
             hidden_rows = tuple(sorted(n for n in hidden_rows_all if n > header_row))
             if hidden_rows:
                 sheet_warnings.append(
-                    f"{len(hidden_rows)} hidden row(s) were imported and flagged for review."
+                    f"{len(hidden_rows)} fila(s) oculta(s) se leyeron y quedan por revisar."
                 )
             if hidden_columns:
-                sheet_warnings.append(f"Hidden column(s) {', '.join(hidden_columns)} contain data.")
+                sheet_warnings.append(
+                    f"La(s) columna(s) oculta(s) {', '.join(hidden_columns)} tienen datos."
+                )
 
             sheets.append(
                 Sheet(
@@ -1058,7 +1071,7 @@ def read_excel(path: Path, answers: Mapping[str, bool] | None = None) -> ReadRes
             warnings.extend(sheet_warnings)
 
         if not sheets:
-            raise UnreadableFile("Workbook contains no readable sheet.")
+            raise UnreadableFile("El libro de Excel no tiene ninguna hoja que se pueda leer.")
         return ReadResult(sheets=tuple(sheets), warnings=tuple(warnings))
     finally:
         workbook.close()
@@ -1110,9 +1123,8 @@ def read_isolated(path: Path, answers: Mapping[str, bool] | None = None) -> Read
         )
     except subprocess.TimeoutExpired as expired:
         raise UnreadableFile(
-            f"Reading this file took longer than {PARSE_TIMEOUT_SECONDS} seconds and was "
-            f"stopped. A spreadsheet that slow to read is usually corrupt; try opening "
-            f"it in Excel and saving it again."
+            f"Leer este archivo tardó más de {PARSE_TIMEOUT_SECONDS} segundos y se detuvo. "
+            "Suele pasar con archivos dañados; ábralo en Excel y guárdelo de nuevo."
         ) from expired
 
     if completed.returncode == EXIT_UNREADABLE:
@@ -1132,8 +1144,8 @@ def read_isolated(path: Path, answers: Mapping[str, bool] | None = None) -> Read
             detail=detail[-2000:] or None,
         )
         raise UnreadableFile(
-            "This file could not be read. It may be corrupt or built in a way the "
-            "reader cannot handle; try saving it again from Excel, or export it as CSV."
+            "No se pudo leer este archivo. Puede estar dañado; guárdelo de nuevo desde Excel "
+            "o expórtelo como CSV."
         )
 
     try:
@@ -1145,10 +1157,10 @@ def read_isolated(path: Path, answers: Mapping[str, bool] | None = None) -> Read
         # A truncated stream, or a library that printed to stdout and corrupted
         # it. Either way there is no result to return.
         _log().error("onboarding.parse_unreadable_output", error=str(error))
-        raise UnreadableFile("This file could not be read.") from error
+        raise UnreadableFile("No se pudo leer este archivo.") from error
 
     if not isinstance(result, ReadResult):  # pragma: no cover - defensive
-        raise UnreadableFile("This file could not be read.")
+        raise UnreadableFile("No se pudo leer este archivo.")
     return result
 
 
@@ -1175,6 +1187,6 @@ def read(path: Path, answers: Mapping[str, bool] | None = None) -> ReadResult:
         return read_csv(path, answers)
     if kind == "xls":
         raise UnreadableFile(
-            "Legacy .xls is not supported. Save the file as .xlsx and upload it again."
+            "El formato antiguo .xls no se admite. Guarde el archivo como .xlsx y súbalo otra vez."
         )
     return read_excel(path, answers)

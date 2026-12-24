@@ -33,6 +33,8 @@ from src.core.timezones import BOGOTA
 from src.onboarding import normalizers as norm
 from src.onboarding.canonical import (
     ALL_FIELDS,
+    ENTITY_ES,
+    FIELD_ES,
     FIELDS_BY_ENTITY,
     Entity,
     Field,
@@ -244,7 +246,7 @@ def _ask_model(sheet: Sheet, entity: Entity, mapping: SheetMapping) -> dict[str,
             # Never pre-ticked. A model's answer is a suggestion for a person to
             # confirm, not a decision: schema adherence is not correctness.
             confidence="suggested",
-            reason=f"{suggestion.provider} suggests this: {suggestion.reason}",
+            reason=f"{suggestion.provider} sugiere este campo: {suggestion.reason}",
             auto=False,
         )
     return improved
@@ -261,7 +263,7 @@ def reanalyse(sheet: Sheet, entity: Entity) -> SheetReport:
     return SheetReport(
         sheet=sheet.name,
         entity=entity,
-        entity_reason="Chosen by the reviewer.",
+        entity_reason="Elegido por quien revisa.",
         columns=tuple(_column_report(p) for p in mapping.proposals),
         missing_required=mapping.missing_required,
         total_rows=len(sheet.rows),
@@ -387,7 +389,7 @@ def _secondary_report(entity: Entity, proposal: Proposal, field_name: str) -> Co
         column=proposal.column,
         target_field=qualified(entity, field_name),
         confidence=proposal.confidence.value,
-        reason=f"{proposal.reason} Belongs to the {entity.value} this row describes.",
+        reason=f"{proposal.reason} Pertenece a {ENTITY_ES[entity]}, en la misma fila.",
         auto=proposal.auto,
     )
 
@@ -406,6 +408,10 @@ def _column_report(proposal: Proposal) -> ColumnReport:
 #: "telefono" names neither kind, and the two are not interchangeable: reminders
 #: go to the mobile, so a mobile filed as a landline is never messaged.
 _PHONE_FIELDS: Final = {"phone_e164": "mobile", "phone_fixed": "landline"}
+
+
+#: The two kinds of number, as the question about them says it.
+_KIND_ES: Final = {"landline": "teléfono fijo", "mobile": "celular"}
 
 
 def _phone_kind(value: str) -> str | None:
@@ -446,7 +452,7 @@ def remaining_questions(
             field=field_for(*split_target(target, entity)) if target else None,
             confidence=Confidence.EXACT,
             score=1.0,
-            reason="Confirmed by the reviewer.",
+            reason="Confirmado por quien revisa.",
         )
         for column, target in mapping.items()
     )
@@ -493,13 +499,13 @@ def _column_questions(
         # already mapped to the mobile field has nothing to decide, and asking
         # anyway teaches reviewers to click past the question that matters.
         if kinds and assumed not in kinds:
-            found = " and ".join(sorted(kinds))
+            found = " y ".join(_KIND_ES[kind] for kind in sorted(kinds))
             other = "phone_e164" if assumed == "landline" else "phone_fixed"
             questions.append(
-                f"{proposal.column}: this column was read as the {assumed}, but it "
-                f"holds {found} numbers. Reminders are only sent to the mobile, so "
-                f"confirm which it is by mapping the column to {other}, or leave it "
-                f"as it is if the heading is right."
+                f"{proposal.column}: esta columna se leyó como {_KIND_ES[assumed]}, pero "
+                f"tiene números de {found}. Los recordatorios solo van al celular: confirme "
+                f"cuál es asignando la columna a «{FIELD_ES[other]}», o déjela así si el "
+                "encabezado es correcto."
             )
     for proposal in mapping.proposals:
         if proposal.field is None or proposal.field.normalizer != "date":
@@ -520,8 +526,7 @@ def _column_questions(
         )
         if ambiguous and norm.detect_day_first(column_values) is norm.DayFirst.UNDECIDED:
             questions.append(
-                f"{proposal.column}: dates could be day/month or month/day. "
-                "Which is it? (day_first or month_first)"
+                f"{proposal.column}: las fechas pueden ser día/mes o mes/día. ¿Cuál es?"
             )
     return tuple(questions)
 
@@ -676,8 +681,8 @@ def validate(
         for produced in by_entity.values():
             if offset in sheet.hidden_row_numbers:
                 produced.reviews.append(
-                    "This row is hidden in the file. Hiding is not deleting, so confirm "
-                    "whether it should be imported."
+                    "Esta fila está oculta en el archivo. Ocultar no es borrar; confirme si "
+                    "se debe importar."
                 )
             age_note = document_age_review(produced, today)
             if age_note is not None:
@@ -694,9 +699,9 @@ def validate(
             target_field=mapping.get(header),
             confidence="confirmed" if mapping.get(header) else "not imported",
             reason=(
-                "Confirmed by the reviewer."
+                "Confirmado por quien revisa."
                 if mapping.get(header)
-                else "Deliberately not imported."
+                else "No se importa, por decisión de quien revisa."
             ),
             auto=True,
             total=sum(counts[header].values()) if header in counts else 0,
@@ -773,8 +778,10 @@ def _apply(canonical: Field, raw: str, order: norm.DayFirst) -> norm.Outcome[Any
                     norm.Status.REVIEW,
                     None,
                     "text.looks_like_a_formula",
-                    f"{raw!r} starts with {text[0]!r}, so a spreadsheet would read it "
-                    "as a formula rather than a value. Confirm what it should say.",
+                    (
+                        f"«{raw}» empieza con «{text[0]}», así que una hoja de cálculo lo leería "
+                        "como fórmula. Confirme qué debe decir."
+                    ),
                 )
             return norm.Outcome(norm.Status.VALID, text or None, "text.as_written")
 
@@ -798,10 +805,10 @@ def _text(value: Any) -> str | None:
 #: joins here when M2 computes it.
 REFERENCE_FIELDS: Final[dict[Entity, tuple[tuple[str, str], ...]]] = {
     Entity.APPOINTMENT: (
-        ("doctor_ref", "the doctor"),
-        ("patient_document", "the patient document"),
+        ("doctor_ref", "el médico"),
+        ("patient_document", "el documento del paciente"),
     ),
-    Entity.AVAILABILITY: (("doctor_ref", "the doctor"),),
+    Entity.AVAILABILITY: (("doctor_ref", "el médico"),),
 }
 
 
@@ -884,8 +891,8 @@ def find_duplicates(rows: list[RowResult], entity: Entity) -> dict[int, str]:
         if key in first_seen:
             shown = " ".join(k for k in key if k)
             duplicates[row.row_number] = (
-                f"the same {' and '.join(fields).replace('_', ' ')} as row "
-                f"{first_seen[key]} ({shown})"
+                f"tiene el mismo {' y '.join(FIELD_ES[f].lower() for f in fields)} que la "
+                f"fila {first_seen[key]} ({shown})"
             )
             continue
         first_seen[key] = row.row_number
@@ -918,7 +925,7 @@ def find_dangling_references(
                 continue  # an absent reference is a per-cell concern, not this one
             if value.casefold() not in known.get(field_name, set()):
                 dangling[row.row_number] = (
-                    f"{label} {value!r} is not in this file and not already in the clinic's records"
+                    f"{label} «{value}» no está en este archivo ni en los registros de la clínica"
                 )
                 break
     return dangling
@@ -1057,9 +1064,9 @@ def apply_profile(
             target_field=mapping.get(c.column),
             confidence="confirmed" if mapping.get(c.column) else "not imported",
             reason=(
-                "Confirmed for this clinic."
+                "Confirmado para esta clínica."
                 if mapping.get(c.column)
-                else "Deliberately not imported."
+                else "No se importa, por decisión de quien revisa."
             ),
             auto=True,
             total=c.total,
@@ -1083,7 +1090,7 @@ def apply_profile(
         entity_reason=(
             report.entity_reason
             if entity is report.entity
-            else "Confirmed for this clinic on an earlier import."
+            else "Confirmado para esta clínica en una importación anterior."
         ),
         columns=columns,
         missing_required=missing,

@@ -40,7 +40,7 @@ def test_a_repeated_document_is_reported_against_the_row_it_repeats() -> None:
     found = service.find_duplicates(rows, Entity.PATIENT)
 
     assert set(found) == {4}
-    assert "row 2" in found[4]
+    assert "fila 2" in found[4]
 
 
 def test_the_same_number_under_a_different_document_type_is_not_a_duplicate() -> None:
@@ -490,7 +490,7 @@ def test_a_bare_phone_column_of_mobiles_is_questioned_not_filed_as_a_landline() 
     questions = service.remaining_questions(
         sheet, Entity.PATIENT, {"documento": "document_number", "phone": "phone_fixed"}
     )
-    assert any("phone" in q and "mobile" in q for q in questions), questions
+    assert any("teléfono fijo" in q and "celular" in q for q in questions), questions
 
 
 def test_a_phone_column_matching_its_heading_is_not_questioned() -> None:
@@ -570,7 +570,7 @@ def test_a_wrong_value_in_an_optional_field_is_still_refused() -> None:
         },
     )
     assert rows[0].status is service.norm.Status.REVIEW
-    assert any("cannot be reached" in r for r in rows[0].reviews), rows[0].reviews
+    assert any("no se puede contactar" in r for r in rows[0].reviews), rows[0].reviews
 
 
 def test_a_blank_required_cell_still_asks() -> None:

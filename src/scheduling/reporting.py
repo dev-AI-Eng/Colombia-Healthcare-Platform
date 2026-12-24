@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Final
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
@@ -448,11 +448,25 @@ class FollowUpRow:
     reminded: bool
 
 
+#: The four answers as conditions, so the limit counts rows of the answer asked for.
+#: Only appointments an answer is still about are listed: one that was moved is there as
+#: the appointment that replaced it, and one already attended or missed is past calling.
+_REMINDED = or_(Appointment.reminder_48h_sent, Appointment.reminder_24h_sent)
+_RESPONSE_IS: Final = {
+    RESPONSE_CONFIRMED: Appointment.status == AppointmentStatus.CONFIRMED,
+    RESPONSE_CANCELLED: Appointment.status == AppointmentStatus.CANCELLED,
+    RESPONSE_NO_RESPONSE: and_(Appointment.status == AppointmentStatus.SCHEDULED, _REMINDED),
+    RESPONSE_NOT_YET_REMINDED: and_(
+        Appointment.status == AppointmentStatus.SCHEDULED, not_(_REMINDED)
+    ),
+}
+
+
 def _response_of(appointment: Appointment, *, reminded: bool) -> str:
     """A status plus the reminder flags, as one of four answers."""
     if appointment.status is AppointmentStatus.CONFIRMED:
         return RESPONSE_CONFIRMED
-    if appointment.status in (AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED):
+    if appointment.status is AppointmentStatus.CANCELLED:
         return RESPONSE_CANCELLED
     return RESPONSE_NO_RESPONSE if reminded else RESPONSE_NOT_YET_REMINDED
 
@@ -476,7 +490,10 @@ async def follow_up(
         select(Appointment, Doctor.full_name, Patient)
         .join(Doctor, Doctor.id == Appointment.doctor_id)
         .join(Patient, Patient.id == Appointment.patient_id)
-        .where(Patient.deleted_at.is_(None))
+        .where(
+            Patient.deleted_at.is_(None),
+            or_(*_RESPONSE_IS.values()) if response is None else _RESPONSE_IS[response],
+        )
         .order_by(func.lower(Appointment.during))
         .limit(limit),
         filters,
@@ -485,9 +502,6 @@ async def follow_up(
     out: list[FollowUpRow] = []
     for appointment, doctor_name, patient in (await session.execute(statement)).all():
         reminded = bool(appointment.reminder_48h_sent or appointment.reminder_24h_sent)
-        state = _response_of(appointment, reminded=reminded)
-        if response is not None and state != response:
-            continue
         out.append(
             FollowUpRow(
                 appointment_id=appointment.id,
@@ -495,7 +509,7 @@ async def follow_up(
                 patient_name=f"{patient.given_names} {patient.family_names}".strip(),
                 starts_at=appointment.during.lower,
                 doctor_name=doctor_name,
-                response=state,
+                response=_response_of(appointment, reminded=reminded),
                 reminded=reminded,
             )
         )

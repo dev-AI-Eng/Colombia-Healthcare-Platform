@@ -113,9 +113,16 @@ class FollowUpIn(RangeIn):
     FastAPI stops expanding a flattened model's fields when a sibling query
     parameter is declared next to it, and then demands `filters` itself as one
     opaque argument.
+
+    Unlike the reports it looks ahead: today and the 30 days after it. A list of people
+    to call about their appointment that ends today shows nobody who can still be called.
     """
 
-    response: str | None = None
+    start_date: dt.date = Field(default_factory=lambda: dt.datetime.now(tz=BOGOTA).date())
+    end_date: dt.date = Field(
+        default_factory=lambda: dt.datetime.now(tz=BOGOTA).date() + dt.timedelta(days=30)
+    )
+    response: Literal["confirmed", "cancelled", "no_response", "not_yet_reminded"] | None = None
     limit: int = Field(default=200, ge=1, le=500)
 
 

@@ -135,14 +135,14 @@ def test_a_stale_record_and_a_mistyped_one_are_told_apart() -> None:
     stale = check_document_for_age("RC", _born(9), TODAY)
     mistyped = check_document_for_age("CC", _born(12), TODAY)
     assert stale is not None and mistyped is not None
-    assert "out of date" in stale.message
-    assert "either the document type or the birth date is wrong" in mistyped.message.lower()
+    assert "desactualizado" in stale.message
+    assert "el tipo de documento o la fecha de nacimiento está mal" in mistyped.message.lower()
 
 
 def test_the_message_names_the_age_it_found() -> None:
     mismatch = check_document_for_age("RC", _born(9), TODAY)
     assert mismatch is not None
-    assert "is 9" in mismatch.message
+    assert "tiene 9" in mismatch.message
 
 
 # ------------------------------------------------------------------- the dates
