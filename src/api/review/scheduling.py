@@ -548,6 +548,7 @@ async def list_escalations(
         EscalationStatus | None,
         Query(alias="status", description="Only open ones, or only resolved ones."),
     ] = None,
+    patient_id: uuid.UUID | None = None,
 ) -> Page[EscalationOut]:
     """Open escalations first, newest first within each status.
 
@@ -556,7 +557,7 @@ async def list_escalations(
     attendance sweep writes here too.
     """
     result = await repository.list_escalations(
-        session, clinic_id=scope.clinic_id, page=page, status=status_filter
+        session, clinic_id=scope.clinic_id, page=page, status=status_filter, patient_id=patient_id
     )
     return to_page(result, [EscalationOut.build(view) for view in result.items])
 

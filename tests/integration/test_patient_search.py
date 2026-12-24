@@ -8,23 +8,31 @@ patient is not in the system". That is the one answer a search box must never
 give for somebody who is in the clinic, so these tests are the attempts a
 receptionist would make, not the one spelling the index happens to hold.
 
-What is deliberately absent is name search. Names are encrypted, so there is no
-index to ask; see the response to the client for the options.
+A name is searched by part, in any order and without accents. It is encrypted, so the
+clinic's names are opened in memory for each search and nothing of them is kept.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.audit.models import AccessLogEntry
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.registry.models import DocumentType, Patient
+from src.scheduling.models import Escalation, EscalationReason, EscalationStatus
 from tests.integration.factories import (
     DOCUMENT,
     PHONE,
     Graph,
+    appointment,
+    at,
     create_graph,
     scope_client,
 )
@@ -182,8 +190,6 @@ async def test_a_soft_deleted_patient_is_not_found(
     scoped,  # type: ignore[no-untyped-def]
     session: AsyncSession,
 ) -> None:
-    import datetime as dt
-
     client, graph = scoped
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
     patient = await session.get(Patient, graph.patient_id)
@@ -248,3 +254,117 @@ def test_a_patient_with_no_eps_or_secondary_contact_returns_nulls(scoped) -> Non
     assert row["eps"] is None
     assert row["secondary_contact_name"] is None
     assert row["secondary_contact_phone_masked"] is None
+
+
+# ------------------------------------------------------------------- by the name
+
+
+async def _patient(session: AsyncSession, graph: Graph, given: str, family: str, doc: str) -> str:
+    patient = Patient(
+        clinic_id=graph.clinic_id,
+        document_type=DocumentType.CC,
+        document_number=doc,
+        document_number_bidx=blind_index(doc),
+        given_names=given,
+        family_names=family,
+    )
+    session.add(patient)
+    await session.flush()
+    return str(patient.id)
+
+
+async def test_a_patient_is_found_by_part_of_the_name_in_any_order_without_accents(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    client, graph = scoped
+    nunez = await _patient(session, graph, "Fernanda", "Núñez Gómez", "1099000001")
+    other = await _patient(session, graph, "Fernando", "Ocampo Díaz", "1099000002")
+    await session.commit()
+
+    for typed in ("nunez", "GÓMEZ fernanda", "  fer nuñ ", "Núñez"):
+        found = _ids(client.get("/review/patients", params={"name": typed}))
+        assert nunez in found, f"{typed!r} found nobody"
+        assert other not in found, typed
+    assert {nunez, other} <= _ids(client.get("/review/patients", params={"name": "fernand"}))
+    assert _ids(client.get("/review/patients", params={"name": "zzyzx"})) == set()
+
+
+async def test_a_name_search_stays_in_the_clinic_and_skips_deleted_patients(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    client, graph = scoped
+    deleted = await _patient(session, graph, "Zoraida", "Borrada", "1099000003")
+    row = await session.get(Patient, deleted)
+    assert row is not None
+    row.deleted_at = dt.datetime.now(tz=dt.UTC)
+    await session.commit()
+    neighbour = await create_graph(session, name="Clínica Vecina")
+    await _patient(session, neighbour, "Zoraida", "Vecina", "1099000004")
+    await session.commit()
+
+    assert _ids(client.get("/review/patients", params={"name": "zoraida"})) == set()
+
+
+@pytest.mark.parametrize("typed", ["a", "--", "x" * 81])
+def test_a_name_too_short_or_too_long_is_refused_with_a_message(scoped, typed: str) -> None:  # type: ignore[no-untyped-def]
+    client, _ = scoped
+    response = client.get("/review/patients", params={"name": typed})
+    assert response.status_code == 422, response.text
+    assert "al menos dos letras" in response.json()["detail"]
+
+
+async def test_a_search_that_finds_nobody_is_recorded_without_what_was_typed(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    client, _ = scoped
+    client.get("/review/patients", params={"name": "zzyzx"})
+    entry = await session.scalar(select(AccessLogEntry).order_by(AccessLogEntry.id.desc()).limit(1))
+    assert entry is not None
+    assert (entry.resource, entry.resource_id) == ("patients", "search")
+    assert "zzyzx" not in str(vars(entry))
+
+
+# ------------------------------------------- one patient's rows in the other lists
+
+
+async def test_the_lists_narrow_to_one_patient(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    """What the search of Citas, Pendientes and Seguimiento asks for once a patient is chosen."""
+    client, graph = scoped
+    other = await _patient(session, graph, "Otra", "Persona", "1099000005")
+    ids = {str(graph.patient_id), other}
+    for hour, patient_id in enumerate(ids, start=9):
+        session.add(appointment(graph, at(5, hour), patient_id=uuid.UUID(patient_id)))
+        session.add(
+            Escalation(
+                clinic_id=graph.clinic_id,
+                patient_id=uuid.UUID(patient_id),
+                reason=EscalationReason.NO_ACCEPTABLE_SLOT,
+                status=EscalationStatus.OPEN,
+                detail_es="Prueba.",
+                context={},
+            )
+        )
+    await session.commit()
+
+    end = (dt.date.today() + dt.timedelta(days=400)).isoformat()
+    for path, extra in (
+        ("/review/appointments", {}),
+        ("/review/escalations", {}),
+        ("/review/reports/follow-up", {"end_date": end}),
+    ):
+
+        def shown(params: dict[str, str], path: str = path) -> set[str]:
+            answer = client.get(path, params=params)
+            assert answer.status_code == 200, answer.text
+            body = answer.json()
+            rows = body if isinstance(body, list) else body["items"]
+            return {row["patient_id"] for row in rows}
+
+        assert shown(extra) == ids, path
+        assert shown({**extra, "patient_id": other}) == {other}, path

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, time, timedelta
-from typing import Annotated
+from typing import Annotated, Final
 
 from fastapi import APIRouter, HTTPException, Query, status
 
@@ -97,12 +97,29 @@ def _searchable_document(raw: str | None) -> str | None:
     return outcome.value if isinstance(outcome.value, str) else text
 
 
+NAME_REFUSED: Final = "Escriba al menos dos letras del nombre o del apellido (máximo 80)."
+
+
+def _searchable_name(raw: str | None) -> str | None:
+    """Part of a name, long enough to narrow the list. An empty box is no search."""
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if len(text) > 80 or sum(character.isalnum() for character in text) < 2:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, NAME_REFUSED)
+    return text
+
+
 @router.get("/patients", response_model=Page[PatientOut])
 async def list_patients(
     session: SessionDep,
     scope: ClinicScopeDep,
     role: RoleDep,
     page: PageDep,
+    name: Annotated[
+        str | None,
+        Query(description="Part of the name, in any order, with or without accents"),
+    ] = None,
     phone: Annotated[
         str | None,
         Query(description="Exact phone number, written however staff write it"),
@@ -117,10 +134,10 @@ async def list_patients(
         ),
     ] = None,
 ) -> Page[PatientOut]:
-    """Active patients of the clinic, oldest first.
+    """Active patients of the clinic, oldest first; by name, the first 20 in name order.
 
-    Names and identifiers are encrypted at rest, so there is no name search.
-    `phone` and `document_number` match exactly through the blind indexes.
+    `phone` and `document_number` match exactly through the blind indexes. A name has none, so
+    a search by name opens the clinic's names in memory and keeps nothing of them.
 
     What staff type is brought to the form the index was built from before it is
     looked up. A blind index of "300 111 2233" and of "+573001112233" are
@@ -134,6 +151,7 @@ async def list_patients(
         session,
         clinic_id=scope.clinic_id,
         page=page,
+        name=_searchable_name(name),
         phone_e164=None if phone is None or not phone.strip() else canonical_phone(phone),
         document_number=_searchable_document(document_number),
     )

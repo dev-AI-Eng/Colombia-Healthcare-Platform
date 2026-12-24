@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Final
 
-from sqlalchemy import Select, and_, func, not_, or_, select
+from sqlalchemy import Select, and_, func, not_, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
@@ -476,6 +476,7 @@ async def follow_up(
     filters: ReportFilter,
     *,
     response: str | None = None,
+    patient_id: uuid.UUID | None = None,
     limit: int = 200,
 ) -> tuple[FollowUpRow, ...]:
     """Who confirmed, cancelled, or has not answered.
@@ -493,6 +494,7 @@ async def follow_up(
         .where(
             Patient.deleted_at.is_(None),
             or_(*_RESPONSE_IS.values()) if response is None else _RESPONSE_IS[response],
+            true() if patient_id is None else Appointment.patient_id == patient_id,
         )
         .order_by(func.lower(Appointment.during))
         .limit(limit),

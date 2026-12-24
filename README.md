@@ -141,8 +141,9 @@ Safeguards while staff authentication does not exist (it arrives in M11):
 - Document and phone numbers show only their last four characters; emails show only the
   first character and the domain.
 - Every patient-data read writes an audit entry attributed to `local-reviewer`.
-- Names and identifiers are encrypted at rest, so there is no name search; lookups by
-  phone or document number are exact matches through HMAC blind indexes.
+- Names and identifiers are encrypted at rest. Lookups by phone or document number are
+  exact matches through HMAC blind indexes; a search by name opens the clinic's names in
+  memory, keeps nothing of them, and is recorded without what was typed.
 
 ## What M0 guarantees, and the test that proves each
 

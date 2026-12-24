@@ -123,6 +123,7 @@ class FollowUpIn(RangeIn):
         default_factory=lambda: dt.datetime.now(tz=BOGOTA).date() + dt.timedelta(days=30)
     )
     response: Literal["confirmed", "cancelled", "no_response", "not_yet_reminded"] | None = None
+    patient_id: uuid.UUID | None = None
     limit: int = Field(default=200, ge=1, le=500)
 
 
@@ -421,6 +422,7 @@ async def report_follow_up(
         session,
         _to_filter(scope.clinic_id, filters),
         response=filters.response,
+        patient_id=filters.patient_id,
         limit=filters.limit,
     )
     return [
