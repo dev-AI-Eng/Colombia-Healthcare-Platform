@@ -7,18 +7,21 @@ and voice replies to confirm, cancel or reschedule, and offers new times from ea
 doctor's real availability. Every model-written message is checked by an independent
 evaluator before it reaches a patient.
 
-**Status: milestones M0-M3 delivered; M4 in progress.** This repository contains the data
-model, encryption, audit logging, database provisioning, CI, the spreadsheet
-importer (M1), the scheduling engine with database-enforced conflict prevention
-and background sweeps (M2), and the conversational pipeline prototype (M3):
-LangGraph orchestration, a generator that writes only courtesy wording while
-code renders every appointment fact (ADR-02), a deterministic validator, and
-an independent model judge. The M4 code adds the WhatsApp webhook and
-dispatcher, reminders, the no-reply ladder (email; SMS has no provider adapter
-yet), voice notes and voice replies (both need a speech provider), and the
-management reports with their downloads. The pipeline can be exercised without
-any provider through `/review/conversation/turn`, `/review/conversation/reminder`
-and the dashboard's conversation simulator.
+**Status: milestones M0 to M4 delivered; the Launch milestone (M5, M11 and M12) built and
+waiting for its servers.** What is here:
+
+- **M0 to M2**: the data model, encryption, audit log, spreadsheet importer, and the
+  scheduling engine, whose double bookings are refused by the database.
+- **M3 and M4**: the conversation (a generator that writes only courtesy wording while code
+  renders every fact, a deterministic validator and an independent model as judge), the
+  WhatsApp webhook and sender, reminders, the no-reply ladder (e-mail; SMS has no provider
+  yet), voice, and the management reports.
+- **M5, security**: accounts with a second factor, roles, who did each thing, the controlled
+  export of complete data, the audit log's own download and its anchors outside the database.
+- **M11, the panel**: agenda, patients, cases, settings, users, audit and exports, used from
+  the dashboard, which is [its own repository](#the-dashboard).
+- **M12, operations**: [`deploy/`](deploy/RUNBOOK.md), with staging and production,
+  pipelines, backups, restores and alerts.
 
 ---
 
@@ -44,13 +47,18 @@ python main.py
 `main.py` is the single entry point in the root. Each step is safe to repeat:
 
 ```
-[1/6] Database localhost:5432/clinic ...     created if missing
-[2/6] Runtime role 'clinic_app' ...          created, or password aligned with .env
-[3/6] Applying migrations ...
-[4/6] Checkpoint schema ...                  LangGraph tables in the `conversation` schema
-[5/6] Seeding synthetic data ...             only into an empty database; see below
-[6/6] API on http://127.0.0.1:8000
+[1/7] Database localhost:5432/clinic ...     created if missing
+[2/7] Runtime role 'clinic_app' ...          created, or password aligned with .env
+[3/7] Applying migrations ...
+[4/7] Checkpoint schema ...                  LangGraph tables in the `conversation` schema
+[5/7] Background job schema ...              Procrastinate tables in the `jobs` schema
+[6/7] Seeding synthetic data ...             only into an empty database; see below
+[7/7] API on http://127.0.0.1:8000
 ```
+
+The first time, it also prints a link to activate the demo clinic's administrator: with the
+[dashboard](#the-dashboard) running, open it, choose a password and add the second factor to an
+authenticator app. Nothing with patients in it answers without signing in.
 
 Then open http://127.0.0.1:8000/docs.
 
@@ -63,14 +71,27 @@ Then open http://127.0.0.1:8000/docs.
 | `--reset-db` | Drop and recreate the database first. Refused unless `APP_ENV` is `local` or `ci` and `ALLOW_REAL_PATIENT_DATA=false` |
 | `--reload` | Restart the API when source files change |
 
-A `docker-compose.yml` is provided as an alternative; it runs the same `main.py`.
+Without a PostgreSQL installed, `docker compose up -d` starts one for development. The whole
+system in containers, as a server runs it, is `bash deploy/rehearse.sh`.
+
+The background work (reminders, expired holds, the monitor) is a second process:
+
+```bash
+python -m src.scheduling.jobs worker
+```
+
+### The dashboard
+
+A Next.js application in its own repository, `clinic-scheduler-web`. It is what clinics use;
+the API sends no CORS headers and on a server cannot be reached from outside, apart from the
+WhatsApp webhook.
 
 ### Synthetic data in every environment
 
 Until the compliance gate is signed (`ALLOW_REAL_PATIENT_DATA=false`), every environment
 holds synthetic data only, so every environment can be seeded:
 
-| `APP_ENV` | Seeding | Review API and `--reset-db` |
+| `APP_ENV` | Seeding | `/docs`, the plain import screens and `--reset-db` |
 |---|---|---|
 | `local`, `ci` | Automatic into an empty database | Enabled |
 | `staging`, `production` | Only with `--seed` (and the `seed` extra installed) | Disabled |
@@ -86,8 +107,8 @@ Vault Agent produce). See [`.env.example`](.env.example) for every setting.
 
 This file interface is how the secrets manager is wired in: whichever one the hosting
 provider offers delivers its secrets as files into `SECRETS_DIR`, with no vendor SDK in the
-code. The choice of provider depends on where the platform is hosted, which is not yet
-decided; nothing in the code changes when it is. Outside `local` and `ci` the application
+code: [`deploy/setup_volumes.py`](deploy/setup_volumes.py) takes them as JSON from any
+manager's command and gives each service only its own. Outside `local` and `ci` the application
 refuses to start on a missing or placeholder secret.
 
 Two database accounts are used on purpose:
@@ -98,51 +119,33 @@ Two database accounts are used on purpose:
 | Runtime | `APP_DB_USER`, `APP_DB_PASSWORD` | The API and the seeder | Read and write application tables; only read and insert on the audit log |
 
 In `staging` and `production` the application refuses to start if the encryption keys
-are shorter than 32 characters or placeholders, or if either database password is
-missing or a placeholder.
+are shorter than 32 characters or placeholders, if the runtime password is missing or a
+placeholder, or if the connection to PostgreSQL could go unencrypted. The API and the worker
+run there without the owner's password; only the migration step has it.
 
-## Reviewing the data
+## Signing in, and who may do what
 
-The review API is read-only and enabled only when `APP_ENV` is `local` or `ci` and
-`ALLOW_REAL_PATIENT_DATA=false`. Otherwise a GET to any `/review` route responds 404,
-and `/docs` and `/openapi.json` are not served.
+`POST /auth/sign-in` takes an e-mail and a password, `POST /auth/second-factor` the code of the
+authenticator app, and the answer is a session cookie. The clinic is the account's: a request
+that names another is refused, and PostgreSQL's row-level security would show it nothing anyway.
 
-It has no authentication, so while it is enabled the server refuses to bind to anything but
-the loopback interface; `docker-compose.yml` publishes the port on the host's loopback
-interface only.
-
-Every route except `GET /review/clinics` requires a `clinic_id` query parameter and returns
-only that clinic's data, which PostgreSQL enforces through row-level security. Start at
-`GET /review/clinics` to find an id; omitting it is a 422.
-
-| Endpoint | Returns |
+| Role | May |
 |---|---|
-| `GET /review/summary` | Row counts and appointments per status, for one clinic (`clinic_id`) |
-| `GET /review/clinics` | Clinics |
-| `GET /review/locations` | Locations (`clinic_id`) |
-| `GET /review/appointment-types` | Appointment types (`clinic_id`) |
-| `GET /review/doctors` | Doctors, paginated (`clinic_id`, `specialty` substring) |
-| `GET /review/doctors/{doctor_id}` | A doctor with weekly availability, exceptions and count of upcoming active appointments |
-| `GET /review/patients` | Patients, paginated (`clinic_id`; exact `phone` in E.164 or `document_number`) |
-| `GET /review/patients/{patient_id}` | A patient with consents, phone bindings and appointments |
-| `GET /review/appointments` | Appointments, paginated (`clinic_id`, `doctor_id`, `patient_id`, `status`, `date_from`, `date_to`) |
-| `GET /review/appointments/{appointment_id}` | One appointment; start and end in Bogotá time |
-| `GET /review/consents` | Consents, paginated (`clinic_id`, `patient_id`, `purpose`, `active_only`) |
-| `GET /review/phone-bindings/shared` | Phone numbers shared by several patients, identified by an opaque reference |
-| `GET /review/audit-log` | Audit entries, newest first (`patient_id`, `action`, `resource`) |
-| `GET /review/audit-log/verify` | Recomputes the keyed audit hash chain and compares it with the newest anchor; `first_broken_id` names an altered entry, `truncated_after_id` a removal of the newest entries |
-| `GET /healthz` | Process is running |
-| `GET /readyz` | Database reachable as the runtime role; reports the real-data gate |
+| `staff` | Appointments, agendas, patients, cases, follow-up |
+| `clinic_admin` | All of that, and reports, shared phones, imports, exports, the audit log, users and settings |
 
-Paginated endpoints accept `limit` (1-200, default 50) and `offset`.
+Five failed attempts lock an account for 15 minutes. Accounts are made by the clinic's
+administrator, and the first one, or one that lost access, with
+`python -m src.accounts.manage --help`. In synthetic-data mode `/docs` lists every route.
 
-Safeguards while staff authentication does not exist (it arrives in M11):
-
-- Document and phone numbers show only their last four characters; emails show only the
-  first character and the domain.
-- Every patient-data read writes an audit entry attributed to `local-reviewer`.
-- Names and identifiers are encrypted at rest, so there is no name search; lookups by
-  phone or document number are exact matches through HMAC blind indexes.
+- Document and phone numbers show only their last four characters. One patient's contact is
+  shown on request, and each time is an entry in the audit log.
+- Complete data of many patients leaves in one way: an export, asked for by an administrator
+  who gives a reason and signs in again, approved by a second one if the clinic has two and
+  wants it, encrypted until it is downloaded, once, from a link that expires.
+- Every read and write of a patient's data is recorded with who did it. `GET
+  /review/audit-log/verify` checks the whole chain, against the database's anchors and the ones
+  kept outside it; `python -m src.audit.check` does it without an account.
 
 ## What M0 guarantees, and the test that proves each
 
@@ -156,7 +159,9 @@ Safeguards while staff authentication does not exist (it arrives in M11):
 | The database schema matches the models | Hand-written migration; tables, columns, indexes, keys, CHECK and exclusion constraints compared | `tests/integration/test_migrations.py` |
 | Direct identifiers are stored as ciphertext | AES-256-GCM per column | `tests/integration/test_review_api.py`, `tests/unit/test_crypto.py` |
 | Soft-deleted patients appear in no patient query | Repository filters | `tests/integration/test_review_api.py` |
-| The review API is unavailable outside synthetic-data mode | Access dependency; OpenAPI document not served | `tests/unit/test_review_access.py`, `tests/unit/test_error_handling.py` |
+| Nothing with patients answers without a session, and `/docs` is not served outside synthetic-data mode | The session dependency on every router; OpenAPI document not served | `tests/unit/test_review_access.py`, `tests/unit/test_error_handling.py` |
+| A new route that serves patients without an audit entry fails the tests | Every route is found and called | `tests/integration/test_route_coverage.py` |
+| Complete data does not leave without a second sign-in, a reason and one use | The export service | `tests/integration/test_data_exports.py` |
 | No secrets in source control | gitleaks in CI and pre-commit | CI job `Secret scan` |
 
 ## M1: importing a clinic's spreadsheet
@@ -220,6 +225,8 @@ Three surfaces drive the same API: `/onboarding/demo` for a clean walkthrough,
 
 ```bash
 pytest -q                                   # unit and integration tests
+python -m tests.integration.test_route_coverage   # the audit coverage report, route by route
+bash deploy/rehearse.sh                     # the deployment, in Docker, from nothing
 ruff check . && ruff format --check .       # lint and formatting
 mypy src main.py                            # strict type checking
 ```
@@ -233,6 +240,8 @@ steps as `main.py`. If PostgreSQL is unreachable they are skipped and the reason
 ```
 main.py              entry point
 src/bootstrap.py     database, runtime role, migrations
+src/accounts/        users, sessions, passwords, second factor; the operator's commands
+src/exports/         the controlled export of complete data
 src/core/            settings, database, encryption, logging, pagination, time zone
 src/audit/           audit context, access log model, recording and verification
 src/registry/        clinics, locations, doctors, patients
@@ -240,33 +249,30 @@ src/identity/        phone bindings, consents
 src/scheduling/      appointment types, availability, appointments
 src/conversation/    conversation graph, templates, safety gate, checkpoint storage
 src/channels/        WhatsApp, email and speech providers; the 24-hour window
-src/workers/         outbound sending: reminders and the no-reply ladder
+src/workers/         reminders, the no-reply ladder and the monitor
 src/devdata/         synthetic data seeder
-src/api/             application factory, middleware, health, review API
+src/api/             application factory, sign-in, middleware, health, review API, webhook
 migrations/          Alembic migrations
+deploy/              servers, pipelines' commands, backups, runbook
 tests/               unit/ and integration/
 ```
 
 ## Known limitations
 
-- Staff authentication does not exist. The review API is the only data interface and is enabled
-  only in synthetic-data mode; while it is enabled the server refuses to bind anywhere but the
-  loopback interface. A request names its clinic in a `clinic_id` query parameter, which
-  authentication will replace with the signed-in user's clinic.
-- Rate limiting uses the in-process backend, so each API worker enforces its own limit. The
-  `RateLimiter` protocol in `src/core/ratelimit.py` is where a shared Redis backend plugs in,
-  which is required before running more than one worker.
+- The API is one process. The request limits, the live updates and the open imports live in its
+  memory; `src/core/ratelimit.py` is where a shared backend would plug in first.
 - Patient data must not be stored in a conversation channel whose value is a bare string, number
   or boolean: LangGraph writes those into the `checkpoints` row without consulting the encrypting
   serializer. Structured values are encrypted.
 - The checkpoint retention sweep runs in the background worker (`python -m src.scheduling.jobs
   worker`, every five minutes) with the other sweeps; it does not run unless the worker does.
-- The audit chain is keyed and anchored, but an anchor bounds the loss only up to the last anchor
-  taken; the API anchors on startup and shutdown only, so entries written since then are not yet
-  witnessed. Scheduled anchoring is not built yet; it belongs with M5's audit hardening.
+- The audit chain is anchored every hour, so up to an hour of the newest entries is not yet
+  witnessed. What makes a rewritten chain visible is the copy of the anchors in a bucket with a
+  retention lock, which the server's operator has to provide (`deploy/RUNBOOK.md`).
+- SMS has no provider, so its switch in a clinic's settings changes nothing yet.
 - The document type list follows MinSalud's Documento Técnico 1 under Resolución 948 de 2026.
   That table now lives outside the resolution and can change without a new norm, so it needs
-  re-checking before real clinic files are imported in M1.
+  re-checking before real clinic files are imported.
 
 ## License
 

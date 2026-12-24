@@ -1707,7 +1707,7 @@ async def test_the_importer_may_still_transcribe_a_past_appointment(
     """The past-booking refusal must not break the import.
 
     An import records appointments the clinic already held, which are all in
-    the past by definition. `override_reason` is how that intent is stated, and
+    the past by definition. `transcribed` is how that intent is stated, and
     the refusal does not apply to it -- the same reasoning that lets an import
     book outside today's configured hours.
     """
@@ -1725,6 +1725,6 @@ async def test_the_importer_may_still_transcribe_a_past_appointment(
         start=past,
         end=past + dt.timedelta(minutes=20),
         now=past + dt.timedelta(days=30),
-        override_reason="imported from the clinic's own records",
+        transcribed=True,
     )
     assert result.appointment is not None, result.outcome

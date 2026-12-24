@@ -8,6 +8,7 @@ real patient data is enabled.
 from __future__ import annotations
 
 import random
+from datetime import date
 
 import phonenumbers
 import pytest
@@ -15,7 +16,7 @@ import pytest
 from main import seeding_decision
 from src.core.config import Settings
 from src.devdata import seed
-from src.devdata.seed import _colombian_mobile
+from src.devdata.seed import _colombian_mobile, _next_working_day
 
 STRONG = "s" * 40
 
@@ -30,6 +31,7 @@ def _settings(app_env: str, *, allow_real: bool = False) -> Settings:
         audit_chain_key=STRONG + "a",
         postgres_password="owner-secret",
         app_db_password="runtime-secret",
+        postgres_sslmode="verify-full",
     )
 
 
@@ -103,3 +105,15 @@ def test_every_seeded_phone_number_is_a_real_colombian_mobile() -> None:
         if not phonenumbers.is_valid_number(phonenumbers.parse(number, "CO"))
     ]
     assert not invalid, f"{len(invalid)} of 5000 seeded numbers are not valid: {invalid[:5]}"
+
+
+@pytest.mark.parametrize(
+    ("seeded", "first"),
+    [
+        (date(2026, 12, 24), date(2026, 12, 28)),  # Christmas, then a weekend
+        (date(2026, 12, 31), date(2027, 1, 4)),
+        (date(2026, 12, 28), date(2026, 12, 29)),
+    ],
+)
+def test_the_sample_appointments_are_on_a_working_day(seeded: date, first: date) -> None:
+    assert _next_working_day(seeded) == first

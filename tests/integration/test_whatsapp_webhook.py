@@ -211,6 +211,14 @@ async def test_a_confirmation_by_whatsapp_confirms_replies_and_records_the_chann
     state, events = await _status_and_events(session, graph, row.id)
     assert state is AppointmentStatus.CONFIRMED
     assert ("confirmed", "patient", "whatsapp") in events
+    entries = await session.scalars(
+        select(AccessLogEntry).where(
+            AccessLogEntry.action == AccessAction.UPDATE, AccessLogEntry.resource == "appointments"
+        )
+    )
+    assert {(e.patient_id, e.actor_kind, e.clinic_id) for e in entries} == {
+        (graph.patient_id, "agent", graph.clinic_id)
+    }
 
 
 async def test_a_redelivered_message_is_handled_once(

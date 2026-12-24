@@ -22,6 +22,7 @@ audited as disclosures, attributed to the patient the turn resolved.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import hmac
 import json
@@ -36,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import SettingsDep
 from src.api.review.conversation import CHANGES_THE_DIARY
 from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
-from src.audit.context import AccessAction
+from src.audit.context import AccessAction, ActorKind, audit_context, get_context
 from src.audit.service import Access, record_access
 from src.channels import dispatch, inbox, speech
 from src.channels.choices import text_for
@@ -48,6 +49,7 @@ from src.core.config import Settings
 from src.core.crypto import blind_index
 from src.core.db import get_sessionmaker
 from src.core.logging import get_logger
+from src.core.ops import Signal, signal, signal_apart
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.registry.models import Clinic
 from src.scheduling.events import CHANNEL_WHATSAPP
@@ -188,6 +190,27 @@ async def _handle(
     engines: Speech,
 ) -> Handled | None:
     """Claim and run one message. Returns what to send, or None for a duplicate."""
+    # What follows is the agent acting on a patient's message, not a web request.
+    as_the_agent = dataclasses.replace(
+        get_context(),
+        actor_kind=ActorKind.AGENT,
+        actor_id="whatsapp_agent",
+        clinic_id=clinic_id,
+        purpose="patient_conversation",
+        channel=CHANNEL_WHATSAPP,
+    )
+    with audit_context(as_the_agent):
+        return await _run(inbound, clinic_id, settings, now, provider, engines)
+
+
+async def _run(
+    inbound: Inbound,
+    clinic_id: uuid.UUID,
+    settings: Settings,
+    now: dt.datetime,
+    provider: Provider | None,
+    engines: Speech,
+) -> Handled | None:
     async with get_sessionmaker()() as session:
         try:
             await apply_clinic_scope(session, ClinicScope(clinic_id=clinic_id))
@@ -200,6 +223,12 @@ async def _handle(
                 if spoke
                 else (text_for(inbound), False)
             )
+            if spoke and engines.transcriber is not None:
+                # Every note not acted on is uncertain, whatever the reason: a provider that is
+                # down leaves the patient writing again just as a bad recording does. With no
+                # engine there is nothing to watch. In this message's transaction, because a note
+                # whose handling rolls back is counted as an error in `receive` instead.
+                await signal(session, Signal.VOICE_UNDERSTOOD if text else Signal.VOICE_UNCERTAIN)
             final = await runner.run(
                 session,
                 settings,
@@ -277,6 +306,9 @@ async def receive(request: Request, settings: SettingsDep) -> dict[str, str]:
             # Answered 200 anyway: the transaction rolled back, including the claim, but
             # a retry storm helps nobody. The error is logged with the clinic, no patient data.
             log.exception("whatsapp.handling_failed", clinic_id=str(clinic_id))
+            # Counted here, in a transaction of its own: the message's is gone, and the API's
+            # 500 handler never sees a request that is answered 200.
+            await signal_apart(Signal.UNHANDLED_ERROR)
             continue
         if handled is None:
             log.info("whatsapp.duplicate", clinic_id=str(clinic_id))
@@ -289,7 +321,7 @@ async def receive(request: Request, settings: SettingsDep) -> dict[str, str]:
         if handled.reply is None or provider is None:
             continue
         try:
-            await asyncio.to_thread(
+            await dispatch.deliver(
                 dispatch.send_text,
                 provider,
                 to=message.sender_phone,
@@ -298,7 +330,7 @@ async def receive(request: Request, settings: SettingsDep) -> dict[str, str]:
                 now=now,
             )
             if handled.voice_reply:
-                await asyncio.to_thread(
+                await dispatch.deliver(
                     dispatch.send_audio,
                     provider,
                     to=message.sender_phone,

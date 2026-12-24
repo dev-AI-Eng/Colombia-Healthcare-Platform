@@ -7,13 +7,17 @@ import asyncio
 from datetime import time, timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from src.accounts.models import User
+from src.accounts.service import _for_update
+from src.api.review.clinic_settings import _clinic
 from src.core.config import Settings
 from src.core.tenancy import ClinicScope, apply_clinic_scope
+from src.registry.repository import lock_patient
 from src.scheduling.models import AppointmentStatus, AvailabilityRule
 from tests.integration.factories import appointment, at, create_graph
 
@@ -168,3 +172,36 @@ async def test_raw_sql_insert_cannot_double_book(session: AsyncSession) -> None:
         await session.execute(
             insert, {**params, "start": overlap, "end": overlap + timedelta(minutes=20)}
         )
+
+
+async def test_changing_an_account_a_clinic_or_a_patient_does_not_stop_what_names_them(
+    session: AsyncSession, settings: Settings
+) -> None:
+    """Found in the browser: an appointment booked while the same person asked for an export was
+    a 500. The export held the person's row and waited for the audit log; the booking held the
+    audit log and waited for the row, only to write who had booked."""
+    graph = await create_graph(session)
+    await session.commit()
+    clinic, user, patient = graph.clinic_id, graph.admin.id, graph.patient_id
+    engine = create_async_engine(settings.app_database_url, poolclass=NullPool)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with maker() as changing, changing.begin():
+            await apply_clinic_scope(changing, ClinicScope(clinic_id=clinic))
+            await changing.scalar(_for_update(select(User).where(User.id == user)))
+            await _clinic(changing, clinic, lock=True)
+            await lock_patient(changing, clinic_id=clinic, patient_id=patient)
+            for table, row in (("users", user), ("clinics", clinic), ("patients", patient)):
+                for wanted, refused in (("KEY SHARE", False), ("NO KEY UPDATE", True)):
+                    async with maker() as other, other.begin():
+                        await apply_clinic_scope(other, ClinicScope(clinic_id=clinic))
+                        found = await other.scalar(
+                            text(
+                                f"SELECT id FROM app.{table} WHERE id = :id "  # noqa: S608
+                                f"FOR {wanted} SKIP LOCKED"
+                            ),
+                            {"id": row},
+                        )
+                        assert (found is None) is refused, (table, wanted)
+    finally:
+        await engine.dispose()

@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Final
 
 
 class ActorKind(StrEnum):
@@ -31,7 +32,22 @@ class AccessAction(StrEnum):
     CREATE = "create"
     UPDATE = "update"
     DELETE = "delete"
-    DISCLOSE = "disclose"  # sent to a third-party processor, such as a model provider
+    #: Uncovered: sent to a third-party processor, or shown in full to a person (ADR-13).
+    DISCLOSE = "disclose"
+    SIGN_IN = "sign_in"
+    SIGN_OUT = "sign_out"
+    # The unmasked export has an action per step, so the log can be asked who took a file
+    # out and not only who opened a screen (ADR-13).
+    EXPORT_REQUEST = "export_request"
+    EXPORT_APPROVE = "export_approve"
+    EXPORT_REJECT = "export_reject"
+    EXPORT_GENERATE = "export_generate"
+    EXPORT_DOWNLOAD = "export_download"
+
+
+#: The outcome of an attempt that was refused. An entry with no outcome was carried out:
+#: it commits together with the work it describes, so it cannot exist without it.
+DENIED: Final = "denied"
 
 
 @dataclass(frozen=True, slots=True)

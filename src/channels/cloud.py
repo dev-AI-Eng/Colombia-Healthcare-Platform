@@ -16,7 +16,8 @@ from src.channels.provider import Outbound, OutboundKind
 
 #: The clinic setting that names the Meta number belonging to it: how a webhook finds the
 #: clinic, and which number the worker sends that clinic's reminders from. A clinic's own
-#: number becomes a self-service step in M13; until then it is set on the clinic's record.
+#: number becomes a self-service step in M13; until then the operator sets it with
+#: `python -m src.accounts.manage connect-whatsapp`.
 NUMBER_SETTING = "whatsapp_phone_number_id"
 
 

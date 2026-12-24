@@ -22,7 +22,6 @@ read from records (rule 4).
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import uuid
 from dataclasses import dataclass
@@ -178,7 +177,7 @@ async def dispatch_due(
             continue
 
         try:
-            await asyncio.to_thread(
+            await dispatch.deliver(
                 dispatch.send_template,
                 provider,
                 to=patient.phone_e164,

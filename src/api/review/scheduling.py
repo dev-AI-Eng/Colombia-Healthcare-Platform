@@ -14,15 +14,8 @@ still refused by the database, holds still expire on their own, and audit
 entries are still written by the repositories. A second caller of the same
 engine function gets the same guarantees without re-implementing them here.
 
-WHY THEY LIVE UNDER /review
----------------------------
-Because that is where the access gate already is. `require_synthetic_review`
-mounts this router only while synthetic-data mode is on, and `app.py` requires
-a loopback Host for the whole surface. Authentication and the clinic-staff role
-arrive in M5; until then an authenticated staff API does not exist to attach
-these to, and mounting them outside the gate would make them the one
-unauthenticated write path into patient data. The M11 staff API replaces this
-prefix wholesale, per `review/__init__.py`.
+Every caller is a signed-in member of the clinic's staff (`review/__init__.py`), and what they
+change is recorded with their account.
 
 STATUS CODES
 ------------
@@ -43,8 +36,8 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
-from src.api.dependencies import ClinicScopeDep, PageDep, SessionDep, require_found
-from src.api.review.live import TOPIC_APPOINTMENTS, TOPIC_ESCALATIONS, notify
+from src.api.dependencies import ClinicScopeDep, Day, SessionDep, require_found
+from src.api.review.live import TOPIC_APPOINTMENTS, notify
 from src.api.review.patient_auth import CallerPatientDep, require_owns
 from src.api.review.scheduling_schemas import (
     BookIn,
@@ -52,17 +45,17 @@ from src.api.review.scheduling_schemas import (
     HoldIn,
     RescheduleIn,
 )
-from src.api.review.schemas import AppointmentOut, EscalationOut, Page, SlotOut, to_page
+from src.api.review.schemas import AppointmentOut, SlotOut
 from src.core.timezones import BOGOTA
 from src.scheduling import booking, offers, repository
 from src.scheduling.availability import MAX_HORIZON_DAYS
 from src.scheduling.booking import BookingResult, Outcome
+from src.scheduling.events import ACTOR_STAFF, CHANNEL_STAFF_WEB
 from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
     AppointmentType,
     CancelledBy,
-    EscalationStatus,
 )
 
 router = APIRouter()
@@ -75,7 +68,9 @@ TAKEN_DETAIL = "Ese horario ya está ocupado. Elija otro."
 #: A hold that has already lapsed cannot be confirmed: its slot is free again
 #: and may belong to another patient by now.
 EXPIRED_DETAIL = "La reserva ya venció. Vuelva a buscar un horario."
-NOT_A_HOLD_DETAIL = "Esa cita no es una reserva pendiente de confirmar."
+#: Confirmed already, cancelled, moved, or over.
+NOTHING_TO_CONFIRM_DETAIL = "Esa cita no está pendiente de confirmar."
+STAFF_ONLY_DETAIL = "Eso solo lo puede hacer el personal de la clínica."
 
 
 def _now() -> dt.datetime:
@@ -235,6 +230,7 @@ async def book_appointment(
             appointment_type_id=body.appointment_type_id,
             start=body.start,
             end=end,
+            override_reason=body.override_reason,
             idempotency_key=body.idempotency_key,
         )
     )
@@ -289,8 +285,8 @@ async def hold_slot(session: SessionDep, scope: ClinicScopeDep, body: HoldIn) ->
 @router.post(
     "/appointments/{appointment_id}/confirm",
     response_model=AppointmentOut,
-    summary="Turn a live hold into a booking",
-    responses={409: {"description": "The hold had already expired."}},
+    summary="Turn a live hold into a booking, or record that the patient will come",
+    responses={409: {"description": "The hold had expired, or there is nothing to confirm."}},
 )
 async def confirm(
     session: SessionDep,
@@ -298,10 +294,16 @@ async def confirm(
     appointment_id: uuid.UUID,
     caller_patient_id: CallerPatientDep = None,
 ) -> AppointmentOut:
-    """Promote a hold to `scheduled`, if it is still live.
+    """What this does depends on what is being confirmed.
 
-    An expired hold answers 409 rather than being revived: its slot was free in
-    the meantime and may already belong to somebody else.
+    A **hold** becomes a booking if it is still live. An expired one answers 409
+    rather than being revived: its slot was free in the meantime and may already
+    belong to somebody else. A date held to move another appointment takes that
+    one's place, so the patient ends with one appointment and not two; this is
+    how staff finish a change the patient left halfway.
+
+    A **scheduled** appointment becomes `confirmed`: the patient told reception
+    they will come. Staff only, because the patient says so in the conversation.
 
     Guarded like cancel and reschedule: a patient may confirm only a hold made
     for them. Confirming somebody else's hold would commit a stranger to an
@@ -316,25 +318,39 @@ async def confirm(
 
     # Looked up first, because the engine answers `TAKEN` for a missing row, a
     # row that is not a hold and an expired hold alike, and each deserves its
-    # own answer: an unknown id is a 404, a booking that is already scheduled
+    # own answer: an unknown id is a 404, a booking that is already confirmed
     # or cancelled is not "expired", and only a real expiry says so.
     current = require_found(
         await session.scalar(
-            select(Appointment.status).where(
-                Appointment.clinic_id == scope.clinic_id, Appointment.id == appointment_id
-            )
+            select(Appointment)
+            .where(Appointment.clinic_id == scope.clinic_id, Appointment.id == appointment_id)
+            .with_for_update()
         ),
         "appointment",
     )
-    if current is not AppointmentStatus.HOLD:
-        raise HTTPException(status.HTTP_409_CONFLICT, NOT_A_HOLD_DETAIL)
+    if current.status is AppointmentStatus.SCHEDULED:
+        if caller_patient_id is not None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, STAFF_ONLY_DETAIL)
+        await booking.confirm_attendance(
+            session, appointment=current, actor=ACTOR_STAFF, channel=CHANNEL_STAFF_WEB
+        )
+        return await _render(session, clinic_id=scope.clinic_id, appointment_id=appointment_id)
+    if current.status is not AppointmentStatus.HOLD:
+        raise HTTPException(status.HTTP_409_CONFLICT, NOTHING_TO_CONFIRM_DETAIL)
 
-    result = await booking.confirm_hold(
-        session,
-        clinic_id=scope.clinic_id,
-        appointment_id=appointment_id,
-        now=_now(),
-    )
+    if current.rescheduled_from_appointment_id is not None:
+        result = await booking.move_into_hold(
+            session,
+            clinic_id=scope.clinic_id,
+            hold_id=appointment_id,
+            now=_now(),
+            actor=ACTOR_STAFF,
+            channel=CHANNEL_STAFF_WEB,
+        )
+    else:
+        result = await booking.confirm_hold(
+            session, clinic_id=scope.clinic_id, appointment_id=appointment_id, now=_now()
+        )
     if result.outcome is Outcome.TAKEN:
         raise HTTPException(status.HTTP_409_CONFLICT, EXPIRED_DETAIL)
     require_found(result.appointment, "hold")
@@ -360,7 +376,7 @@ async def cancel_appointment(
 
     A caller presenting `X-Patient-Phone` may cancel only their own
     appointment; see `patient_auth`. Omitting the header is the staff path,
-    which stays as it was until M5 adds staff authentication.
+    which is what a signed-in member of staff sends.
     """
     await require_owns(
         session,
@@ -412,6 +428,9 @@ async def reschedule_appointment(
     the engine does the cancel and the insert in one transaction, so a refused
     insert rolls the cancel back with it. A patient never loses their existing
     appointment to a failed move.
+
+    Another doctor, another site and a time outside the hours are for staff to
+    decide, so a patient asking for any of them is refused.
     """
     await require_owns(
         session,
@@ -419,6 +438,10 @@ async def reschedule_appointment(
         appointment_id=appointment_id,
         caller_patient_id=caller_patient_id,
     )
+    if caller_patient_id is not None and (
+        body.doctor_id or body.location_id or body.override_reason
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, STAFF_ONLY_DETAIL)
 
     # `_span`, not `duration_minutes or 0`: that arithmetic is the defect
     # `_span` was written to replace, and this was the one caller still
@@ -451,6 +474,9 @@ async def reschedule_appointment(
             appointment_id=appointment_id,
             start=body.start,
             end=end,
+            doctor_id=body.doctor_id,
+            location_id=body.location_id,
+            override_reason=body.override_reason,
             idempotency_key=body.idempotency_key,
         )
     )
@@ -470,8 +496,8 @@ async def find_available_slots(
     scope: ClinicScopeDep,
     doctor_id: uuid.UUID,
     appointment_type_id: uuid.UUID,
-    start_date: dt.date,
-    end_date: dt.date,
+    start_date: Day,
+    end_date: Day,
     earliest: Annotated[
         dt.time | None, Query(description="Earliest hour the patient can attend.")
     ] = None,
@@ -533,56 +559,3 @@ async def find_available_slots(
             "No existe ese tipo de cita en esta clínica.",
         ) from None
     return [SlotOut.build(slot) for slot in slots]
-
-
-@router.get(
-    "/escalations",
-    response_model=Page[EscalationOut],
-    summary="The queue of things a human has to deal with",
-)
-async def list_escalations(
-    session: SessionDep,
-    scope: ClinicScopeDep,
-    page: PageDep,
-    status_filter: Annotated[
-        EscalationStatus | None,
-        Query(alias="status", description="Only open ones, or only resolved ones."),
-    ] = None,
-) -> Page[EscalationOut]:
-    """Open escalations first, newest first within each status.
-
-    This is what makes M2's fallback criterion visible: when no slot satisfies a
-    patient, the request lands here rather than in a silent dead end. The
-    attendance sweep writes here too.
-    """
-    result = await repository.list_escalations(
-        session, clinic_id=scope.clinic_id, page=page, status=status_filter
-    )
-    return to_page(result, [EscalationOut.build(view) for view in result.items])
-
-
-@router.post(
-    "/escalations/{escalation_id}/resolve",
-    response_model=EscalationOut,
-    summary="Mark one escalation dealt with",
-)
-async def resolve_escalation(
-    session: SessionDep, scope: ClinicScopeDep, escalation_id: uuid.UUID
-) -> EscalationOut:
-    """Close it, recording when.
-
-    The row is never deleted, so nothing leaves the queue without a record.
-    Resolving one that is already resolved answers 404 rather than moving the
-    timestamp: the first person dealt with it, and that is the time that matters.
-    """
-    view = require_found(
-        await repository.resolve_escalation(
-            session,
-            clinic_id=scope.clinic_id,
-            escalation_id=escalation_id,
-            now=_now(),
-        ),
-        "open escalation",
-    )
-    notify(scope.clinic_id, TOPIC_ESCALATIONS)
-    return EscalationOut.build(view)

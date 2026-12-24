@@ -20,6 +20,7 @@ import datetime as dt
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.review.reporting import _REFUSAL_DETAIL, _REFUSAL_STATUS
 from src.audit.context import AuditContext
 from src.core.timezones import BOGOTA
 from src.scheduling import attendance, booking, reporting
@@ -138,20 +139,33 @@ async def test_a_cancelled_appointment_cannot_be_checked_in(
     assert result.refusal is Refusal.NOT_ACTIVE
 
 
-async def test_marking_a_no_show_records_it(session: AsyncSession) -> None:
+@pytest.mark.parametrize(
+    ("step", "becomes"),
+    [
+        (Step.NO_SHOW, AppointmentStatus.NO_SHOW),
+        (Step.ATTENDED, AppointmentStatus.COMPLETED),
+    ],
+)
+async def test_whether_the_patient_came_is_recorded_once_the_time_has_come(
+    session: AsyncSession, step: Step, becomes: AppointmentStatus
+) -> None:
+    """Without times: nobody pressed the buttons, and the moment somebody answers the question
+    is not when the consultation started."""
     graph = await create_graph(session)
     row = await _booked(session, graph, 3)
 
-    result = await attendance.record(
-        session,
-        clinic_id=graph.clinic_id,
-        appointment_id=row.id,
-        step=Step.NO_SHOW,
-        now=dt.datetime.now(tz=dt.UTC),
-    )
-    assert result.ok
+    async def record(now: dt.datetime) -> attendance.Result:
+        return await attendance.record(
+            session, clinic_id=graph.clinic_id, appointment_id=row.id, step=step, now=now
+        )
+
+    early = await record(row.during.lower - dt.timedelta(minutes=1))
+    assert (early.ok, early.refusal) == (False, Refusal.TOO_EARLY)
+    assert (await record(row.during.lower + dt.timedelta(hours=20))).ok
+
     await session.refresh(row)
-    assert row.status is AppointmentStatus.NO_SHOW
+    assert row.status is becomes
+    assert (row.checked_in_at, row.started_at, row.ended_at) == (None, None, None)
 
 
 # ------------------------------------------------------------ the funnel
@@ -336,6 +350,7 @@ def test_every_step_is_fully_declared() -> None:
     ):
         missing = [step.value for step in Step if step not in table]
         assert not missing, f"{name} is missing {missing}"
+    assert set(_REFUSAL_STATUS) == set(_REFUSAL_DETAIL) == set(Refusal)
 
 
 # ------------------------------------------- specialty, drill-down, doctors, ROI

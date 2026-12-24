@@ -32,6 +32,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from src.api.dependencies import ClinicScopeDep, SessionDep
 from src.api.onboarding.routes import SKIP_SHEET
+from src.core.timezones import BOGOTA
 from src.onboarding import repository, service
 from src.onboarding.canonical import FIELDS_BY_ENTITY, Entity
 
@@ -490,7 +491,7 @@ async def test_console() -> HTMLResponse:
     the page is opened from `file://` -- there is no CORS middleware, which is
     correct for a surface that answers only to loopback.
 
-    It lives under the same synthetic-data gate as the rest of the review API:
+    Served in synthetic-data mode only, to a signed-in administrator:
     outside that mode this router is not mounted at all, so the page cannot
     exist anywhere a real patient could be reached.
     """
@@ -513,8 +514,8 @@ async def demo() -> HTMLResponse:
     """Serve `docs/m1_demo.html`, same-origin for the same reason as the console.
 
     It drives exactly the routes above -- upload, structure, validate, commit --
-    and adds nothing of its own, so what it shows is what the API did. It sits
-    under the same synthetic-data gate as the rest of this router.
+    and adds nothing of its own, so what it shows is what the API did. Synthetic
+    data only, like every page of this router.
     """
     if _DEMO is None:
         raise HTTPException(
@@ -529,51 +530,11 @@ async def demo() -> HTMLResponse:
     "/start",
     response_class=HTMLResponse,
     include_in_schema=False,
-    summary="Pick a clinic, then import into it",
+    summary="Import into the clinic of the signed-in account",
 )
-async def start_screen(db: SessionDep) -> HTMLResponse:
-    """The only page that needs no clinic, because it is where one is chosen.
-
-    Every other route requires `clinic_id`, because row-level security compares
-    it against the transaction and without it nothing is visible. That is the
-    right default and is not relaxed here: this page just saves pasting a UUID
-    into the address bar for each file being tested.
-    """
-    from src.registry.repository import list_clinics
-
-    clinics = await list_clinics(db)
-    if not clinics:
-        return HTMLResponse(f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>No clinics yet</title>
-<style>{_STYLE}</style></head><body><main>
-  <h1>No clinics yet</h1>
-  <div class="card bad">This database has no clinics, so there is nothing to
-    import into. Run <code>python main.py</code> once to provision and seed it.</div>
-</main></body></html>""")
-
-    rows = "".join(
-        f"<tr><td><strong>{_escape(c.name)}</strong></td>"
-        f'<td class="note"><code>{c.id}</code></td>'
-        f'<td><a href="/onboarding/?clinic_id={c.id}">import a file</a></td></tr>'
-        for c in clinics
-    )
-    return HTMLResponse(f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Import a spreadsheet</title><style>{_STYLE}</style></head>
-<body><main>
-  <h1>Import a spreadsheet</h1>
-  <p class="sub">Pick the clinic to import into. Synthetic data only.</p>
-  <table>
-    <tr><th>Clinic</th><th>Id</th><th></th></tr>
-    {rows}
-  </table>
-  <p class="note" style="margin-top:20px">
-    Every other screen needs the clinic in its address, because the database
-    hides rows belonging to a clinic the request did not name. This page exists
-    so you do not have to type it.
-  </p>
-</main></body></html>""")
+async def start_screen() -> RedirectResponse:
+    """The address the documentation gives. The clinic to import into is the account's."""
+    return RedirectResponse("/onboarding/")
 
 
 @router.get(
@@ -595,7 +556,7 @@ async def upload_screen(db: SessionDep, scope: ClinicScopeDep, request: Request)
     rows = "".join(
         f"<tr><td><code>{_escape(session.filename)}</code></td>"
         f"<td>{_escape(session.status)}</td>"
-        f'<td class="note">{_escape(session.started_at.strftime("%Y-%m-%d %H:%M"))}</td>'
+        f'<td class="note">{session.started_at.astimezone(BOGOTA):%Y-%m-%d %H:%M}</td>'
         f'<td><a href="/onboarding/uploads/{session.id}/review{query}">open</a></td></tr>'
         for session in recent
     )

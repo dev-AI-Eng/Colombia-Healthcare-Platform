@@ -9,18 +9,21 @@ Steps, in order. Every step is safe to repeat.
   3. Apply database migrations.
   4. Create the LangGraph checkpoint schema.
   5. Create the background job (Procrastinate) schema.
-  5. Seed synthetic data if the database has no clinic and real patient data is
+  6. Seed synthetic data if the database has no clinic and real patient data is
      disabled. Automatic in local and ci; staging and production need --seed, so
      an empty production database is never filled with fake records unasked.
-  6. Start the API.
+     On a developer's machine, print the activation link of the demo clinic's
+     administrator until somebody has used it.
+  7. Start the API.
 
 Options:
   --host HOST     bind address (default 127.0.0.1)
   --port PORT     port (default 8000)
-  --skip-seed     skip step 5
-  --seed          run step 5 in staging or production (still refused once real
+  --skip-seed     skip step 6
+  --seed          run step 6 in staging or production (still refused once real
                   patient data is enabled); needs the `seed` extra installed
-  --no-serve      stop after step 5; used by CI
+  --no-serve      stop after step 6; used by CI and by a deployment, where the
+                  API is a separate process without the owner's password
   --reset-db      drop and recreate the database first; synthetic-data mode only
   --reload        restart the API when source files change
 
@@ -33,12 +36,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from datetime import UTC, datetime
 
 from src import bootstrap
+from src.accounts import manage
 from src.api.server import serve
+from src.audit.context import ActorKind, AuditContext, audit_context
 from src.conversation.checkpointer import ensure_checkpoint_schema
 from src.core.config import Settings, get_settings
-from src.core.db import configure_event_loop_policy
+from src.core.db import configure_event_loop_policy, dispose_engine, get_sessionmaker
 from src.scheduling.jobs import ensure_jobs_schema
 
 
@@ -63,6 +69,18 @@ def seeding_decision(settings: Settings, *, skip_seed: bool, seed: bool) -> str 
     if not settings.synthetic_data_mode and not seed:
         return f"APP_ENV={settings.app_env}; pass --seed to seed synthetic data here"
     return None
+
+
+async def _first_link() -> str | None:
+    context = AuditContext(
+        actor_kind=ActorKind.SYSTEM, actor_id="operator", purpose="account_administration"
+    )
+    try:
+        with audit_context(context):
+            async with get_sessionmaker()() as session, session.begin():
+                return await manage.first_link(session, datetime.now(UTC))
+    finally:
+        await dispose_engine()
 
 
 def main() -> None:
@@ -118,6 +136,10 @@ def main() -> None:
                 f"      {report.doctors} doctors, {report.patients} patients, "
                 f"{report.appointments} appointments."
             )
+
+    if settings.synthetic_data_mode and (link := asyncio.run(_first_link())):
+        print("\n      Nobody can sign in yet. Open this link to finish the demo administrator's")
+        print(f"      account (password and authenticator app); it works once:\n      {link}\n")
 
     if args.no_serve:
         print("[7/7] Not serving (--no-serve).")

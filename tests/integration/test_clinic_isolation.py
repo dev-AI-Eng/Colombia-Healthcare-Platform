@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import uuid
 
+import psycopg
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,38 +21,31 @@ from src.registry.models import Doctor, Patient
 from src.scheduling.models import Appointment
 from tests.integration.factories import add_patient_records, create_graph
 
-# Every table a clinic policy must cover. `clinics` is covered separately: it is
-# readable by all, since a request must list clinics before it can scope to one.
-SCOPED_TABLES = (
-    "appointment_types",
-    "appointments",
-    "availability_exceptions",
-    "availability_rules",
-    "consents",
-    "doctors",
-    "locations",
-    "patients",
-    "phone_bindings",
-)
-
 
 async def _count(session: AsyncSession, model: type) -> int:
     return int(await session.scalar(select(func.count()).select_from(model)) or 0)
 
 
-@pytest.mark.parametrize("table", SCOPED_TABLES)
-async def test_every_clinic_table_has_row_level_security(session: AsyncSession, table: str) -> None:
-    enabled = await session.scalar(
-        text("SELECT relrowsecurity FROM pg_class WHERE oid = ('app.' || :table)::regclass"),
-        {"table": table},
-    )
-    assert enabled, f"app.{table} does not have row-level security enabled"
+async def test_every_table_with_a_clinic_has_a_policy(owner_connection: psycopg.Connection) -> None:
+    """The list comes from the database, so a table added without a policy fails here.
 
-    policies = await session.scalar(
-        text("SELECT count(*) FROM pg_policies WHERE schemaname = 'app' AND tablename = :table"),
-        {"table": table},
-    )
-    assert policies, f"app.{table} has no policy"
+    `clinics` has no `clinic_id` and is readable by all: a session has to be matched to a
+    clinic before there is one to scope to. The audit log keeps the clinic of each entry and
+    no policy: verifying the chain reads every row, and only an administrator's own clinic is
+    ever listed (`test_audit_service.py`, `test_accounts.py`).
+    """
+    unprotected = owner_connection.execute(
+        """
+        SELECT c.table_schema || '.' || c.table_name
+        FROM information_schema.columns c
+        JOIN pg_class t ON t.oid = (c.table_schema || '.' || c.table_name)::regclass
+        WHERE c.column_name = 'clinic_id' AND t.relkind = 'r'
+          AND (NOT t.relrowsecurity OR NOT EXISTS (
+            SELECT 1 FROM pg_policies p
+            WHERE p.schemaname = c.table_schema AND p.tablename = c.table_name))
+        """
+    ).fetchall()
+    assert unprotected == [("audit.access_log",)]
 
 
 async def test_without_a_scope_nothing_is_visible(session: AsyncSession) -> None:

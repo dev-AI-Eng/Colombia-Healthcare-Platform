@@ -20,8 +20,9 @@ table, and `booking.py` calls it rather than reimplementing it.
 
 **Actor is coarse on purpose.** `patient`, `staff` or `system`. A patient
 cancelling and a receptionist cancelling are different facts about a clinic,
-and a funnel that merges them hides the thing a manager is looking for. It is
-not a user id: M5 brings accounts, and until then there is no id to record.
+and a funnel that merges them hides the thing a manager is looking for. Which
+member of staff is `actor_user_id`, taken from the request's audit context, so
+no caller has to pass it and none can pass somebody else's.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.audit.context import ActorKind, get_context
 from src.scheduling.models import (
     Appointment,
     AppointmentEvent,
@@ -68,6 +70,17 @@ VALID_CHANNELS: Final[frozenset[str]] = frozenset(
         CHANNEL_SYSTEM,
     }
 )
+
+
+def _staff_account() -> uuid.UUID | None:
+    """The account the current request is signed in as, if a person is behind it."""
+    context = get_context()
+    if context.actor_kind is not ActorKind.STAFF or context.actor_id is None:
+        return None
+    try:
+        return uuid.UUID(context.actor_id)
+    except ValueError:
+        return None
 
 
 def _check_channel(channel: str) -> None:
@@ -112,6 +125,7 @@ async def record_event(
         location_id=appointment.location_id,
         kind=kind,
         actor=actor,
+        actor_user_id=_staff_account() if actor == ACTOR_STAFF else None,
         channel=channel,
         reason=reason,
         cancelled_by=cancelled_by,

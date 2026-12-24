@@ -20,10 +20,12 @@ review needs is a larger risk than asking for it twice.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import shutil
 import tempfile
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 
@@ -66,6 +68,17 @@ _PARSED: dict[uuid.UUID, ReadResult] = {}
 #: answered and the file re-read with that answer applied: the answer changes how
 #: the bytes are interpreted, so it cannot be applied to an already-parsed table.
 _SOURCE: dict[uuid.UUID, Path] = {}
+
+#: How long an uploaded file waits for its reviewer. After that the next request answers 410
+#: and asks for the file again: a clinic's patients do not stay here because somebody left.
+HOLD_UPLOAD = timedelta(hours=12)
+
+
+def _forget(session_id: uuid.UUID) -> None:
+    """Drop an uploaded file from memory and disk. What was validated stays in the database."""
+    _PARSED.pop(session_id, None)
+    if source := _SOURCE.pop(session_id, None):
+        shutil.rmtree(source.parent, ignore_errors=True)
 
 
 async def _load(
@@ -285,6 +298,7 @@ async def upload(
         record.total_rows = sum(r.total_rows for r in reports)
         await db.flush()
         _PARSED[record.id] = result
+        asyncio.get_running_loop().call_later(HOLD_UPLOAD.total_seconds(), _forget, record.id)
         if any(sheet.questions for sheet in result.sheets):
             _SOURCE[record.id] = target
             keep_upload = True

@@ -11,14 +11,20 @@ Two refusals, both raised rather than worked around:
 
 This module decides nothing about *what* is sent: the text it carries has already
 passed the safety gate (rule 1). It only checks *whether* it may leave now.
+
+Every send to a patient goes through `deliver`, which is also where a message a provider did
+not take is counted for the monitoring.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+from collections.abc import Callable
 
 from src.channels.provider import Outbound, OutboundKind, Provider
 from src.channels.window import window_open
+from src.core.ops import Signal, signal_apart
 
 
 class NotAllowed(Exception):
@@ -31,6 +37,22 @@ class WindowClosed(NotAllowed):
 
 class NoOptIn(NotAllowed):
     pass
+
+
+async def deliver[**P](send: Callable[P, str], *args: P.args, **kwargs: P.kwargs) -> str:
+    """Run one blocking send in a worker thread; it raises whatever the send raises.
+
+    A failure is counted in a transaction of its own: a reply leaves after its turn has
+    committed, and a sweep that fails later would take the count of this failure with it.
+    `NotAllowed` is not counted, because there the provider was never asked.
+    """
+    try:
+        return await asyncio.to_thread(send, *args, **kwargs)
+    except NotAllowed:
+        raise
+    except Exception:
+        await signal_apart(Signal.SEND_FAILED)
+        raise
 
 
 def send_text(

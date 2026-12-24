@@ -1,13 +1,8 @@
 """Who is allowed to change this appointment.
 
-The client asked why anyone could cancel or reschedule any appointment. The
-honest answer was that nothing stopped them: the review API's only guard is
-`require_synthetic_review`, which checks that synthetic-data mode is on and
-404s otherwise. Clinic scope stopped one clinic touching another's rows, and
-nothing stopped one *patient* touching another's.
-
-This closes it for the patient-facing direction: a caller acting as a patient
-may change their own appointment and nothing else.
+A signed-in member of staff may change any appointment of their clinic. A request made on
+behalf of a patient, which names that patient's phone number, may change that patient's own
+appointment and nothing else.
 
 WHO THE CALLER IS, AND WHY IT IS NOT WHAT THEY SAY
 --------------------------------------------------
@@ -32,15 +27,10 @@ takes the same position for the conversation path.
 
 WHAT THIS IS NOT
 ----------------
-It is not staff authentication. `docs/ARCHITECTURE.md` §11.5 puts that in M5,
-with a session, a second factor for any role that reads patient data, and roles
-enforced in dependencies. Staff keep using the review routes unchanged, which
-in synthetic-data mode means unauthenticated on a loopback socket.
-
-So this does not make the API safe to expose. It makes the *patient* path
-authorised, which is the part a patient can reach by design and the part the
-client asked about. The remaining gap is stated plainly rather than implied
-closed: until M5, a person who can reach the socket can still act as staff.
+It is not a sign-in. The caller is always a signed-in member of staff
+(`src.api.dependencies.current_user`), so the header narrows what that request may do; it never
+opens anything. Patients have no route of their own: they write to the clinic's WhatsApp, and
+the conversation graph resolves them the same way.
 """
 
 from __future__ import annotations
@@ -112,12 +102,8 @@ async def caller_patient(
 ) -> uuid.UUID | None:
     """The patient this caller has proved they are, or `None` for a staff caller.
 
-    `None` is not "authorised as everyone": it means no patient claim was made,
-    and the route then applies whatever staff rule is in force. Today that is
-    `require_synthetic_review` alone, which is the M5 gap named in this module's
-    docstring. Returning `None` rather than raising keeps the two paths in one
-    dependency, so a route cannot serve the patient path while forgetting the
-    staff one.
+    `None` is not "authorised as everyone": it means no patient claim was made, and the
+    request is what it always is, a signed-in member of staff acting in their own clinic.
 
     An unknown number is a 403 and not a 404: the caller has told us a number
     the clinic does not hold, and saying so lets a patient who mistyped it fix

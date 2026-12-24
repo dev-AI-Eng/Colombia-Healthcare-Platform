@@ -45,6 +45,9 @@ def configure_logging(level: str = "INFO") -> None:
     if not isinstance(numeric_level, int):
         numeric_level = logging.INFO
     logging.basicConfig(format="%(message)s", level=numeric_level)
+    # It logs the whole address of every call, and some addresses are a key: a heartbeat's, a
+    # voice note's at Meta.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

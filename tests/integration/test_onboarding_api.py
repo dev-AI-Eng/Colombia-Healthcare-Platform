@@ -1668,37 +1668,13 @@ async def test_the_same_patients_in_one_column_need_a_human(
     assert all(any("given name" in reason for reason in row["reviews"]) for row in rows)
 
 
-async def test_the_start_page_lists_clinics_without_needing_one(
-    scoped: TestClient,
-) -> None:
-    """The one page that cannot require a clinic, because it is where one is picked.
+async def test_the_start_page_leads_to_the_accounts_own_clinic(scoped: TestClient) -> None:
+    """There is no clinic to pick any more: it is the one the account belongs to."""
+    page = scoped.get("/onboarding/start", params={})
 
-    Every other route needs `clinic_id` in its address, because row-level
-    security compares it against the transaction. This page exists so a tester
-    does not have to paste a UUID for each file, so it is requested here without
-    one even though the fixture has created a clinic to list.
-    """
-    response = scoped.get("/onboarding/start", params={})
-    assert response.status_code == 200
-    page = response.text
-
-    # It links onward with the clinic already filled in.
-    assert f"/onboarding/?clinic_id={_clinic_of(scoped)}" in page
-    assert "import a file" in page
-
-
-async def test_the_start_page_says_so_when_there_are_no_clinics(
-    client: TestClient,
-) -> None:
-    """An empty database should explain itself rather than render an empty table.
-
-    This is the state a developer hits on a fresh checkout, and "No clinics yet"
-    with the command to fix it is more use than a page with nothing on it.
-    """
-    response = client.get("/onboarding/start")
-    assert response.status_code == 200
-    assert "No clinics yet" in response.text
-    assert "python main.py" in response.text
+    assert page.status_code == 200
+    assert page.url.path == "/onboarding/"
+    assert str(_clinic_of(scoped)) in page.text
 
 
 async def test_a_headerless_file_blocks_then_imports_in_full(
@@ -1840,6 +1816,54 @@ async def test_the_uploaded_file_is_deleted_once_its_questions_are_answered(
     # ...and the file it was about is gone.
     assert session_id not in _SOURCE
     assert not on_disk.exists()
+
+
+def test_an_imported_patient_is_recognised_when_they_write(scoped: TestClient) -> None:
+    """The import stored the phone and linked nobody to it, so the agent answered every imported
+    patient as a stranger. A new file with a new number moves them to it."""
+
+    def is_known(phone: str) -> bool:
+        said = {"sender_phone": phone, "text": "hola"}
+        answer = scoped.post("/review/conversation/turn", json=said)
+        assert answer.status_code == 200, answer.text
+        return bool(answer.json()["stop"] != "unknown_sender")
+
+    def imported(phone: str) -> None:
+        file = (
+            f"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\nCC;1088880009;Ana;Perez;{phone}\n"
+        )
+        base = f"/onboarding/uploads/{_upload_bytes(scoped, 'p.csv', file.encode())['session_id']}"
+        assert scoped.post(f"{base}/validate").status_code == 200
+        assert scoped.post(f"{base}/commit").status_code == 200
+
+    imported("3154440001")
+    assert is_known("+573154440001")
+    imported("3154440002")
+    assert is_known("+573154440002")
+    assert not is_known("+573154440001"), "whoever has the old number now is taken for her"
+
+
+def test_a_file_nobody_comes_back_to_is_forgotten(
+    scoped: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its rows are patients: they do not wait in memory and on disk for a reviewer who left."""
+    from src.api.onboarding import routes
+
+    monkeypatch.setattr(routes, "HOLD_UPLOAD", dt.timedelta(0))
+    body = _upload_bytes(
+        scoped,
+        "abandoned.csv",
+        b"LISTADO CLINICA X\n\n"
+        b"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS\n"
+        b"CC;1088880003;Ana;Perez Gomez\n",
+    )
+    assert body["structure_questions"], "expected a file kept on disk for its question"
+
+    gone = scoped.get(f"/onboarding/uploads/{body['session_id']}")
+
+    assert gone.status_code == 410, gone.text
+    held = uuid.UUID(body["session_id"])
+    assert held not in routes._PARSED and held not in routes._SOURCE
 
 
 async def test_a_file_with_nothing_to_ask_is_deleted_immediately(

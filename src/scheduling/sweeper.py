@@ -43,7 +43,7 @@ from src.audit.context import ActorKind, AuditContext, audit_context
 from src.conversation.checkpointer import sweep_expired_threads
 from src.core.config import Settings, get_settings
 from src.core.db import configure_event_loop_policy, get_sessionmaker
-from src.core.logging import get_logger
+from src.core.logging import configure_logging, get_logger
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.registry.models import Clinic
 from src.scheduling import reminders
@@ -147,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     configure_event_loop_policy()
 
     report = asyncio.run(run_once(settings, holds_only=args.holds_only))

@@ -1,53 +1,19 @@
-# Optional container setup. The primary way to run locally is `python main.py`.
+# Only a PostgreSQL for a developer without one installed: `docker compose up -d`, then set
+# POSTGRES_PORT=5433 in `.env` and run `python main.py`.
 #
-#   docker compose up --build
-#
-# The api container runs the same main.py: provision, migrate, seed, serve.
+# The whole system in containers, as staging and production run it, is deploy/compose.yml, and
+# `bash deploy/rehearse.sh` starts it on this machine.
 
 services:
   db:
-    image: postgres:17-alpine
+    image: postgres:17
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
-      POSTGRES_DB: postgres
     ports:
-      # Host port 5433 by default, so it does not collide with a PostgreSQL
-      # already listening on 5432. Containers reach the database at db:5432.
-      - "${DB_HOST_PORT:-5433}:5432"
+      # This machine only.
+      - "127.0.0.1:${DB_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d postgres"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  api:
-    build: .
-    depends_on:
-      db:
-        condition: service_healthy
-    environment:
-      APP_ENV: ${APP_ENV:-local}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      POSTGRES_HOST: db
-      POSTGRES_PORT: 5432
-      POSTGRES_DB: ${POSTGRES_DB:-clinic}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
-      APP_DB_USER: ${APP_DB_USER:-clinic_app}
-      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-change-me-locally-app}
-      PHI_ENCRYPTION_KEY: ${PHI_ENCRYPTION_KEY:-local-dev-key-not-for-production-000000000}
-      PHI_BLIND_INDEX_KEY: ${PHI_BLIND_INDEX_KEY:-local-dev-bidx-not-for-production-00000000}
-      AUDIT_CHAIN_KEY: ${AUDIT_CHAIN_KEY:-local-dev-audit-chain-not-for-production}
-      ALLOW_REAL_PATIENT_DATA: ${ALLOW_REAL_PATIENT_DATA:-false}
-      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
-    command: ["python", "main.py", "--host", "0.0.0.0", "--port", "8000"]
-    ports:
-      # Published on the host's loopback interface only. The review API has no
-      # authentication, so it must not be reachable from other machines.
-      - "127.0.0.1:8000:8000"
 
 volumes:
   pgdata:

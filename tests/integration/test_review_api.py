@@ -24,13 +24,18 @@ from src.audit.models import AccessLogEntry
 from src.core.config import Settings
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
+from src.exports.models import DataExport, ExportFormat, ExportReason, ExportStatus
 from src.registry.models import Patient
 from src.scheduling.models import (
+    AppointmentEvent,
+    AppointmentEventKind,
     AppointmentStatus,
+    AvailabilityException,
     AvailabilityRule,
     Escalation,
     EscalationReason,
     EscalationStatus,
+    ExceptionKind,
 )
 from tests.integration.factories import (
     DOCUMENT,
@@ -39,15 +44,18 @@ from tests.integration.factories import (
     add_patient_records,
     appointment,
     at,
+    commit,
     create_graph,
     scope_client,
+    sign_in,
 )
 
 PATIENT_DATA_ROUTES = re.compile(
     # `reports` is here because the follow-up list returns patient names, so it
     # is a disclosure however aggregated the screen looks. Rule 8 requires the
     # prefix added when a patient-data route arrives under a new one.
-    r"^/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
+    r"^/review/(patients|appointments|consents|phone-bindings|escalations|reports|conflicts"
+    r"|doctors/[^/]+/calendar|exports$|audit-log)"
 )
 
 
@@ -84,6 +92,7 @@ async def _audit_count(session: AsyncSession) -> int:
 #: calculator needs the clinic's own prices.
 REQUIRED_PARAMS: dict[str, dict[str, str]] = {
     "/review/reports/roi": {"consultation_price": "60000", "monthly_cost": "300000"},
+    "/review/doctors/{doctor_id}/calendar": {"month": at(5, 9).strftime("%Y-%m")},
 }
 
 
@@ -101,6 +110,42 @@ def _records_returned(body: object) -> int:
     if isinstance(body, dict):
         return int(body["total"]) if "total" in body else 1
     raise AssertionError(f"unexpected response body: {body!r}")
+
+
+async def _something_everywhere(
+    session: AsyncSession, graph: Graph, appointment_id: uuid.UUID
+) -> None:
+    """One event in the appointment's history, the doctor away that day, and one export."""
+    own = {"clinic_id": graph.clinic_id}
+    day = at(5, 9).date()
+    session.add_all(
+        [
+            AppointmentEvent(
+                **own,
+                appointment_id=appointment_id,
+                doctor_id=graph.doctor_id,
+                location_id=graph.location_id,
+                kind=AppointmentEventKind.BOOKED,
+                actor="staff",
+                channel="staff_web",
+            ),
+            AvailabilityException(
+                **own, doctor_id=graph.doctor_id, on_date=day, kind=ExceptionKind.UNAVAILABLE
+            ),
+            DataExport(
+                **own,
+                requested_by=graph.admin.id,
+                starts_on=day,
+                ends_on=day,
+                format=ExportFormat.CSV,
+                reason_code=ExportReason.INTERNAL_AUDIT,
+                justification="Revisión anual de la clínica.",
+                ticket_reference="A-1",
+                status=ExportStatus.REJECTED,
+            ),
+        ]
+    )
+    await commit(session, graph)
 
 
 async def _finished_yesterday(session: AsyncSession, graph: Graph) -> None:
@@ -134,15 +179,18 @@ async def test_every_patient_data_route_records_an_audit_entry(
 ) -> None:
     graph, appointment_id = await _prepare(session, client)
     await _finished_yesterday(session, graph)
+    await _something_everywhere(session, graph, appointment_id)
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
         if "get" in operations and PATIENT_DATA_ROUTES.match(path)
     ]
-    assert len(paths) >= 6, paths
+    assert len(paths) >= 12, paths
 
     for template in paths:
-        path = template.format(patient_id=graph.patient_id, appointment_id=appointment_id)
+        path = template.format(
+            patient_id=graph.patient_id, appointment_id=appointment_id, doctor_id=graph.doctor_id
+        )
         before = await _audit_count(session)
         response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))
         assert response.status_code == 200, (path, response.text)
@@ -259,71 +307,83 @@ async def test_doctor_detail_lists_availability(session: AsyncSession, client: T
     ]
 
 
+@pytest.fixture
+async def signed_in(session: AsyncSession, client: TestClient) -> TestClient:
+    graph = await create_graph(session)
+    await session.commit()
+    return sign_in(client, graph.admin)
+
+
 @pytest.mark.parametrize(
     "path", ["/review/patients/{id}", "/review/appointments/{id}", "/review/doctors/{id}"]
 )
-def test_unknown_ids_return_404(client: TestClient, path: str) -> None:
-    params = {"clinic_id": str(uuid.uuid4())}
-    assert client.get(path.format(id=uuid.uuid4()), params=params).status_code == 404
+def test_unknown_ids_return_404(signed_in: TestClient, path: str) -> None:
+    assert signed_in.get(path.format(id=uuid.uuid4())).status_code == 404
 
 
 @pytest.mark.parametrize(
     "path", ["/review/patients", "/review/appointments", "/review/doctors", "/review/summary"]
 )
-def test_a_clinic_that_does_not_exist_is_a_404_not_an_empty_list(
-    client: TestClient, path: str
+async def test_naming_another_clinic_is_a_404_not_an_empty_list(
+    session: AsyncSession, signed_in: TestClient, path: str
 ) -> None:
-    """An empty list reads as "this clinic has no data"; a clinic that is not
-    there is a different answer."""
-    response = client.get(path, params={"clinic_id": str(uuid.uuid4())})
-
-    assert response.status_code == 404, response.text
-
-
-def test_a_write_for_a_clinic_that_does_not_exist_is_a_404_not_a_500(client: TestClient) -> None:
-    """Found in the delivery campaign: an upload for an unknown clinic reached
-    the foreign key and answered 500, because only reads were covered by "the
-    row-level policies simply match nothing"."""
-    unknown = {"clinic_id": str(uuid.uuid4())}
-
-    upload = client.post(
-        "/onboarding/uploads",
-        params=unknown,
-        files={"file": ("a.csv", b"documento,nombre\n1,Ana\n", "text/csv")},
-    )
-    book = client.post(
-        "/review/appointments",
-        params=unknown,
-        json={
-            "start": "2030-01-07T09:00:00-05:00",
-            "patient_id": str(uuid.uuid4()),
-            "doctor_id": str(uuid.uuid4()),
-            "location_id": str(uuid.uuid4()),
-            "appointment_type_id": str(uuid.uuid4()),
-        },
-    )
-
-    assert upload.status_code == 404, upload.text
-    assert book.status_code == 404, book.text
+    """An empty list reads as "this clinic has no data". The answer is the same for a clinic
+    that exists and one that does not, so an id does not say which exist."""
+    other = await create_graph(session, name="Otra clínica")
+    await session.commit()
+    for clinic_id in (other.clinic_id, uuid.uuid4()):
+        response = signed_in.get(path, params={"clinic_id": str(clinic_id)})
+        assert response.status_code == 404, response.text
 
 
-@pytest.mark.parametrize(
-    "path", ["/review/patients", "/review/appointments", "/review/doctors", "/review/summary"]
-)
-def test_clinic_id_is_required(client: TestClient, path: str) -> None:
-    """No route serving clinic data may be queried without naming the clinic."""
-    assert client.get(path).status_code == 422
+async def test_a_write_naming_another_clinic_is_a_404(
+    session: AsyncSession, signed_in: TestClient
+) -> None:
+    """Found in the M3 delivery campaign: an upload for an unknown clinic reached the foreign
+    key and answered 500, because only reads were covered by "the row-level policies simply
+    match nothing"."""
+    other = await create_graph(session, name="Otra clínica")
+    await session.commit()
+    for clinic_id in (other.clinic_id, uuid.uuid4()):
+        upload = signed_in.post(
+            "/onboarding/uploads",
+            params={"clinic_id": str(clinic_id)},
+            files={"file": ("a.csv", b"documento,nombre\n1,Ana\n", "text/csv")},
+        )
+        book = signed_in.post(
+            "/review/appointments",
+            params={"clinic_id": str(clinic_id)},
+            json={
+                "start": "2030-01-07T09:00:00-05:00",
+                "patient_id": str(uuid.uuid4()),
+                "doctor_id": str(uuid.uuid4()),
+                "location_id": str(uuid.uuid4()),
+                "appointment_type_id": str(uuid.uuid4()),
+            },
+        )
+        assert upload.status_code == 404, upload.text
+        assert book.status_code == 404, book.text
 
 
-def test_page_size_is_bounded(client: TestClient) -> None:
-    assert client.get("/review/patients", params={"limit": 201}).status_code == 422
-    assert client.get("/review/patients", params={"offset": -1}).status_code == 422
+async def test_the_clinic_is_the_accounts_when_the_request_names_none(
+    session: AsyncSession, signed_in: TestClient
+) -> None:
+    await create_graph(session, name="Otra clínica")
+    await session.commit()
+    assert [c["name"] for c in signed_in.get("/review/clinics").json()] == ["Clínica Prueba"]
+    assert signed_in.get("/review/patients").json()["total"] == 1
+
+
+def test_page_size_is_bounded(signed_in: TestClient) -> None:
+    assert signed_in.get("/review/patients", params={"limit": 201}).status_code == 422
+    assert signed_in.get("/review/patients", params={"offset": -1}).status_code == 422
 
 
 async def test_summary_and_audit_chain(session: AsyncSession, client: TestClient) -> None:
     await _prepare(session, client)
     summary = client.get("/review/summary").json()
     assert summary["row_counts"]["patients"] == 2
+    assert summary["open_cases"] == 1
     assert summary["appointments_by_status"] == {"scheduled": 1}
     # The test clinic has no public phone, so no first message or reminder could go out.
     assert summary["missing_setup"] == ["public_phone_e164"]

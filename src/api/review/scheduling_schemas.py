@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from src.scheduling.models import CancelledBy
 
@@ -29,6 +30,20 @@ _IDEMPOTENCY = Field(
     description=(
         "A caller-chosen key for this request. Sending it again returns the "
         "appointment the first call created rather than booking twice."
+    ),
+)
+
+
+#: Staff placing an appointment outside the hours the clinic has set say why, in a sentence
+#: somebody else can understand later. It stays in the appointment's history.
+OverrideReason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=10, max_length=200)
+]
+_OVERRIDE = Field(
+    default=None,
+    description=(
+        "Why it is placed outside the clinic's hours. Sending it skips the hours, never the "
+        "duration and never another appointment at the same time."
     ),
 )
 
@@ -70,6 +85,7 @@ class BookIn(_Timed):
     doctor_id: uuid.UUID
     location_id: uuid.UUID
     appointment_type_id: uuid.UUID
+    override_reason: OverrideReason | None = _OVERRIDE
     idempotency_key: str | None = _IDEMPOTENCY
 
 
@@ -93,8 +109,11 @@ class HoldIn(_Timed):
 
 
 class RescheduleIn(_Timed):
-    """Move an existing appointment to a new time."""
+    """Move an existing appointment to a new time, and to another doctor or site if given."""
 
+    doctor_id: uuid.UUID | None = None
+    location_id: uuid.UUID | None = None
+    override_reason: OverrideReason | None = _OVERRIDE
     idempotency_key: str | None = _IDEMPOTENCY
 
 

@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.audit.context import ActorKind, AuditContext, reset_context, set_context
 from src.core.logging import get_logger
+from src.core.ops import Signal, signal_apart
 from src.core.ratelimit import RateLimiter
 
 _log = get_logger(__name__)
@@ -117,6 +118,10 @@ class UnhandledErrorMiddleware:
     exception is logged with the request id. If the response had already started
     when the exception was raised, it is logged and re-raised, because a second
     response cannot be sent.
+
+    Either way it is counted for the monitoring, in a transaction of its own because
+    the request's has rolled back, and after the answer: the error may well be that
+    the database does not respond, and nobody should wait for that twice.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -147,13 +152,15 @@ class UnhandledErrorMiddleware:
                 response_started=response_started,
                 exc_info=exc,
             )
+            if not response_started:
+                response = JSONResponse(
+                    {"detail": "Internal server error", "request_id": request_id},
+                    status_code=500,
+                )
+                await response(scope, receive, send)
+            await signal_apart(Signal.UNHANDLED_ERROR)
             if response_started:
                 raise
-            response = JSONResponse(
-                {"detail": "Internal server error", "request_id": request_id},
-                status_code=500,
-            )
-            await response(scope, receive, send)
 
 
 class _PayloadTooLarge(Exception):
@@ -237,7 +244,8 @@ class RateLimitMiddleware:
 
     Rejected requests receive 429 with `Retry-After` set to the whole seconds the
     backend says to wait. Paths in `exempt_paths` are never limited, so health
-    probes keep working.
+    probes keep working. With `only_paths`, nothing else is limited: that is how
+    the sign-in routes get a stricter limit of their own.
 
     The client address is the ASGI scope's `client`. Behind a reverse proxy,
     start the server with proxy headers enabled and the proxy's address trusted,
@@ -249,13 +257,20 @@ class RateLimitMiddleware:
         app: ASGIApp,
         limiter: RateLimiter,
         exempt_paths: frozenset[str] = frozenset({"/healthz", "/readyz"}),
+        only_paths: frozenset[str] | None = None,
     ) -> None:
         self.app = app
         self.limiter = limiter
         self.exempt_paths = exempt_paths
+        self.only_paths = only_paths
+
+    def _applies(self, path: str) -> bool:
+        if self.only_paths is not None:
+            return path in self.only_paths
+        return path not in self.exempt_paths
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] in self.exempt_paths:
+        if scope["type"] != "http" or not self._applies(scope["path"]):
             await self.app(scope, receive, send)
             return
 

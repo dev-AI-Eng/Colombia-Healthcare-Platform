@@ -1,10 +1,8 @@
 """Clinics, their locations, their doctors and their patients.
 
-Every table except `clinics` carries `clinic_id`. Isolation between clinics is
-not enforced yet: repository queries accept an optional `clinic_id` filter, some
-lookups by id do not filter by clinic, and row-level security is not enabled.
-Enforcement arrives with staff authentication, which establishes a clinic per
-request.
+Every table except `clinics` carries `clinic_id` and is under row-level security:
+a row is visible only while its clinic is bound to the transaction
+(src/core/tenancy.py). For a staff request that clinic is the signed-in account's.
 """
 
 from __future__ import annotations
@@ -214,8 +212,8 @@ class Patient(Base):
     # insurer's name as written by the clinic: matched loosely, stored verbatim,
     # because the official EPS list changes and historical rows name defunct ones.
     eps: Mapped[str | None] = mapped_column(String(120))
-    secondary_contact_name: Mapped[str | None] = mapped_column(String(200))
-    # Encrypted like every other direct identifier.
+    # Encrypted like every other direct identifier (the name since migration 0023).
+    secondary_contact_name: Mapped[str | None] = mapped_column(EncryptedString)
     secondary_contact_phone: Mapped[str | None] = mapped_column(EncryptedString)
     telegram_chat_id: Mapped[str | None] = mapped_column(String(64))
     # The clinic's own key for this row, so a re-import updates instead of duplicating.

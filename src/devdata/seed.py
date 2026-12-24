@@ -16,7 +16,7 @@ Generated data:
 * one handset shared by the first three patients, bound as `caregiver`, to
   exercise the shared-phone case (ADR-18);
 * twelve consecutive 20-minute appointments per doctor, starting at 08:00
-  Bogotá time on the next weekday after the seeding date, each assigned to a
+  Bogotá time on the next working day after the seeding date, each assigned to a
   randomly chosen patient.
 
 Every created patient, binding, consent and appointment is recorded in the
@@ -59,6 +59,7 @@ from src.identity.models import (
     PhoneBinding,
 )
 from src.registry.models import Clinic, Doctor, DocumentType, Location, Patient
+from src.scheduling.availability import colombian_holidays
 from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
@@ -176,9 +177,9 @@ def _colombian_mobile(rng: random.Random) -> str:
     return f"+57{prefix}" + "".join(str(rng.randrange(10)) for _ in range(7))
 
 
-def _next_weekday(today: date) -> date:
+def _next_working_day(today: date) -> date:
     day = today + timedelta(days=1)
-    while day.weekday() >= 5:  # Saturday or Sunday
+    while day.weekday() >= 5 or day in colombian_holidays(day.year):
         day += timedelta(days=1)
     return day
 
@@ -344,7 +345,7 @@ async def seed_synthetic_data(
         for patient in patient_rows
     ]
 
-    first_start = datetime.combine(_next_weekday(anchor), time(8, 0), tzinfo=BOGOTA)
+    first_start = datetime.combine(_next_working_day(anchor), time(8, 0), tzinfo=BOGOTA)
     appointments = [
         Appointment(
             clinic_id=clinic.id,

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.accounts.models import User, UserRole, UserSession
+from src.api.dependencies import SESSION_COOKIE
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
@@ -33,6 +37,8 @@ from src.scheduling.models import (
 
 PHONE = "+573001112233"
 DOCUMENT = "1020304050"
+#: What closing a pending case asks for.
+RESOLVED = {"note": "Se llamó al paciente."}
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +48,56 @@ class Graph:
     location_id: uuid.UUID
     appointment_type_id: uuid.UUID
     patient_id: uuid.UUID
+    admin: Account
+    staff: Account
+
+
+@dataclass(frozen=True, slots=True)
+class Account:
+    """A member of staff who is signed in, and the cookie that proves it."""
+
+    id: uuid.UUID
+    clinic_id: uuid.UUID
+    token: str
+
+
+async def sign_in_account(
+    session: AsyncSession,
+    clinic_id: uuid.UUID,
+    *,
+    role: UserRole = UserRole.CLINIC_ADMIN,
+    full_name: str = "Laura Admin",
+) -> Account:
+    """An account with a complete session, without going through the sign-in.
+
+    The sign-in itself is tested in test_accounts.py; hashing a password for every test
+    would add half a second to each. Flushed, not committed, under the bound clinic scope.
+    """
+    user = User(
+        clinic_id=clinic_id,
+        email=(email := f"{uuid.uuid4().hex}@clinica.example"),
+        email_bidx=blind_index(email),
+        full_name=full_name,
+        role=role,
+        password_hash="not a hash",
+        totp_confirmed_at=datetime.now(UTC) - timedelta(days=30),
+    )
+    session.add(user)
+    await session.flush()
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(UTC)
+    session.add(
+        UserSession(
+            clinic_id=clinic_id,
+            user_id=user.id,
+            token_hash=hashlib.sha256(token.encode()).digest(),
+            last_seen_at=now,
+            expires_at=now + timedelta(hours=1),
+            second_factor_at=now,
+        )
+    )
+    await session.flush()
+    return Account(id=user.id, clinic_id=clinic_id, token=token)
 
 
 async def create_graph(
@@ -51,7 +107,8 @@ async def create_graph(
     hours: bool = False,
     consent: bool = False,
 ) -> Graph:
-    """A clinic with one location, doctor, appointment type and patient.
+    """A clinic with one location, doctor, appointment type and patient, and two members of
+    staff who are signed in: an administrator and a receptionist.
 
     Flushed, not committed. The clinic scope is left bound to the session's
     transaction, because row-level security rejects every child insert without
@@ -129,6 +186,10 @@ async def create_graph(
         location_id=location.id,
         appointment_type_id=appointment_type.id,
         patient_id=patient.id,
+        admin=await sign_in_account(session, clinic.id),
+        staff=await sign_in_account(
+            session, clinic.id, role=UserRole.STAFF, full_name="Mateo Recepción"
+        ),
     )
 
 
@@ -153,8 +214,21 @@ def appointment(
     )
 
 
+def sign_in(client: TestClient, account: Account) -> TestClient:
+    """Send this account's cookie, and nothing else, on every subsequent request."""
+    client.params = {}
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE, account.token)
+    return client
+
+
 def scope_client(client: TestClient, graph: Graph) -> TestClient:
-    """Send `clinic_id` on every subsequent request. Scoped routes require it."""
+    """Sign in as the clinic's administrator.
+
+    `clinic_id` is sent as well, as every caller written before accounts existed sends it.
+    It decides nothing: `sign_in` alone is enough, and another clinic's is a 404.
+    """
+    sign_in(client, graph.admin)
     client.params = {"clinic_id": str(graph.clinic_id)}
     return client
 
@@ -200,6 +274,12 @@ def at(day: int, hour: int, minute: int = 0) -> datetime:
     return _ANCHOR.replace(day=day, hour=hour, minute=minute, second=0, microsecond=0)
 
 
+async def commit(session: AsyncSession, graph: Graph) -> None:
+    """Commit and bind the clinic again: the scope ends with the transaction that held it."""
+    await session.commit()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+
+
 async def add_patient_records(session: AsyncSession, graph: Graph) -> uuid.UUID:
     """Add a consent, a self binding, one appointment, and a second patient sharing
     the first patient's phone. Returns the appointment id. Commits."""
@@ -242,8 +322,5 @@ async def add_patient_records(session: AsyncSession, graph: Graph) -> uuid.UUID:
             ),
         ]
     )
-    await session.commit()
-    # The commit ended the transaction that held the scope; rebind it so the
-    # caller can keep querying this clinic through the same session.
-    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    await commit(session, graph)
     return booking.id

@@ -35,6 +35,7 @@ CLINIC_PHONE_SETTING: Final = "public_phone_e164"
 #: clinical instruction, which is why a template may state it at all — but it
 #: is a number the clinic should own, so it reads from settings with this as
 #: the fallback.
+ARRIVE_MINUTES_SETTING: Final = "arrive_minutes_early"
 DEFAULT_ARRIVE_MINUTES: Final = 30
 
 #: The clinic's own sentence ending a confirmation: `clinics.settings["confirmation_note"]`.
@@ -134,7 +135,7 @@ async def clinic_facts(
         builder.set(
             clinic_name=clinic.name,
             clinic_phone=str(phone) if phone else None,
-            arrive_minutes_early=int(config.get("arrive_minutes_early", DEFAULT_ARRIVE_MINUTES)),
+            arrive_minutes_early=int(config.get(ARRIVE_MINUTES_SETTING, DEFAULT_ARRIVE_MINUTES)),
             clinic_note=note,
         )
     return builder, config

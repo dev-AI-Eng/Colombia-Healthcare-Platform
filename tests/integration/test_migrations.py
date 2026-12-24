@@ -25,8 +25,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateTable
 
+import src.accounts.models
 import src.audit.models
 import src.channels.models
+import src.core.ops
+import src.exports.models
 import src.identity.models
 import src.registry.models
 import src.scheduling.models  # noqa: F401
@@ -37,7 +40,7 @@ from src.core.db import Base
 # Every schema whose tables are declared as models and created by a migration.
 # `conversation` is absent on purpose: LangGraph owns those tables and creates
 # them itself, so comparing them against our models would always differ.
-_SCHEMAS = {"app", "audit", "onboarding"}
+_SCHEMAS = {"app", "audit", "onboarding", "ops"}
 
 
 def _include_name(name: str | None, type_: str, parent_names: Any) -> bool:

@@ -28,7 +28,8 @@ from src.channels import email
 from src.channels.cloud import NUMBER_SETTING, WhatsAppCloudProvider
 from src.core.config import Settings, get_settings
 from src.core.db import configure_event_loop_policy, get_sessionmaker
-from src.core.logging import get_logger
+from src.core.logging import configure_logging, get_logger
+from src.core.ops import Signal, signal_apart
 from src.registry.models import Clinic
 from src.workers import no_response, reminder_dispatch
 
@@ -87,6 +88,9 @@ async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> Out
         except Exception:
             # One clinic's failure is logged and the walk goes on: the next run retries it.
             log.exception("outbound.clinic_failed", clinic_id=str(clinic_id))
+            # The run itself succeeds, so without this nothing says that a clinic's messages
+            # stopped. In a transaction of its own: the clinic's has rolled back.
+            await signal_apart(Signal.UNHANDLED_ERROR)
             continue
         totals["fallbacks"] += ladder.fallbacks
         totals["escalated"] += ladder.escalated
@@ -104,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Send the reminders that are due and move the no-reply ladder one step.",
     ).parse_args(argv)
     settings = get_settings()
+    configure_logging(settings.log_level)
     configure_event_loop_policy()
     report = asyncio.run(run_once(settings))
     print(

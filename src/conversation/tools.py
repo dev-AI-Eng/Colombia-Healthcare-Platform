@@ -31,16 +31,14 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.audit.context import AccessAction
-from src.audit.service import Access, record_access
 from src.conversation.facts import FactsBuilder
 from src.core.timezones import BOGOTA
 from src.identity import repository as identity
 from src.identity.models import ConsentPurpose
 from src.scheduling import booking, offers
 from src.scheduling.availability import MAX_HORIZON_DAYS
-from src.scheduling.events import ACTOR_PATIENT, record_event, record_offer
-from src.scheduling.models import AppointmentEventKind, AppointmentStatus
+from src.scheduling.events import ACTOR_PATIENT, record_offer
+from src.scheduling.models import AppointmentStatus
 
 
 class ToolError(Exception):
@@ -140,30 +138,11 @@ async def confirm_appointment(
         found = result.appointment
 
     if found.status is AppointmentStatus.SCHEDULED:
-        found.status = AppointmentStatus.CONFIRMED
-        await session.flush()
-        # ADR-14, in this transaction. `patient` because this path is only
-        # ever reached by a patient replying -- a receptionist confirming on
-        # their behalf goes through the staff route, and the funnel has to
-        # tell those apart.
-        await record_event(
-            session,
-            appointment=found,
-            kind=AppointmentEventKind.CONFIRMED,
-            actor=ACTOR_PATIENT,
-            channel=channel,
-        )
-        # Rule 8: every patient-data write is audited. `confirm_hold` records
-        # its own update; this second transition is ours, so it records its
-        # own rather than relying on the one above having covered it.
-        await record_access(
-            session,
-            AccessAction.UPDATE,
-            Access(
-                resource="appointments",
-                resource_id=str(found.id),
-                patient_id=found.patient_id,
-            ),
+        # `patient` because this path is only ever reached by a patient
+        # replying -- a receptionist confirming on their behalf goes through
+        # the staff route, and the funnel has to tell those apart.
+        await booking.confirm_attendance(
+            session, appointment=found, actor=ACTOR_PATIENT, channel=channel
         )
     elif found.status is not AppointmentStatus.CONFIRMED:
         # Already cancelled, attended or missed. Confirming is not possible and

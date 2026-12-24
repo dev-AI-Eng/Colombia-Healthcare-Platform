@@ -17,8 +17,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 # Importing the model modules registers every table on Base.metadata.
+import src.accounts.models
 import src.audit.models
 import src.channels.models
+import src.core.ops
+import src.exports.models
 import src.identity.models
 import src.onboarding.models
 import src.registry.models

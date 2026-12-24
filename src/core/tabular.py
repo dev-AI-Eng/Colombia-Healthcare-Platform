@@ -1,4 +1,4 @@
-"""Report downloads: CSV, Excel and PDF (M4).
+"""Files people download: CSV, Excel and PDF.
 
 Three writers and one rule. The rule is formula injection: a spreadsheet treats a
 cell that starts with `=`, `+`, `-` or `@` as a formula, and a patient name or a
@@ -6,7 +6,9 @@ clinic's reason text is data somebody else typed. Every text cell is neutralised
 before it is written (OWASP's "CSV injection" guidance):
 
 - **CSV** gets a leading apostrophe, which spreadsheet programs read as "this is
-  text". The value stays readable; it starts with `'`.
+  text". The value stays readable; it starts with `'`. A `+` and nothing but digits is
+  left as it is: it is a phone, it can only ever be a number, and an apostrophe would
+  break it for whatever system reads the file next.
 - **Excel** stores the cell as a string with Excel's own quote-prefix flag, so it
   shows exactly as typed, is never evaluated, and stays text if someone edits it.
 
@@ -23,12 +25,16 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import textwrap
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from itertools import islice, zip_longest
 from typing import Final
 
 #: The characters that start a formula, by OWASP's list.
 FORMULA_STARTS: Final = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+_PHONE: Final = re.compile(r"\+\d+")
 
 Cell = str | int | float | None
 
@@ -39,7 +45,7 @@ def is_formula_like(value: str) -> bool:
 
 def neutralise(value: Cell) -> Cell:
     """A text value safe to put in a CSV cell; numbers and blanks as they are."""
-    if isinstance(value, str) and is_formula_like(value):
+    if isinstance(value, str) and is_formula_like(value) and not _PHONE.fullmatch(value):
         return "'" + value
     return value
 
@@ -58,31 +64,66 @@ def to_csv(rows: Iterable[Sequence[Cell]]) -> bytes:
     return ("﻿" + buffer.getvalue()).encode("utf-8")
 
 
-def to_xlsx(sheets: dict[str, Sequence[Sequence[Cell]]]) -> bytes:
-    """An .xlsx workbook, one sheet per entry, first row of each in bold."""
-    from openpyxl import Workbook
-    from openpyxl.styles import Font
+def to_xlsx(
+    sheets: Mapping[str, Sequence[Sequence[Cell]]],
+    *,
+    marked: Callable[[Sequence[Cell]], bool] = lambda row: False,
+) -> bytes:
+    """An .xlsx workbook, one sheet per entry.
 
-    workbook = Workbook()
-    workbook.remove(workbook.active)  # type: ignore[arg-type]
-    bold = Font(bold=True)
+    The first row of each is in bold and stays in view, the columns are as wide as what they
+    hold, and the rows `marked` picks have a colour behind them.
+    """
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    # Written row by row: fifty thousand rows kept as cell objects are half a gigabyte.
+    workbook = Workbook(write_only=True)
+    bold, colour = Font(bold=True), PatternFill("solid", start_color="FFF2CC")
     for title, rows in sheets.items():
         sheet = workbook.create_sheet(title=title[:31])
-        for r, row in enumerate(rows, start=1):
-            for c, value in enumerate(row, start=1):
-                cell = sheet.cell(row=r, column=c)
-                cell.value = value
+        sheet.freeze_panes = "A2"
+        for column, width in enumerate(_widths(rows), start=1):
+            sheet.column_dimensions[get_column_letter(column)].width = width
+        for number, row in enumerate(rows):
+            stands_out = marked(row)
+            cells: list[object] = []
+            for value in row:
+                formula_like = False
                 if isinstance(value, str):
+                    # Excel has no way to write these, and refuses the whole file for one.
+                    value = ILLEGAL_CHARACTERS_RE.sub("", value)
+                    formula_like = is_formula_like(value)
+                if not (formula_like or stands_out or number == 0):
+                    # As it is: a cell object for each would take most of the time.
+                    cells.append(value)
+                    continue
+                cell = WriteOnlyCell(sheet, value=value)
+                if formula_like:
                     # Assigning "=..." makes openpyxl store a formula. Forcing the type
                     # back to string, with Excel's quote prefix, keeps it text.
                     cell.data_type = "s"
-                    if is_formula_like(value):
-                        cell.quotePrefix = True
-                if r == 1:
+                    cell.quotePrefix = True
+                if number == 0:
                     cell.font = bold
+                if stands_out:
+                    cell.fill = colour
+                cells.append(cell)
+            sheet.append(cells)
     buffer = io.BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def _widths(rows: Sequence[Sequence[Cell]]) -> list[int]:
+    """In characters: enough for the first rows, within reason."""
+    return [
+        min(max(max(len(str(value)) for value in column) + 2, 10), 60)
+        for column in zip_longest(*islice(rows, 200), fillvalue="")
+    ]
 
 
 #: A4 in points, and the layout of one page of text.

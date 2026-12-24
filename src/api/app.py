@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from src.api import health
+from src.api import auth, health
 from src.api.middleware import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
@@ -20,7 +23,7 @@ from src.api.middleware import (
 from src.api.onboarding import router as onboarding_router
 from src.api.review import router as review_router
 from src.api.webhooks.whatsapp import router as whatsapp_router
-from src.audit.service import anchor_chain
+from src.audit.service import anchor_chain, write_external_anchor
 from src.core.config import get_settings
 from src.core.db import dispose_engine, get_sessionmaker
 from src.core.logging import configure_logging, get_logger
@@ -34,7 +37,14 @@ MAX_REQUEST_BODY_BYTES = 1_000_000
 #: so the JSON sub-routes under `/onboarding/uploads/...` stay bounded.
 UPLOAD_PATHS = ("/onboarding/uploads", "/onboarding/upload")
 
-#: Host headers the review surface answers to. A browser reaching loopback from
+#: The routes that test a password, a code or an activation link. They have a strict limit
+#: of their own on top of the general one (`Settings.SIGN_IN_RATE_LIMIT`). The routes that
+#: re-check a signed-in person are not here: the account's own lock bounds those.
+SIGN_IN_PATHS = frozenset(
+    {"/auth/sign-in", "/auth/second-factor", "/auth/activation", "/auth/activation/complete"}
+)
+
+#: Host headers the API answers to in synthetic-data mode. A browser reaching loopback from
 #: another origin sends that origin's name, so the name is what rejects it.
 #: Ports are stripped by TrustedHostMiddleware before matching.
 #:
@@ -66,23 +76,33 @@ async def _anchor_audit_chain() -> None:
     """Witness the audit chain's tip, so entries written since the last anchor
     cannot be removed unnoticed (see src/audit/service.py).
 
-    Anchoring once per process lifetime bounds the exposure to one process's
-    worth of entries. The scheduled anchoring that shortens that window arrives
-    with background jobs in M2. A failure here must not stop the API from
+    The worker anchors every hour; this covers a machine that runs no worker, and
+    the moment before the API stops. A failure here must not stop the API from
     serving, so it is logged rather than raised.
     """
+    directory = get_settings().audit_anchor_dir
     try:
         async with get_sessionmaker()() as session, session.begin():
-            await anchor_chain(session)
-    except SQLAlchemyError:
+            anchor = await anchor_chain(session)
+            if directory:
+                write_external_anchor(anchor, Path(directory))
+    except (SQLAlchemyError, OSError):
         log.exception("audit.anchor_failed")
+
+
+async def _invalid(_request: Request, error: Exception) -> JSONResponse:
+    """What is wrong with a request and where, without repeating what was sent: FastAPI's own
+    answer quotes it, and here it may be a patient's document or somebody's password."""
+    assert isinstance(error, RequestValidationError)  # noqa: S101 - what it is registered for
+    said = [{key: item[key] for key in ("type", "loc", "msg")} for item in error.errors()]
+    return JSONResponse({"detail": said}, status.HTTP_422_UNPROCESSABLE_CONTENT)
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
-    # The OpenAPI document lists the review routes, so it is served only where
-    # those routes are enabled.
+    # The OpenAPI document describes every route, so it is served only on a
+    # developer's machine.
     interactive_docs = settings.synthetic_data_mode
 
     app = FastAPI(
@@ -92,12 +112,18 @@ def create_app() -> FastAPI:
         docs_url="/docs" if interactive_docs else None,
         redoc_url=None,
         openapi_url="/openapi.json" if interactive_docs else None,
+        exception_handlers={RequestValidationError: _invalid},
     )
 
     # add_middleware wraps previously added middleware, so the last added runs first.
     app.add_middleware(
         RateLimitMiddleware,
         limiter=InProcessRateLimiter(settings.effective_rate_limit_per_minute),
+    )
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=InProcessRateLimiter(settings.SIGN_IN_RATE_LIMIT),
+        only_paths=SIGN_IN_PATHS,
     )
     app.add_middleware(
         BodySizeLimitMiddleware,
@@ -110,15 +136,21 @@ def create_app() -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
 
     if settings.synthetic_data_mode:
-        # The review and import screens are loopback-only, which `server.py`
-        # enforces for the socket. The socket is not the whole story: a page on
-        # another origin whose DNS resolves to 127.0.0.1 reaches us from the
-        # developer's own browser, carrying its own Host header. Requiring a
-        # loopback Host closes that, and these routes only exist here anyway.
+        # A developer's API is on loopback only, which `server.py` enforces for
+        # the socket. The socket is not the whole story: a page on another
+        # origin whose DNS resolves to 127.0.0.1 reaches us from the developer's
+        # own browser, carrying its own Host header. Requiring a loopback Host
+        # closes that.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
+    elif settings.allowed_hosts:
+        app.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=[host.strip() for host in settings.allowed_hosts.split(",")],
+        )
     app.add_middleware(RequestContextMiddleware)
 
     app.include_router(health.router)
+    app.include_router(auth.router)
     app.include_router(review_router)
     app.include_router(onboarding_router)
     app.include_router(whatsapp_router)

@@ -6,11 +6,9 @@ does now, and they are written as the attack rather than as the feature: the
 interesting cases are the ones where a caller presents a real, valid phone
 number and asks to cancel an appointment that is not theirs.
 
-What is deliberately *not* asserted here is staff authentication. That is M5
-(`docs/ARCHITECTURE.md` §11.5), and a request with no patient header still
-reaches the engine exactly as it did before -- which is why
-`test_the_staff_path_is_unchanged_and_still_unauthenticated` exists and says
-so out loud instead of leaving it to be discovered.
+The caller is always a signed-in member of the clinic's staff. The header narrows what one
+request may do; it opens nothing, which is what the last tests here check. Signing in itself is
+tested in `test_accounts.py`.
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.identity.models import BindingRelationship, PhoneBinding
 from src.registry.models import DocumentType, Patient
-from src.scheduling.models import Appointment, AppointmentStatus
+from src.scheduling.models import Appointment, AppointmentEvent, AppointmentStatus
 from tests.integration.factories import (
     PHONE,
     Graph,
@@ -36,6 +34,7 @@ from tests.integration.factories import (
     at,
     create_graph,
     scope_client,
+    sign_in,
 )
 
 
@@ -397,34 +396,49 @@ async def test_a_patient_cannot_reach_another_clinics_appointment(
     assert response.status_code == 404, response.text
 
 
-# ============================================================ what is NOT fixed
+# ============================================================ the staff path
 
 
-async def test_the_staff_path_is_unchanged_and_still_unauthenticated(
+async def test_a_signed_in_member_of_staff_may_cancel_any_appointment_of_their_clinic(
     scoped,  # type: ignore[no-untyped-def]
     session: AsyncSession,
 ) -> None:
-    """Stated as a test so it cannot be mistaken for solved.
-
-    Omitting the header is the staff path, and it still cancels any appointment
-    in the clinic with no credential at all. That is M5's scope
-    (`docs/ARCHITECTURE.md` §11.5: session auth, a second factor for any role
-    that reads patient data, roles enforced in dependencies), and until then
-    the controls on the staff path are the ones that were always there:
-    synthetic-data mode only, a loopback-only Host, and the clinic scope.
-
-    If this test ever fails because a credential became required, that is the
-    M5 work landing -- update it rather than deleting it.
-    """
+    """Without the header, the account is the authority, and the history names it."""
     client, graph = scoped
     await _bind(session, graph)
     anyones = appointment(graph, at(16, 15, 0))
     session.add(anyones)
-    await session.flush()
     await session.commit()
 
+    sign_in(client, graph.staff)
     response = client.post(
         f"/review/appointments/{anyones.id}/cancel",
         json={"reason": "cancelada en recepción"},
     )
     assert response.status_code == 200, response.text
+
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    [event] = await session.scalars(
+        select(AppointmentEvent).where(AppointmentEvent.appointment_id == anyones.id)
+    )
+    assert (event.kind, event.actor_user_id) == ("cancelled", graph.staff.id)
+
+
+@pytest.mark.parametrize("headers", [{}, {PATIENT_PHONE_HEADER: PHONE}], ids=["none", "patient"])
+async def test_nobody_changes_an_appointment_without_signing_in(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+    headers: dict[str, str],
+) -> None:
+    """Including somebody who knows a patient's phone number, which is not a secret."""
+    client, graph = scoped
+    await _bind(session, graph)
+    mine = appointment(graph, at(16, 15, 0))
+    session.add(mine)
+    await session.commit()
+
+    client.cookies.clear()
+    response = client.post(
+        f"/review/appointments/{mine.id}/cancel", json={"reason": "x"}, headers=headers
+    )
+    assert response.status_code == 401, response.text

@@ -118,16 +118,7 @@ async def _load_rules(
     )
     if location_id is not None:
         stmt = stmt.where(AvailabilityRule.location_id == location_id)
-    return [
-        Rule(
-            weekday=r.weekday,
-            start=r.start_time,
-            end=r.end_time,
-            valid_from=r.valid_from,
-            valid_until=r.valid_until,
-        )
-        for r in (await session.execute(stmt)).scalars()
-    ]
+    return [row.rule() for row in await session.scalars(stmt)]
 
 
 async def _load_exceptions(
@@ -144,13 +135,10 @@ async def _load_exceptions(
         AvailabilityException.on_date >= start_date,
         AvailabilityException.on_date <= end_date,
     )
-    return [
-        Exception_(on_date=e.on_date, kind=str(e.kind), start=e.start_time, end=e.end_time)
-        for e in (await session.execute(stmt)).scalars()
-    ]
+    return [row.exception() for row in await session.scalars(stmt)]
 
 
-async def _load_busy(
+async def load_busy(
     session: AsyncSession,
     *,
     clinic_id: uuid.UUID,
@@ -294,6 +282,13 @@ async def _open_slots(
     appointment_type = await session.get(AppointmentType, search.appointment_type_id)
     if appointment_type is None:
         raise ValueError(f"no appointment type {search.appointment_type_id}")
+    works_here = await session.scalar(
+        select(Doctor.active).where(
+            Doctor.clinic_id == search.clinic_id, Doctor.id == search.doctor_id
+        )
+    )
+    if not works_here:
+        return iter(())  # they left; the hours stay, for the appointments they already had
 
     rules = await _load_rules(
         session,
@@ -317,7 +312,7 @@ async def _open_slots(
     if not rules and not exceptions:
         return iter(())  # the doctor has no schedule at all; nothing to offer
 
-    busy = await _load_busy(
+    busy = await load_busy(
         session,
         clinic_id=search.clinic_id,
         doctor_id=search.doctor_id,

@@ -1,4 +1,4 @@
-"""Response models for the review API.
+"""Response models for the dashboard's API.
 
 Appointment `start` and `end` are converted to Bogotá time (-05:00). Other
 timestamps are serialized with whatever UTC offset the database session
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, time
-from typing import Any
+from typing import Any, ClassVar, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict
 
@@ -25,8 +25,13 @@ from src.identity.models import Consent, PhoneBinding
 from src.identity.repository import SharedHandset
 from src.registry.models import Clinic, Doctor, Location, Patient
 from src.scheduling.availability import Slot
-from src.scheduling.models import AppointmentType, AvailabilityException, AvailabilityRule
-from src.scheduling.repository import AppointmentView, EscalationView
+from src.scheduling.models import (
+    AppointmentType,
+    AvailabilityException,
+    AvailabilityRule,
+    EscalationReason,
+)
+from src.scheduling.repository import AppointmentView, Change, EscalationView
 
 WEEKDAY_NAMES_ES = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
 
@@ -52,6 +57,8 @@ class Summary(BaseModel):
     real_patient_data_allowed: bool
     row_counts: dict[str, int]
     appointments_by_status: dict[str, int]
+    #: For the menu's counter, on every page: a number, so it reads nobody's case.
+    open_cases: int
     #: Clinic settings a patient message needs and the clinic has not set. Without the public
     #: phone every first message and reminder is refused by the gate, so the dashboard says so.
     missing_setup: list[str] = []
@@ -174,46 +181,34 @@ class PatientOut(BaseModel):
     #: never returned them, so the screen could not show what the import held.
     secondary_contact_name: str | None
     secondary_contact_phone_masked: str | None
+    #: The five-digit DANE code and the neighbourhood in the clinic's own words, for the report
+    #: of missed appointments by zone.
+    municipality_divipola: str | None
+    neighborhood: str | None
     created_at: datetime
 
-    #: False when the identifier fields carry real values rather than
-    #: masked ones. The field names keep their `_masked` suffix because they
-    #: are a published wire contract, and renaming them would break every
-    #: existing caller; this flag is how a caller knows which it received.
-    identifiers_masked: bool = True
-
     @classmethod
-    def build(cls, patient: Patient, *, today: date, unmasked: bool = False) -> PatientOut:
-        """A patient, masked unless the caller is allowed otherwise.
-
-        `unmasked` defaults to False so a new route gets masking without having
-        to ask for it. Unmasking is the exception and has to be requested
-        explicitly, by a caller that has already checked the role.
-        """
+    def build(cls, patient: Patient, *, today: date) -> PatientOut:
+        """A patient with their identifiers masked, for every role (ADR-13)."""
         age = _age_on(patient.birth_date, today)
         return cls(
             id=patient.id,
             clinic_id=patient.clinic_id,
             document_type=patient.document_type,
-            document_number_masked=(
-                patient.document_number if unmasked else mask_tail(patient.document_number)
-            ),
+            document_number_masked=mask_tail(patient.document_number),
             given_names=patient.given_names,
             family_names=patient.family_names,
             birth_date=patient.birth_date,
             age=age,
             is_minor=None if age is None else age < 18,
-            phone_masked=patient.phone_e164 if unmasked else mask_tail(patient.phone_e164),
-            email_masked=patient.email if unmasked else mask_email(patient.email),
+            phone_masked=mask_tail(patient.phone_e164),
+            email_masked=mask_email(patient.email),
             eps=patient.eps,
             secondary_contact_name=patient.secondary_contact_name,
-            secondary_contact_phone_masked=(
-                patient.secondary_contact_phone
-                if unmasked
-                else mask_tail(patient.secondary_contact_phone)
-            ),
+            secondary_contact_phone_masked=mask_tail(patient.secondary_contact_phone),
+            municipality_divipola=patient.municipality_divipola,
+            neighborhood=patient.neighborhood,
             created_at=patient.created_at,
-            identifiers_masked=not unmasked,
         )
 
 
@@ -226,6 +221,8 @@ class ConsentOut(BaseModel):
     revoked_at: datetime | None
     active: bool
     evidence_kind: str
+    #: Where the evidence is kept, as whoever recorded it wrote it.
+    evidence_ref: str | None
     policy_version: str
 
     @classmethod
@@ -239,6 +236,7 @@ class ConsentOut(BaseModel):
             revoked_at=consent.revoked_at,
             active=consent.revoked_at is None,
             evidence_kind=consent.evidence_kind,
+            evidence_ref=consent.evidence_ref,
             policy_version=consent.policy_version,
         )
 
@@ -253,6 +251,71 @@ class PhoneBindingOut(_Out):
     @classmethod
     def build(cls, binding: PhoneBinding) -> PhoneBindingOut:
         return cls.model_validate(binding)
+
+
+class PatientContactOut(BaseModel):
+    """What staff need to reach one patient, in full. Every other answer masks these."""
+
+    #: The fields the audit entry names. A document's type on its own identifies nobody.
+    IDENTIFIERS: ClassVar[tuple[str, ...]] = (
+        "document_number",
+        "phone_e164",
+        "email",
+        "secondary_contact_name",
+        "secondary_contact_phone",
+    )
+
+    document_type: str
+    document_number: str
+    phone_e164: str | None
+    email: str | None
+    secondary_contact_name: str | None
+    secondary_contact_phone: str | None
+
+    @classmethod
+    def build(cls, patient: Patient) -> PatientContactOut:
+        return cls(
+            document_type=patient.document_type,
+            **{field: getattr(patient, field) for field in cls.IDENTIFIERS},
+        )
+
+
+class ChangeOut(BaseModel):
+    """What happened to an appointment, who did it, when and through which channel."""
+
+    at: datetime
+    #: offered, booked, confirmed, rescheduled, cancelled, checked_in, started, completed or
+    #: no_show.
+    kind: str
+    #: patient, staff or system.
+    actor: str
+    #: The member of staff. Null for the other two, and for what staff did before accounts.
+    actor_name: str | None
+    channel: str | None
+    #: Why, as it was written; for `offered`, how many dates.
+    reason: str | None
+    cancelled_by: str | None
+
+    @classmethod
+    def build(cls, change: Change, **more: Any) -> Self:
+        event = change.event
+        return cls(
+            at=event.occurred_at.astimezone(BOGOTA),
+            kind=event.kind,
+            actor=event.actor,
+            actor_name=change.actor_name,
+            channel=event.channel,
+            reason=event.reason,
+            cancelled_by=event.cancelled_by,
+            **more,
+        )
+
+
+class HistoryOut(ChangeOut):
+    #: Moving an appointment makes another one: which of them this happened to, and when that
+    #: one was for.
+    appointment_id: uuid.UUID
+    start: datetime
 
 
 class AppointmentOut(BaseModel):
@@ -271,6 +334,8 @@ class AppointmentOut(BaseModel):
     location_id: uuid.UUID
     location_name: str
     appointment_type: str
+    #: The newest thing that happened to it. Null when it is as the clinic's file brought it.
+    last_change: ChangeOut | None
 
     @classmethod
     def build(cls, view: AppointmentView) -> AppointmentOut:
@@ -296,6 +361,7 @@ class AppointmentOut(BaseModel):
             location_id=appointment.location_id,
             location_name=view.location_name,
             appointment_type=view.appointment_type_name,
+            last_change=ChangeOut.build(view.last_change) if view.last_change else None,
         )
 
 
@@ -337,7 +403,12 @@ class AuditEntryOut(BaseModel):
     occurred_at: datetime
     actor_kind: str
     actor_id: str | None
+    #: Who the account belongs to, when the actor is a member of staff.
+    actor_name: str | None
     patient_id: uuid.UUID | None
+    #: Null when the entry names no patient, or one deleted since.
+    patient_name: str | None
+    patient_document_masked: str | None
     action: str
     resource: str
     resource_id: str | None
@@ -348,16 +419,27 @@ class AuditEntryOut(BaseModel):
     processor_model: str | None
     fields_disclosed: list[str] | None
     zero_retention: bool | None
+    #: `denied` for an attempt that was refused, otherwise null: it was done.
+    outcome: str | None
+    detail: dict[str, Any] | None
     row_hash_prefix: str
 
     @classmethod
-    def build(cls, entry: AccessLogEntry) -> AuditEntryOut:
+    def build(
+        cls, entry: AccessLogEntry, *, actors: dict[str, str], patients: dict[uuid.UUID, Patient]
+    ) -> AuditEntryOut:
+        patient = patients.get(entry.patient_id) if entry.patient_id else None
         return cls(
             id=entry.id,
             occurred_at=entry.occurred_at,
             actor_kind=entry.actor_kind,
             actor_id=entry.actor_id,
+            actor_name=actors.get(entry.actor_id or ""),
             patient_id=entry.patient_id,
+            patient_name=(
+                f"{patient.given_names} {patient.family_names}".strip() if patient else None
+            ),
+            patient_document_masked=mask_tail(patient.document_number) if patient else None,
             action=entry.action,
             resource=entry.resource,
             resource_id=entry.resource_id,
@@ -368,6 +450,8 @@ class AuditEntryOut(BaseModel):
             processor_model=entry.processor_model,
             fields_disclosed=entry.fields_disclosed,
             zero_retention=entry.zero_retention,
+            outcome=entry.outcome,
+            detail=entry.detail,
             row_hash_prefix=entry.row_hash[:8].hex(),
         )
 
@@ -377,6 +461,13 @@ class ChainVerificationOut(BaseModel):
     intact: bool
     first_broken_id: int | None
     truncated_after_id: int | None
+    #: The oldest entry an external anchor witnessed that the log no longer holds as it was:
+    #: the whole log was rewritten.
+    rewritten_at_id: int | None
+    #: The newest entry an external anchor witnessed, when the log ends before it.
+    ends_before_id: int | None
+    #: External anchors compared. Zero: nothing outside the database vouches for the log.
+    external_anchors: int
 
     @classmethod
     def build(cls, verification: ChainVerification) -> ChainVerificationOut:
@@ -385,6 +476,9 @@ class ChainVerificationOut(BaseModel):
             intact=verification.intact,
             first_broken_id=verification.first_broken_id,
             truncated_after_id=verification.truncated_after_id,
+            rewritten_at_id=verification.rewritten_at_id,
+            ends_before_id=verification.ends_before_id,
+            external_anchors=verification.external_anchors,
         )
 
 
@@ -415,47 +509,98 @@ class SlotOut(BaseModel):
         )
 
 
+class CaseAppointmentOut(BaseModel):
+    """The appointment a case is about, as it stands now: one cancelled since says so."""
+
+    id: uuid.UUID
+    start: datetime
+    end: datetime
+    status: str
+    doctor_name: str
+    location_name: str
+    appointment_type: str
+
+    @classmethod
+    def build(cls, view: EscalationView) -> CaseAppointmentOut | None:
+        appointment = view.appointment
+        if appointment is None:
+            return None
+        start, end = appointment.during.lower, appointment.during.upper
+        return cls.model_validate(
+            {
+                "id": appointment.id,
+                "start": start and start.astimezone(BOGOTA),
+                "end": end and end.astimezone(BOGOTA),
+                "status": appointment.status,
+                "doctor_name": view.doctor_name,
+                "location_name": view.location_name,
+                "appointment_type": view.appointment_type_name,
+            }
+        )
+
+
+CaseOrigin = Literal["agent", "daily_check", "patient"]
+
+#: Who put a case in the queue, by its reason. The conversation agent opens all the others.
+_CASE_ORIGINS: Final[dict[str, CaseOrigin]] = {
+    EscalationReason.ATTENDANCE_UNRECORDED: "daily_check",
+    EscalationReason.PATIENT_ASKED_FOR_A_HUMAN: "patient",
+}
+
+
 class EscalationOut(BaseModel):
-    """One thing a human has to deal with.
+    """One thing a human has to deal with, and how it ended.
 
     `detail_es` is the Spanish sentence a receptionist reads and acts on; the
     reason code is what the queue is sorted and filtered by. The patient's name
-    is shown in full, as on every other screen -- it is the document, phone and
-    email that are masked, and an escalation carries none of those.
+    is shown in full, as on every other screen, and their document, phone and
+    email are masked: `POST /patients/{id}/contact` shows those for an open case.
     """
 
     id: uuid.UUID
     clinic_id: uuid.UUID
     reason: str
+    origin: CaseOrigin
     status: str
     detail_es: str
     context: dict[str, Any]
     created_at: datetime
     resolved_at: datetime | None
+    #: What was done about it and by whom. Null on a case closed before accounts existed.
+    resolution_note: str | None
+    resolved_by_name: str | None
     patient_id: uuid.UUID | None
     #: None when the escalation names no patient, which is itself a reason to
     #: escalate: somebody messaged the clinic and nobody knows who.
     patient_name: str | None
+    patient_document_masked: str | None
+    patient_phone_masked: str | None
+    patient_email_masked: str | None
     appointment_id: uuid.UUID | None
+    appointment: CaseAppointmentOut | None
 
     @classmethod
     def build(cls, view: EscalationView) -> EscalationOut:
-        row = view.escalation
-        name = None
-        if view.patient_given_names or view.patient_family_names:
-            name = " ".join(
-                part for part in (view.patient_given_names, view.patient_family_names) if part
-            )
+        row, patient = view.escalation, view.patient
         return cls(
             id=row.id,
             clinic_id=row.clinic_id,
             reason=str(row.reason),
+            origin=_CASE_ORIGINS.get(row.reason, "agent"),
             status=str(row.status),
             detail_es=row.detail_es,
             context=dict(row.context or {}),
             created_at=row.created_at,
             resolved_at=row.resolved_at,
+            resolution_note=row.resolution_note,
+            resolved_by_name=view.resolved_by_name,
             patient_id=row.patient_id,
-            patient_name=name,
+            patient_name=(
+                f"{patient.given_names} {patient.family_names}".strip() if patient else None
+            ),
+            patient_document_masked=mask_tail(patient.document_number) if patient else None,
+            patient_phone_masked=mask_tail(patient.phone_e164) if patient else None,
+            patient_email_masked=mask_email(patient.email) if patient else None,
             appointment_id=row.appointment_id,
+            appointment=CaseAppointmentOut.build(view),
         )

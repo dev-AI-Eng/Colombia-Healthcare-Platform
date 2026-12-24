@@ -5,14 +5,19 @@ security enforces the same boundary in the database (see src/core/tenancy.py),
 so a mistake here returns nothing rather than another clinic's data.
 
 Functions that return patient rows record one audit entry per patient returned,
-in the caller's transaction.
+in the caller's transaction. `patients_by_id` and `lock_patient` are the exceptions,
+and say why.
 """
 
 from __future__ import annotations
 
+import re
+import unicodedata
 import uuid
+from collections.abc import Collection, Mapping
+from typing import Any, Final
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
@@ -21,6 +26,10 @@ from src.core.crypto import blind_index
 from src.core.pagination import PageRequest, PageResult, fetch_page
 from src.core.text import LIKE_ESCAPE, contains_pattern
 from src.registry.models import Clinic, Doctor, Location, Patient
+
+#: How many patients a search by name shows. More than this is a search to narrow, not a
+#: list to page through, and the total says so.
+NAME_MATCHES_SHOWN: Final = 20
 
 
 async def list_clinics(session: AsyncSession) -> list[Clinic]:
@@ -68,55 +77,165 @@ async def get_doctor(
     return doctor
 
 
+def _active_patients(clinic_id: uuid.UUID) -> Select[tuple[Patient]]:
+    """The clinic's patients who were not deleted: what every query below starts from."""
+    return select(Patient).where(Patient.clinic_id == clinic_id, Patient.deleted_at.is_(None))
+
+
+def _access(patient: Patient, **more: Any) -> Access:
+    return Access(resource="patients", resource_id=str(patient.id), patient_id=patient.id, **more)
+
+
 async def list_patients(
     session: AsyncSession,
     *,
     clinic_id: uuid.UUID,
     page: PageRequest,
+    name: str | None = None,
     phone_e164: str | None = None,
     document_number: str | None = None,
 ) -> PageResult[Patient]:
-    """Active patients of the clinic, oldest first.
+    """Active patients of the clinic, oldest first; by name, the first matches in name order.
 
-    Names and identifiers are encrypted, so there is no text search. `phone_e164`
-    and `document_number` are exact matches through the blind indexes.
+    `phone_e164` and `document_number` are exact matches through the blind indexes. `name` is
+    a part of the name (`_named`), and `page` does not apply to it.
+
+    A search is recorded even when it finds nobody, because whether somebody is a patient here
+    is itself something a search tells. What was typed is not recorded.
     """
-    statement = (
-        select(Patient)
-        .where(Patient.clinic_id == clinic_id, Patient.deleted_at.is_(None))
-        .order_by(Patient.created_at, Patient.id)
-    )
+    statement = _active_patients(clinic_id)
     if phone_e164:
         statement = statement.where(Patient.phone_e164_bidx == blind_index(phone_e164))
     if document_number:
         statement = statement.where(Patient.document_number_bidx == blind_index(document_number))
 
-    rows, total = await fetch_page(session, statement, page)
-    patients = [row[0] for row in rows]
-    await record_accesses(
-        session,
-        AccessAction.READ,
-        [Access(resource="patients", resource_id=str(p.id), patient_id=p.id) for p in patients],
-    )
+    if name:
+        page = PageRequest(limit=NAME_MATCHES_SHOWN)
+        matches = await _named(session, statement, name)
+        total = len(matches)
+        shown = await patients_by_id(
+            session, clinic_id=clinic_id, patient_ids=matches[: page.limit]
+        )
+        patients = [shown[found] for found in matches[: page.limit] if found in shown]
+    else:
+        rows, total = await fetch_page(
+            session, statement.order_by(Patient.created_at, Patient.id), page
+        )
+        patients = [row[0] for row in rows]
+
+    accesses = [_access(patient) for patient in patients]
+    typed = {"name": name, "phone": phone_e164, "document_number": document_number}
+    if search := ", ".join(field for field, value in typed.items() if value):
+        accesses.insert(0, Access(resource="patients", detail={"search": search, "matches": total}))
+    await record_accesses(session, AccessAction.READ, accesses)
     return PageResult(items=patients, total=total, limit=page.limit, offset=page.offset)
+
+
+def _plain(text: str) -> str:
+    """Without accents or case, to compare: "Núñez" and "nunez" are the same search."""
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+async def _named(
+    session: AsyncSession, statement: Select[tuple[Patient]], name: str
+) -> list[uuid.UUID]:
+    """The patients whose full name holds every word of `name`, in name order.
+
+    Each word may be part of one ("fer gom" finds Fernanda Gómez), in any order.
+    """
+    # ponytail: decrypts every name of the clinic on each search, because an encrypted name
+    # has nothing to search by. When a clinic outgrows it, a table of blind-indexed name
+    # tokens is the way out, at the price of matching whole words or fixed prefixes only.
+    names = await session.execute(
+        statement.with_only_columns(Patient.id, Patient.given_names, Patient.family_names)
+    )
+    words = re.findall(r"\w+", _plain(name))
+    matches = []
+    for patient_id, given, family in names.tuples():
+        full_name = _plain(f"{given} {family}")
+        if all(word in full_name for word in words):
+            matches.append((full_name, patient_id))
+    return [patient_id for _, patient_id in sorted(matches)]
 
 
 async def get_patient(
     session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
 ) -> Patient | None:
     """An active patient of the clinic. Records the access only when one is returned."""
-    patient = await session.scalar(
-        select(Patient).where(
-            Patient.id == patient_id,
-            Patient.clinic_id == clinic_id,
-            Patient.deleted_at.is_(None),
+    patient = await session.scalar(_active_patients(clinic_id).where(Patient.id == patient_id))
+    if patient is not None:
+        await record_access(session, AccessAction.READ, _access(patient))
+    return patient
+
+
+async def disclose_patient(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    fields: Collection[str],
+    case_id: uuid.UUID | None,
+) -> Patient | None:
+    """An active patient whose `fields` are about to be shown to a person in full (ADR-13).
+
+    The entry names the fields that hold something, and the pending case it was for.
+    """
+    patient = await session.scalar(_active_patients(clinic_id).where(Patient.id == patient_id))
+    if patient is not None:
+        shown = tuple(field for field in fields if getattr(patient, field) is not None)
+        detail = {"case": str(case_id)} if case_id else None
+        await record_access(
+            session,
+            AccessAction.DISCLOSE,
+            _access(patient, fields_disclosed=shown, detail=detail),
         )
-    )
-    if patient is None:
-        return None
-    await record_access(
-        session,
-        AccessAction.READ,
-        Access(resource="patients", resource_id=str(patient.id), patient_id=patient.id),
+    return patient
+
+
+async def lock_patient(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
+) -> Patient | None:
+    """An active patient, held until the transaction ends, for a change to what they have here.
+
+    Records nothing: whoever makes the change records it. `key_share`, so that an appointment
+    being booked for them at that moment does not deadlock with it (see accounts/service.py).
+    """
+    patient: Patient | None = await session.scalar(
+        _active_patients(clinic_id).where(Patient.id == patient_id).with_for_update(key_share=True)
     )
     return patient
+
+
+async def update_patient(
+    session: AsyncSession, patient: Patient, values: Mapping[str, str | None]
+) -> None:
+    """Correct a patient returned by `lock_patient`.
+
+    The entry names the fields that changed, never a value. A correction that changes nothing
+    is recorded as what it was: a look at the patient.
+    """
+    changed = [field for field, value in values.items() if getattr(patient, field) != value]
+    for field in changed:
+        setattr(patient, field, values[field])
+    patient.phone_e164_bidx = blind_index(patient.phone_e164) if patient.phone_e164 else None
+    await record_access(
+        session,
+        AccessAction.UPDATE if changed else AccessAction.READ,
+        _access(patient, detail={"changed": ", ".join(changed)} if changed else None),
+    )
+
+
+async def patients_by_id(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, Patient]:
+    """The active patients among these ids, to put a name to rows already read.
+
+    Records nothing itself, unlike the functions above: the caller has recorded reading the
+    rows that name them. The audit screen is why. An entry per patient shown would make every
+    look at the log add a page to it.
+    """
+    if not patient_ids:
+        return {}
+    found = await session.scalars(_active_patients(clinic_id).where(Patient.id.in_(patient_ids)))
+    return {patient.id: patient for patient in found}

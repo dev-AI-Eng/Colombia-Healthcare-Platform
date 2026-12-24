@@ -17,6 +17,7 @@ from enum import StrEnum
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, LargeBinary, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
+from src.core.crypto import EncryptedString
 from src.core.db import Base, string_enum
 
 
@@ -99,7 +100,8 @@ class Consent(Base):
     evidence_kind: Mapped[EvidenceKind] = mapped_column(
         string_enum(EvidenceKind, "evidence_kind_valid")
     )
-    # Reference to the stored evidence, such as an object-storage key.
-    evidence_ref: Mapped[str | None] = mapped_column(String(500))
+    # Where the evidence is kept: a folder and page, a recording. Encrypted: staff type it, so
+    # it may name the patient.
+    evidence_ref: Mapped[str | None] = mapped_column(EncryptedString)
     policy_version: Mapped[str] = mapped_column(String(40))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

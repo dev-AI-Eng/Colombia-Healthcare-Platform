@@ -46,7 +46,9 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSTZRANGE, ExcludeConstraint, Range
 from sqlalchemy.orm import Mapped, mapped_column
 
+from src.core.crypto import EncryptedString
 from src.core.db import Base, string_enum
+from src.scheduling.availability import Exception_, Rule
 
 
 class AppointmentStatus(StrEnum):
@@ -128,6 +130,16 @@ class AvailabilityRule(Base):
     valid_until: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
+    def rule(self) -> Rule:
+        """This row as `availability` computes with it."""
+        return Rule(
+            weekday=self.weekday,
+            start=self.start_time,
+            end=self.end_time,
+            valid_from=self.valid_from,
+            valid_until=self.valid_until,
+        )
+
 
 class AvailabilityException(Base):
     """A dated change to a doctor's availability.
@@ -155,6 +167,12 @@ class AvailabilityException(Base):
     start_time: Mapped[time | None] = mapped_column(Time)
     end_time: Mapped[time | None] = mapped_column(Time)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    def exception(self) -> Exception_:
+        """This row as `availability` computes with it."""
+        return Exception_(
+            on_date=self.on_date, kind=str(self.kind), start=self.start_time, end=self.end_time
+        )
 
 
 class Menu(StrEnum):
@@ -343,6 +361,11 @@ class Escalation(Base):
                 "reason = 'attendance_unrecorded' AND appointment_id IS NOT NULL"
             ),
         ),
+        ForeignKeyConstraint(
+            ["clinic_id", "resolved_by"],
+            ["app.users.clinic_id", "app.users.id"],
+            name="fk_escalations_clinic_id_resolved_by_users",
+        ),
         # The same rule for the no-reply ladder: one case per appointment, decided by the
         # database, so two workers climbing at once raise one case and not two.
         Index(
@@ -368,6 +391,10 @@ class Escalation(Base):
     context: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # What was done about it, and by whom. Null on cases closed before accounts existed.
+    # Encrypted: free text about one patient.
+    resolution_note: Mapped[str | None] = mapped_column(EncryptedString)
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column()
 
 
 class AppointmentEventKind(StrEnum):
@@ -392,6 +419,9 @@ class AppointmentEventKind(StrEnum):
     STARTED = "started"
     COMPLETED = "completed"
     NO_SHOW = "no_show"
+    #: Made in the dashboard. An imported appointment has no event for being made: its
+    #: import is what the log records.
+    BOOKED = "booked"
 
 
 class CancelledBy(StrEnum):
@@ -422,14 +452,18 @@ class AppointmentEvent(Base):
     `actor` records who caused it, and is deliberately coarse: `patient`,
     `staff` or `system`. A patient cancelling and a receptionist cancelling are
     different facts about the clinic, and the funnel is misleading if they are
-    the same row. It is not a user id -- M5 brings accounts, and until then
-    there is no id to record.
+    the same row. `actor_user_id` says which member of staff.
     """
 
     __tablename__ = "appointment_events"
     __table_args__ = (
         Index("ix_appointment_events_clinic_id_occurred_at", "clinic_id", "occurred_at"),
         Index("ix_appointment_events_appointment_id", "appointment_id"),
+        ForeignKeyConstraint(
+            ["clinic_id", "actor_user_id"],
+            ["app.users.clinic_id", "app.users.id"],
+            name="fk_appointment_events_clinic_id_actor_user_id_users",
+        ),
         {"schema": "app"},
     )
 
@@ -445,6 +479,8 @@ class AppointmentEvent(Base):
         string_enum(AppointmentEventKind, "kind_valid")
     )
     actor: Mapped[str] = mapped_column(String(16))
+    # Null unless the actor is staff, and on events from before accounts existed.
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column()
     # Through which door: whatsapp, sms, email, staff_web, simulator or system. Null only
     # for rows written before this column existed; every new event states one.
     channel: Mapped[str | None] = mapped_column(String(16))

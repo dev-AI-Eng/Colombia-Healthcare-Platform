@@ -2,8 +2,9 @@
 
 Every function takes the clinic explicitly; row-level security enforces the same
 boundary in the database. Consents and bindings are patient data, so every
-function records one audit entry per record returned, and none of them returns
-records belonging to a soft-deleted patient.
+function records one audit entry per record returned or changed, and none of them
+returns records belonging to a soft-deleted patient. The ones that take a `Patient`
+trust that the caller found it active.
 """
 
 from __future__ import annotations
@@ -17,8 +18,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_accesses
+from src.core.crypto import blind_index
 from src.core.pagination import PageRequest, PageResult, fetch_page
-from src.identity.models import Consent, ConsentPurpose, PhoneBinding
+from src.identity.models import (
+    BindingRelationship,
+    Consent,
+    ConsentChannel,
+    ConsentPurpose,
+    EvidenceKind,
+    PhoneBinding,
+)
 from src.registry.models import Patient
 
 
@@ -98,6 +107,38 @@ async def list_patient_consents(
     return consents
 
 
+async def record_consent(
+    session: AsyncSession,
+    *,
+    patient: Patient,
+    purpose: ConsentPurpose,
+    channel: ConsentChannel,
+    evidence_kind: EvidenceKind,
+    evidence_ref: str | None,
+    policy_version: str,
+    now: dt.datetime,
+) -> Consent:
+    """An authorization the patient has just given to a member of staff."""
+    consent = Consent(
+        clinic_id=patient.clinic_id,
+        patient_id=patient.id,
+        purpose=purpose,
+        channel=channel,
+        granted_at=now,
+        evidence_kind=evidence_kind,
+        evidence_ref=evidence_ref,
+        policy_version=policy_version,
+    )
+    session.add(consent)
+    await session.flush()
+    await record_accesses(
+        session,
+        AccessAction.CREATE,
+        [Access(resource="consents", resource_id=str(consent.id), patient_id=patient.id)],
+    )
+    return consent
+
+
 async def withdraw_consents(
     session: AsyncSession,
     *,
@@ -136,11 +177,72 @@ async def withdraw_consents(
         session,
         AccessAction.UPDATE,
         [
-            Access(resource="consents", resource_id=str(c.id), patient_id=c.patient_id)
+            Access(
+                resource="consents",
+                resource_id=str(c.id),
+                patient_id=c.patient_id,
+                detail={"changed": "revoked_at"},
+            )
             for c in consents
         ],
     )
     return consents
+
+
+async def move_phone(
+    session: AsyncSession, *, patient: Patient, phone_e164: str, now: dt.datetime
+) -> None:
+    """Recognise the patient at this number, and no longer at the one their record holds.
+
+    Call it before the record changes, because that is where the old number is. Only this
+    patient's bindings are touched: a relative who shares the old number is still recognised
+    at it (ADR-18). A new binding keeps the relationship of the one it replaces and is not
+    marked verified, because all that happened is that somebody typed it.
+    """
+    own = await session.scalars(
+        select(PhoneBinding).where(
+            PhoneBinding.clinic_id == patient.clinic_id, PhoneBinding.patient_id == patient.id
+        )
+    )
+    bindings = {binding.phone_e164_bidx: binding for binding in own}
+    index = blind_index(phone_e164)
+    old, new = bindings.get(patient.phone_e164_bidx or b""), bindings.get(index)
+
+    if new is None:
+        new = PhoneBinding(
+            clinic_id=patient.clinic_id,
+            phone_e164_bidx=index,
+            patient_id=patient.id,
+            relationship_kind=old.relationship_kind if old else BindingRelationship.SELF,
+        )
+        session.add(new)
+        await session.flush()
+        await record_accesses(
+            session,
+            AccessAction.CREATE,
+            [Access(resource="phone_bindings", resource_id=str(new.id), patient_id=patient.id)],
+        )
+
+    changed = []
+    if new.revoked_at is not None:
+        new.revoked_at = None
+        changed.append(new)
+    if old is not None and old is not new and old.revoked_at is None:
+        old.revoked_at = now
+        changed.append(old)
+    await record_accesses(
+        session,
+        AccessAction.UPDATE,
+        [
+            Access(
+                resource="phone_bindings",
+                resource_id=str(binding.id),
+                patient_id=patient.id,
+                detail={"changed": "revoked_at"},
+            )
+            for binding in changed
+        ],
+    )
 
 
 async def list_patient_bindings(

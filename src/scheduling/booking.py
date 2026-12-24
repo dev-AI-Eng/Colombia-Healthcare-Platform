@@ -43,7 +43,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
-from src.scheduling.availability import Exception_, Rule, open_windows
+from src.registry.models import Doctor
+from src.scheduling.availability import Exception_, Rule, fits, open_windows
 from src.scheduling.events import (
     ACTOR_PATIENT,
     ACTOR_STAFF,
@@ -72,6 +73,9 @@ LOST_RACE_SQLSTATES: Final = frozenset({"23P01", "40P01"})
 
 #: A redelivered webhook carrying an `idempotency_key` already used.
 UNIQUE_VIOLATION: Final = "23505"
+
+#: The patient, the doctor, the site or the type is not one of this clinic's.
+FOREIGN_KEY_VIOLATION: Final = "23503"
 
 #: How long an offered slot is held while the patient decides. ADR-17 makes
 #: this per-clinic eventually; until clinics can configure it, fifteen minutes
@@ -188,6 +192,11 @@ async def _insert(session: AsyncSession, appointment: Appointment) -> BookingRes
                     # caller would believe it had booked what it asked for.
                     raise KeyReused(appointment.idempotency_key) from error
                 return BookingResult(Outcome.DUPLICATE, existing)
+        if state == FOREIGN_KEY_VIOLATION:
+            raise Ineligible(
+                "a record this appointment names is not in this clinic",
+                "El paciente, el profesional, la sede o el tipo de cita no existe en esta clínica.",
+            ) from error
         raise
     return BookingResult(Outcome.BOOKED, appointment)
 
@@ -245,11 +254,15 @@ async def check_eligible(
     end: dt.datetime,
     now: dt.datetime,
     location_id: uuid.UUID | None = None,
+    any_time: bool = False,
 ) -> None:
     """Raise `Ineligible` unless the clinic actually offers this time.
 
-    Checks what the constraint cannot: the appointment type's duration, the
-    doctor's weekly rules, the dated exceptions, and Colombian public holidays.
+    Checks what the constraint cannot: that the doctor still works here, the
+    appointment type's duration, the doctor's weekly rules, the dated exceptions,
+    and Colombian public holidays. `any_time` is a member of staff deciding when:
+    it skips the clock and the hours, and nothing else.
+
     What it deliberately does *not* check is whether the time is still free --
     that is the constraint's job, decided at the moment of writing, and asking
     here would be the check-then-act race this module exists to avoid.
@@ -258,7 +271,7 @@ async def check_eligible(
     appointment is eligible and then loses the race, which is the correct pair
     of answers: the clinic does work then, and somebody else got there first.
     """
-    if start < now:
+    if start < now and not any_time:
         # `now` was accepted by this function, threaded through three call
         # sites and the HTTP layer, and never read -- so nothing refused a
         # booking in the past. `availability.bookable_slots` drops a past slot
@@ -269,14 +282,23 @@ async def check_eligible(
         # was already behind the clock -- a dead row still occupying the
         # exclusion constraint until a sweep ran.
         #
-        # Transcribing genuine history is what `override_reason` is for, which
-        # is how the spreadsheet importer books; this refusal does not apply to
-        # it, because the caller states that intent explicitly.
+        # Writing down a visit that already happened is a decision a person
+        # makes, with a reason (`override_reason`), and what the importer does
+        # (`transcribed`); neither reaches here.
         local = start.astimezone(BOGOTA)
         raise Ineligible(
             f"{start.isoformat()} is before {now.isoformat()}",
             f"Esa hora ya pasó ({local.strftime('%d/%m/%Y %I:%M %p').lower()}). "
             f"Elija una hora futura.",
+        )
+
+    works_here = await session.scalar(
+        select(Doctor.active).where(Doctor.clinic_id == clinic_id, Doctor.id == doctor_id)
+    )
+    if not works_here:
+        raise Ineligible(
+            f"doctor {doctor_id} is not active in this clinic",
+            "Ese profesional no atiende en esta clínica.",
         )
 
     appointment_type = await session.get(AppointmentType, appointment_type_id)
@@ -295,6 +317,8 @@ async def check_eligible(
             f"{appointment_type.duration_minutes} minutos. "
             f"La solicitud pedía {minutes:g}.",
         )
+    if any_time:
+        return
 
     local = start.astimezone(BOGOTA)
     day = local.date()
@@ -309,12 +333,8 @@ async def check_eligible(
             f"El profesional no atiende el {local.strftime('%d/%m/%Y')}.",
         )
 
-    # The requested interval has to sit inside one open window, not merely
-    # touch one: an appointment that starts at 11:50 in hours ending at 12:00
-    # runs twenty minutes past closing.
-    for window_start, window_end in (w.as_instants() for w in windows):
-        if window_start <= start and end <= window_end:
-            return
+    if fits(windows, start, end):
+        return
 
     offered = ", ".join(f"{w.start:%H:%M}-{w.end:%H:%M}" for w in windows)
     raise Ineligible(
@@ -350,17 +370,7 @@ async def _rules_for(
     )
     if location_id is not None:
         stmt = stmt.where(AvailabilityRule.location_id == location_id)
-    rows = await session.scalars(stmt)
-    return [
-        Rule(
-            weekday=r.weekday,
-            start=r.start_time,
-            end=r.end_time,
-            valid_from=r.valid_from,
-            valid_until=r.valid_until,
-        )
-        for r in rows
-    ]
+    return [row.rule() for row in await session.scalars(stmt)]
 
 
 async def _exceptions_for(
@@ -373,10 +383,7 @@ async def _exceptions_for(
             AvailabilityException.on_date == day,
         )
     )
-    return [
-        Exception_(on_date=e.on_date, kind=str(e.kind), start=e.start_time, end=e.end_time)
-        for e in rows
-    ]
+    return [row.exception() for row in rows]
 
 
 async def _reclaim_expired_holds(
@@ -443,6 +450,7 @@ async def book(
     idempotency_key: str | None = None,
     now: dt.datetime | None = None,
     override_reason: str | None = None,
+    transcribed: bool = False,
 ) -> BookingResult:
     """Book one appointment, or report that the time is taken.
 
@@ -456,12 +464,18 @@ async def book(
 
     `override_reason` is the authorised manual booking the report asks for: a
     receptionist squeezing a patient in outside hours is a real thing a clinic
-    does, so it is a named operation with a reason recorded in the audit entry,
-    not a silent bypass. The reason is required, not optional, so an override
-    cannot happen by forgetting an argument.
+    does, so it is a named operation with a reason, not a silent bypass. It
+    skips the clinic's hours, never the overlap or the duration. The reason goes
+    in the appointment's history, beside who gave it, and the audit log marks the
+    booking as an override without repeating the text.
 
-    The audit entry is written only on success, inside the same transaction as
-    the appointment, so the log never claims a booking that did not happen.
+    `transcribed` is the importer writing down an appointment the clinic already
+    had: nothing about it is checked but the overlap, and it leaves no `booked`
+    event, because nobody booked it here.
+
+    The event and the audit entry are written only on success, inside the same
+    transaction as the appointment, so neither claims a booking that did not
+    happen.
     """
     if end <= start:
         raise ValueError("an appointment must end after it starts")
@@ -471,7 +485,7 @@ async def book(
         raise ValueError("use `hold` to create a hold, which needs an expiry")
 
     moment = now or dt.datetime.now(tz=dt.UTC)
-    if override_reason is None:
+    if not transcribed:
         await check_eligible(
             session,
             clinic_id=clinic_id,
@@ -481,6 +495,7 @@ async def book(
             start=start,
             end=end,
             now=moment,
+            any_time=override_reason is not None,
         )
 
     # QA finding 2: an expired hold still blocks the constraint, so it is
@@ -518,22 +533,35 @@ async def book(
                 patient_id=patient_id,
             ),
         )
-        if override_reason is not None:
-            # A second entry, against its own resource, so an auditor can ask
-            # "which bookings bypassed the clinic's hours" and get an answer
-            # without reading every appointment. The reason is the staff
-            # member's own words; it is not patient data and is stored as given.
-            await record_access(
+        if not transcribed:
+            await record_event(
                 session,
-                AccessAction.CREATE,
-                Access(
-                    resource="appointment_overrides",
-                    resource_id=str(result.appointment.id),
-                    patient_id=patient_id,
-                    fields_disclosed=(f"reason={override_reason}",),
-                ),
+                appointment=result.appointment,
+                kind=AppointmentEventKind.BOOKED,
+                actor=ACTOR_STAFF,
+                channel=CHANNEL_STAFF_WEB,
+                reason=override_reason,
             )
+        if override_reason is not None:
+            await _record_override(session, result.appointment)
     return result
+
+
+async def _record_override(session: AsyncSession, appointment: Appointment) -> None:
+    """A second entry, against its own resource, so an auditor can ask "which bookings
+    bypassed the clinic's hours" and get an answer without reading every appointment.
+
+    Not the reason: it is free text, it may name somebody, and this log cannot be corrected.
+    """
+    await record_access(
+        session,
+        AccessAction.CREATE,
+        Access(
+            resource="appointment_overrides",
+            resource_id=str(appointment.id),
+            patient_id=appointment.patient_id,
+        ),
+    )
 
 
 async def hold(
@@ -549,7 +577,6 @@ async def hold(
     now: dt.datetime,
     minutes: int = DEFAULT_HOLD_MINUTES,
     idempotency_key: str | None = None,
-    override_reason: str | None = None,
     replaces_appointment_id: uuid.UUID | None = None,
 ) -> BookingResult:
     """Hold a slot while the patient decides (ADR-17).
@@ -576,17 +603,16 @@ async def hold(
 
     # QA finding 3 applies to a hold as much as a booking: a hold the clinic
     # would never honour still blocks the slot for everyone else.
-    if override_reason is None:
-        await check_eligible(
-            session,
-            clinic_id=clinic_id,
-            doctor_id=doctor_id,
-            appointment_type_id=appointment_type_id,
-            location_id=location_id,
-            start=start,
-            end=end,
-            now=now,
-        )
+    await check_eligible(
+        session,
+        clinic_id=clinic_id,
+        doctor_id=doctor_id,
+        appointment_type_id=appointment_type_id,
+        location_id=location_id,
+        start=start,
+        end=end,
+        now=now,
+    )
 
     # An expired hold still blocks the constraint, and the slot search already
     # calls its slot free, so a reschedule offer over a lapsed, unswept hold was
@@ -666,6 +692,38 @@ async def confirm_hold(
     return BookingResult(Outcome.BOOKED, held)
 
 
+async def confirm_attendance(
+    session: AsyncSession, *, appointment: Appointment, actor: str, channel: str
+) -> None:
+    """A `scheduled` appointment becomes `confirmed`: the patient said they will come, in a
+    message or by phone to reception. The caller holds the row locked.
+
+    Dates still held to replace it go back: whoever keeps the appointment is not moving it.
+    """
+    if appointment.status is not AppointmentStatus.SCHEDULED:
+        raise ValueError(f"a {appointment.status} appointment has no attendance to confirm")
+    appointment.status = AppointmentStatus.CONFIRMED
+    await session.flush()
+    # ADR-14, in this transaction.
+    await record_event(
+        session,
+        appointment=appointment,
+        kind=AppointmentEventKind.CONFIRMED,
+        actor=actor,
+        channel=channel,
+    )
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(
+            resource="appointments",
+            resource_id=str(appointment.id),
+            patient_id=appointment.patient_id,
+        ),
+    )
+    await release_offers(session, clinic_id=appointment.clinic_id, appointment_id=appointment.id)
+
+
 async def release_hold(
     session: AsyncSession, *, clinic_id: uuid.UUID, appointment_id: uuid.UUID
 ) -> bool:
@@ -709,9 +767,10 @@ async def release_offers(
     """Give back every offered slot held to replace this appointment.
 
     Called when the patient picks one (the rest go back), asks for other
-    times (a fresh offer replaces the old one), or confirms or cancels the
-    appointment instead. Deleted like any unaccepted hold (`release_hold`):
-    an offer nobody took is not part of the patient's history.
+    times (a fresh offer replaces the old one), and whenever the appointment is
+    confirmed, cancelled or moved, by the patient or by staff. Deleted like any
+    unaccepted hold (`release_hold`): an offer nobody took is not part of the
+    patient's history.
     """
     stmt = (
         select(Appointment)
@@ -744,6 +803,7 @@ async def move_into_hold(
     hold_id: uuid.UUID,
     now: dt.datetime,
     channel: str,
+    actor: str = ACTOR_PATIENT,
 ) -> BookingResult:
     """Complete a reschedule onto a slot that was held as an offer.
 
@@ -758,7 +818,8 @@ async def move_into_hold(
     no longer active. The conversation then offers again (ADR-17).
 
     The new appointment is `confirmed`, not `scheduled`: the patient chose
-    this exact time in the same message, which is a confirmation.
+    this exact time, in the same message or by phone to the member of staff who
+    is the `actor`, which is a confirmation.
     """
     held = (
         await session.execute(
@@ -794,27 +855,29 @@ async def move_into_hold(
 
     held.status = AppointmentStatus.CONFIRMED
     held.expires_at = None
-    # The reply to this pick states the new appointment in full, so it is its first message:
-    # no other goes out, and a new date less than 48 hours away gets no reminder either.
-    held.first_message_sent_at = now
+    if actor == ACTOR_PATIENT:
+        # The reply to this pick states the new appointment in full, so it is its first
+        # message: no other goes out, and a new date less than 48 hours away gets no reminder
+        # either. Whoever chose by phone gets that message from the dispatcher.
+        held.first_message_sent_at = now
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
     await session.flush()
-    # ADR-14, in this transaction. The move is the patient's own choice, and the two
-    # rows tell the story the funnel counts: the original was moved, the new one is
-    # confirmed. Before this the conversation's reschedule left no event at all.
+    # ADR-14, in this transaction. The two rows tell the story the funnel counts: the
+    # original was moved, the new one is confirmed. Before this the conversation's
+    # reschedule left no event at all.
     await record_event(
         session,
         appointment=original,
         kind=AppointmentEventKind.RESCHEDULED,
-        actor=ACTOR_PATIENT,
+        actor=actor,
         channel=channel,
     )
     await record_event(
         session,
         appointment=held,
         kind=AppointmentEventKind.CONFIRMED,
-        actor=ACTOR_PATIENT,
+        actor=actor,
         channel=channel,
     )
     for row in (held, original):
@@ -906,6 +969,7 @@ async def cancel(
         AccessAction.UPDATE,
         Access(resource="appointments", resource_id=str(found.id), patient_id=found.patient_id),
     )
+    await release_offers(session, clinic_id=clinic_id, appointment_id=found.id)
     return True
 
 
@@ -916,6 +980,8 @@ async def reschedule(
     appointment_id: uuid.UUID,
     start: dt.datetime,
     end: dt.datetime,
+    doctor_id: uuid.UUID | None = None,
+    location_id: uuid.UUID | None = None,
     idempotency_key: str | None = None,
     actor: str = ACTOR_STAFF,
     channel: str = CHANNEL_STAFF_WEB,
@@ -924,10 +990,17 @@ async def reschedule(
 ) -> BookingResult:
     """Move an appointment to a new time, or report the new time is taken.
 
+    With the same doctor at the same site unless another is given.
+    `override_reason` is what it is for `book`.
+
     The new appointment is written *before* the old one is released, which is
     the order that matters: releasing first would open the original time to
     another patient while this one might still fail, leaving the patient with
     no appointment at all. If the new time is taken, nothing changed.
+
+    The dates held to replace this appointment go back first, because the new
+    time may be one of them: the patient was offered five by message and called
+    to say which.
 
     The old row becomes `rescheduled` rather than being deleted, so the history
     shows the move. It is locked for the whole operation, so two concurrent
@@ -954,6 +1027,8 @@ async def reschedule(
                 or replayed.rescheduled_from_appointment_id != original.id
                 or replayed.during.lower != start
                 or replayed.during.upper != end
+                or replayed.doctor_id != (doctor_id or original.doctor_id)
+                or replayed.location_id != (location_id or original.location_id)
             ):
                 raise KeyReused(idempotency_key)
             return BookingResult(Outcome.DUPLICATE, replayed)
@@ -964,39 +1039,44 @@ async def reschedule(
     if end <= start:
         raise ValueError("an appointment must end after it starts")
 
+    moment = now or dt.datetime.now(tz=dt.UTC)
+    to_doctor = doctor_id or original.doctor_id
+    to_location = location_id or original.location_id
     # The destination has to be a time the clinic offers, same as a new
     # booking: a move is a booking with an extra step, and the reviewer found
     # it was the looser of the two paths.
-    if override_reason is None:
-        await check_eligible(
-            session,
-            clinic_id=clinic_id,
-            doctor_id=original.doctor_id,
-            appointment_type_id=original.appointment_type_id,
-            # A move keeps the site, so the destination has to be a time the
-            # doctor works *there* -- the original's location, not any of them.
-            location_id=original.location_id,
-            start=start,
-            end=end,
-            now=now or dt.datetime.now(tz=dt.UTC),
-        )
+    await check_eligible(
+        session,
+        clinic_id=clinic_id,
+        doctor_id=to_doctor,
+        appointment_type_id=original.appointment_type_id,
+        # A time the doctor works *there*, not at any of the sites.
+        location_id=to_location,
+        start=start,
+        end=end,
+        now=moment,
+        any_time=override_reason is not None,
+    )
 
+    # Undone if the new time is taken, so a refused move gives nothing back.
+    attempt = await session.begin_nested()
+    await release_offers(session, clinic_id=clinic_id, appointment_id=original.id)
     # The destination may be a slot whose hold lapsed and has not been swept.
     await _reclaim_expired_holds(
         session,
         clinic_id=clinic_id,
-        doctor_id=original.doctor_id,
+        doctor_id=to_doctor,
         start=start,
         end=end,
-        now=now or dt.datetime.now(tz=dt.UTC),
+        now=moment,
     )
     result = await _insert(
         session,
         Appointment(
             clinic_id=original.clinic_id,
             patient_id=original.patient_id,
-            doctor_id=original.doctor_id,
-            location_id=original.location_id,
+            doctor_id=to_doctor,
+            location_id=to_location,
             appointment_type_id=original.appointment_type_id,
             during=Range(start, end),
             status=AppointmentStatus.SCHEDULED,
@@ -1013,7 +1093,9 @@ async def reschedule(
         # appointment as this move's result (QA finding 5).
         raise KeyReused(idempotency_key or "")
     if result.outcome is not Outcome.BOOKED or result.appointment is None:
+        await attempt.rollback()
         return result  # the new time was taken; the original is untouched
+    await attempt.commit()
 
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
@@ -1027,6 +1109,7 @@ async def reschedule(
         kind=AppointmentEventKind.RESCHEDULED,
         actor=actor,
         channel=channel,
+        reason=override_reason,
     )
     # QA finding 11: both halves of the move, not only the new row. An auditor
     # reading the log saw an appointment appear and nothing explaining where
@@ -1054,4 +1137,6 @@ async def reschedule(
             patient_id=original.patient_id,
         ),
     )
+    if override_reason is not None:
+        await _record_override(session, result.appointment)
     return result

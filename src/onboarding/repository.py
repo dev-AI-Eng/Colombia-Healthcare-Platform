@@ -33,10 +33,11 @@ from sqlalchemy import func as sa_func
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.audit.context import AccessAction
+from src.audit.context import AccessAction, get_context
 from src.audit.service import Access, record_accesses
 from src.core.crypto import blind_index
 from src.core.timezones import BOGOTA
+from src.identity import repository as identity
 from src.identity.models import Consent, ConsentChannel, ConsentPurpose, EvidenceKind
 from src.onboarding.canonical import Entity
 from src.onboarding.matcher import normalize_header
@@ -86,7 +87,6 @@ async def create_session(
     file_size: int,
     file_sha256: str,
     report: dict[str, Any],
-    actor_id: str | None = None,
 ) -> ImportSession:
     record = ImportSession(
         clinic_id=clinic_id,
@@ -95,10 +95,11 @@ async def create_session(
         file_sha256=file_sha256,
         status="analyzed",
         report=report,
-        actor_id=actor_id,
+        actor_id=get_context().actor_id,
     )
     session.add(record)
     await session.flush()
+    await _record_staged(session, record.id, "import_sessions", sha256=file_sha256)
     return record
 
 
@@ -206,6 +207,8 @@ async def replace_staging(
                 )
             )
     await session.flush()
+    if rows:
+        await _record_staged(session, session_id, "staging_rows", rows=len(rows))
 
 
 async def staged_rows(
@@ -234,6 +237,20 @@ async def staged_rows(
         count=len(rows),
     )
     return rows
+
+
+async def _record_staged(
+    session: AsyncSession, session_id: uuid.UUID, resource: str, **detail: str | int
+) -> None:
+    """Record that patients' data came in, before it is anybody's record here.
+
+    One entry per file and per sheet converted, for the reason given below.
+    """
+    await record_accesses(
+        session,
+        AccessAction.CREATE,
+        [Access(resource=resource, resource_id=str(session_id), detail=detail)],
+    )
 
 
 async def _record_staging_reads(
@@ -412,6 +429,7 @@ async def _apply_patients(
     conflicts: list[str] = []
     accesses: list[Access] = []
     overwritten: list[Access] = []
+    now = dt.datetime.now(BOGOTA)
 
     for row in rows:
         if row.status.value != "valid":
@@ -429,6 +447,7 @@ async def _apply_patients(
             skipped += 1
             continue
 
+        phone = values.get("phone_e164") or values.get("phone_fixed")
         index = blind_index(str(document_number))
         existing = await session.scalar(
             select(Patient).where(
@@ -448,6 +467,8 @@ async def _apply_patients(
                 )
                 skipped += 1
                 continue
+            if phone is not None:
+                await identity.move_phone(session, patient=existing, phone_e164=str(phone), now=now)
             _assign_patient(existing, values, given, family)
             await _record_consent(
                 session, clinic_id=clinic_id, patient_id=existing.id, values=values
@@ -473,6 +494,9 @@ async def _apply_patients(
         session.add(patient)
         await session.flush()
         created += 1
+        if phone is not None:
+            # What lets the agent recognise them when they write (ADR-18).
+            await identity.move_phone(session, patient=patient, phone_e164=str(phone), now=now)
         await _record_consent(session, clinic_id=clinic_id, patient_id=patient.id, values=values)
         accesses.append(
             Access(resource="patients", resource_id=str(patient.id), patient_id=patient.id)
@@ -947,7 +971,7 @@ async def _apply_appointments(
             # -- refusing it would drop real history and leave a diary that
             # looks emptier than the clinic's own records. QA finding 3's
             # eligibility check is for a *new* booking; this is a transcription.
-            override_reason="imported from the clinic's own records",
+            transcribed=True,
         )
         if result.ok:
             already.add((doctor_id, start))
@@ -1039,7 +1063,7 @@ async def _apply_availability(
                 weekday=int(weekday),
                 start_time=start_time,
                 end_time=end_time,
-                valid_from=values.get("valid_from") or dt.date.today(),
+                valid_from=values.get("valid_from") or dt.datetime.now(BOGOTA).date(),
                 valid_until=values.get("valid_to"),
             )
         )

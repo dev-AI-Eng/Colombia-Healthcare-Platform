@@ -1,24 +1,21 @@
-"""Spreadsheet onboarding API, mounted at /onboarding.
+"""Spreadsheet onboarding API, mounted at /onboarding. For the clinic's administrator.
 
-Behind the same gate as the review API: synthetic-data mode only, and the
-server refuses to bind anywhere but loopback while it is enabled. This endpoint
-accepts files and shows their contents back, so exposing it without staff
-authentication would publish whatever was uploaded.
+An import writes doctors, patients and appointments for the whole clinic, and its staging
+rows show the file's own document numbers and phones, so it is not a reception task.
+
+`review` is the plain HTML version of the import screens, for driving an import without the
+dashboard. It exists in synthetic-data mode only.
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
+from src.api.dependencies import require_admin, synthetic_only
 from src.api.onboarding import review, routes
-from src.api.review.access import require_synthetic_review
 
-router = APIRouter(
-    prefix="/onboarding",
-    tags=["onboarding (synthetic data only)"],
-    dependencies=[Depends(require_synthetic_review)],
-)
+router = APIRouter(prefix="/onboarding", tags=["onboarding"], dependencies=[Depends(require_admin)])
 router.include_router(routes.router)
-router.include_router(review.router)
+router.include_router(review.router, dependencies=[Depends(synthetic_only)])
 
 __all__ = ["router"]

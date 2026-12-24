@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.review import live
 from src.audit.context import AuditContext
 from src.scheduling.models import Escalation, EscalationReason
-from tests.integration.factories import appointment, at, create_graph, scope_client
+from tests.integration.factories import RESOLVED, appointment, at, create_graph, scope_client
 
 
 @pytest.fixture(autouse=True)
@@ -246,15 +246,18 @@ async def test_a_clinic_may_not_open_unlimited_streams(
         live._listeners.pop(graph.clinic_id, None)
 
 
-async def test_a_stream_for_a_clinic_that_does_not_exist_is_refused(
-    client: TestClient,
+async def test_a_stream_for_another_clinic_is_refused(
+    session: AsyncSession, client: TestClient
 ) -> None:
-    """`clinic_scope` answers 404 for a clinic that does not exist. That matters
+    """`clinic_scope` answers 404 for any clinic but the account's. That matters
     most for this route: the stream reads no rows, so an arbitrary UUID would
     otherwise become a dictionary key that is never notified and never
     collected while the connection is held. A typo'd dashboard URL is a 404
     rather than a dead stream, and no listener is filed under it.
     """
+    graph = await create_graph(session)
+    await session.commit()
+    scope_client(client, graph)
     nobody = uuid.uuid4()
     response = client.get("/review/live", params={"clinic_id": str(nobody)})
     assert response.status_code == 404, response.text
@@ -278,7 +281,9 @@ async def test_resolving_a_case_tells_the_open_dashboards(
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=live.QUEUE_LIMIT)
     live._listeners[graph.clinic_id] = {queue}
     try:
-        assert scoped.post(f"/review/escalations/{case.id}/resolve").status_code == 200
+        assert (
+            scoped.post(f"/review/escalations/{case.id}/resolve", json=RESOLVED).status_code == 200
+        )
 
         assert json.loads(queue.get_nowait())["topic"] == live.TOPIC_ESCALATIONS
     finally:

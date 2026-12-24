@@ -12,10 +12,8 @@ fact was caught, which draft attempt caught it, or that an unapproved draft
 never reached the patient. Those are M3's exit criteria, and they are invisible
 unless the route reports them.
 
-It lives under `/review` for the same reason the M2 write routes do: that is
-where the access gate already is. `require_synthetic_review` mounts it only in
-synthetic-data mode, and `app.py` requires a loopback Host for the whole
-surface.
+Signed-in staff only, and never once real patients are allowed (`no_real_patients`): this
+screen types a patient's words for them, and what they do to an appointment is real.
 
 No provider is called. `generate` renders a pre-approved template (ADR-01a), so
 the graph runs deterministically and the gate still inspects every draft. M4

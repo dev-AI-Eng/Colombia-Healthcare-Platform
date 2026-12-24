@@ -12,7 +12,6 @@ should be weakened to make a change pass.
 from __future__ import annotations
 
 import asyncio
-import uuid
 from datetime import timedelta
 
 import pytest
@@ -484,20 +483,13 @@ async def test_an_unexpected_database_error_is_not_swallowed(
     conversation exactly like a slot somebody else had won.
     """
     graph = await create_graph(session, hours=True)
-    # A foreign key that does not resolve: 23503, which is neither a lost race
-    # nor a replayed idempotency key.
-    #
-    # The dangling id is the *patient*, not the doctor. Since QA finding 3,
-    # `check_eligible` loads the doctor's hours and the appointment type before
-    # the insert, so a nonexistent doctor is refused as ineligible and this
-    # test would never reach the SQLSTATE it is about. The patient is not part
-    # of eligibility -- whether the clinic works at that hour does not depend
-    # on who is coming -- so the insert still runs and still fails at 23503.
+    # A key longer than its column: 22001, which is none of the ones `_insert` knows.
     with pytest.raises(DBAPIError):
         await booking.book(
             session,
             clinic_id=graph.clinic_id,
-            patient_id=uuid.uuid4(),  # no such patient
+            patient_id=graph.patient_id,
+            idempotency_key="k" * 121,
             doctor_id=graph.doctor_id,
             location_id=graph.location_id,
             appointment_type_id=graph.appointment_type_id,

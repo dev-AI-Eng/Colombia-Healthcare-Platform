@@ -26,7 +26,7 @@ from src.scheduling.models import (
     EscalationReason,
     EscalationStatus,
 )
-from tests.integration.factories import Graph, appointment, at, create_graph, scope_client
+from tests.integration.factories import RESOLVED, Graph, appointment, at, create_graph, scope_client
 
 #: Well clear of the seeded data, on a Tuesday.
 START = at(13, 9)
@@ -239,13 +239,13 @@ async def test_confirming_an_appointment_that_does_not_exist_answers_404(
     assert response.status_code == 404, response.text
 
 
-@pytest.mark.parametrize("status", [AppointmentStatus.SCHEDULED, AppointmentStatus.CANCELLED])
+@pytest.mark.parametrize("status", [AppointmentStatus.CONFIRMED, AppointmentStatus.CANCELLED])
 async def test_confirming_something_that_is_not_a_hold_does_not_say_it_expired(
     scoped,  # type: ignore[no-untyped-def]
     session: AsyncSession,
     status: AppointmentStatus,
 ) -> None:
-    """A booking that is already scheduled, or cancelled, is not an expired
+    """A booking that is already confirmed, or cancelled, is not an expired
     reservation, and telling a patient it expired sends them to book again."""
     client, graph = scoped
     row = appointment(graph, START, status=status)
@@ -507,7 +507,7 @@ async def test_resolving_an_escalation_closes_it_and_records_when(
     client, graph = scoped
     row = await _escalate(session, graph)
 
-    resolved = client.post(f"/review/escalations/{row.id}/resolve")
+    resolved = client.post(f"/review/escalations/{row.id}/resolve", json=RESOLVED)
 
     assert resolved.status_code == 200, resolved.text
     body = resolved.json()
@@ -523,7 +523,7 @@ async def test_an_escalation_is_never_deleted_by_resolving_it(
     client, graph = scoped
     row = await _escalate(session, graph)
 
-    client.post(f"/review/escalations/{row.id}/resolve")
+    client.post(f"/review/escalations/{row.id}/resolve", json=RESOLVED)
 
     still_there = client.get("/review/escalations").json()
     assert still_there["total"] == 1
@@ -538,8 +538,8 @@ async def test_resolving_the_same_escalation_twice_answers_404(
     client, graph = scoped
     row = await _escalate(session, graph)
 
-    first = client.post(f"/review/escalations/{row.id}/resolve")
-    second = client.post(f"/review/escalations/{row.id}/resolve")
+    first = client.post(f"/review/escalations/{row.id}/resolve", json=RESOLVED)
+    second = client.post(f"/review/escalations/{row.id}/resolve", json=RESOLVED)
 
     assert first.status_code == 200
     assert second.status_code == 404, second.text
@@ -552,7 +552,7 @@ async def test_the_queue_can_be_filtered_to_what_is_still_open(
     client, graph = scoped
     done = await _escalate(session, graph, detail="Ya resuelta.")
     await _escalate(session, graph, detail="Todavía pendiente.")
-    client.post(f"/review/escalations/{done.id}/resolve")
+    client.post(f"/review/escalations/{done.id}/resolve", json=RESOLVED)
 
     open_only = client.get("/review/escalations", params={"status": "open"}).json()
 
@@ -572,7 +572,7 @@ async def test_one_clinic_cannot_resolve_another_clinics_escalation(
     await session.commit()
     scoped = scope_client(client, mine)
 
-    response = scoped.post(f"/review/escalations/{row.id}/resolve")
+    response = scoped.post(f"/review/escalations/{row.id}/resolve", json=RESOLVED)
 
     assert response.status_code == 404, response.text
 

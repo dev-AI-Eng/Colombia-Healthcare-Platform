@@ -17,6 +17,7 @@ import psycopg
 import pytest
 
 from src.core.config import Settings
+from src.exports import service as exports
 from src.scheduling import jobs, sweeper
 
 
@@ -69,15 +70,21 @@ async def test_no_procrastinate_table_lands_in_the_application_schemas(
     assert strays == [], strays
 
 
-def test_the_sweep_and_the_senders_are_registered_as_periodic_tasks(settings: Settings) -> None:
-    """The schedule is the deliverable; a task nobody scheduled runs never. Since M4 the
-    reminders and the no-reply ladder are scheduled too, on their own queue."""
+def test_everything_that_runs_on_its_own_is_a_periodic_task(settings: Settings) -> None:
+    """The schedule is the deliverable; a task nobody scheduled runs never."""
     app = jobs.register(jobs.build_app(settings))
 
     periodic = {p.task.name: p for p in app.periodic_registry.periodic_tasks.values()}
-    assert set(periodic) == {"housekeeping.sweep", "outbound.send"}, periodic
+    assert set(periodic) == {
+        "housekeeping.sweep",
+        "housekeeping.exports",
+        "outbound.send",
+        "monitoring.check",
+    }
     assert periodic["housekeeping.sweep"].task.queue == jobs.SWEEP_QUEUE
+    assert periodic["housekeeping.exports"].task.queue == jobs.SWEEP_QUEUE
     assert periodic["outbound.send"].task.queue == jobs.OUTBOUND_QUEUE
+    assert periodic["monitoring.check"].task.queue == jobs.MONITOR_QUEUE
     for registered in periodic.values():
         # The cron the module documents, not whatever was last typed.
         assert str(registered.cron) == jobs.SWEEP_CRON
@@ -113,6 +120,23 @@ async def test_the_task_body_runs_the_same_sweeps_as_the_command(
     await task(timestamp=int(dt.datetime.now(dt.UTC).timestamp()))
 
     assert len(calls) == 1
+
+
+async def test_the_exports_task_finishes_what_is_waiting(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dt.datetime] = []
+
+    async def record(*, now: dt.datetime) -> int:
+        calls.append(now)
+        return 0
+
+    monkeypatch.setattr(exports, "generate_waiting", record)
+    app = jobs.register(jobs.build_app(settings))
+    await app.tasks["housekeeping.exports"](timestamp=0)
+    [now] = calls
+    # The real moment, not the one the job was scheduled for.
+    assert dt.datetime.now(dt.UTC) - now < dt.timedelta(minutes=1)
 
 
 def test_the_worker_watches_the_queue_the_sweep_is_on(
@@ -157,5 +181,23 @@ async def test_the_sending_task_runs_the_same_pass_as_the_command(
     monkeypatch.setattr(outbound, "run_once", record)
     app = jobs.register(jobs.build_app(settings))
     await app.tasks["outbound.send"](timestamp=int(dt.datetime.now(dt.UTC).timestamp()))
+
+    assert len(calls) == 1
+
+
+async def test_the_monitoring_task_makes_one_pass_of_the_checks(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.workers import monitor
+
+    calls: list[Settings] = []
+
+    async def record(s: Settings, **kwargs: object) -> dict[str, str]:
+        calls.append(s)
+        return {}
+
+    monkeypatch.setattr(monitor, "run_once", record)
+    app = jobs.register(jobs.build_app(settings))
+    await app.tasks["monitoring.check"](timestamp=int(dt.datetime.now(dt.UTC).timestamp()))
 
     assert len(calls) == 1

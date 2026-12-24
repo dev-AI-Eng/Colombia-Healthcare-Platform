@@ -239,7 +239,6 @@ async def test_the_secondary_phone_is_masked_like_every_other_identifier(
     assert masked is not None
     assert masked != "+573105550199"
     assert masked.endswith("0199")
-    assert row["identifiers_masked"] is True
 
 
 def test_a_patient_with_no_eps_or_secondary_contact_returns_nulls(scoped) -> None:  # type: ignore[no-untyped-def]

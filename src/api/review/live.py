@@ -19,9 +19,9 @@ the browser to listen; nothing here is two-way. Browsers implement SSE natively
 including reconnection, whereas a socket adds sticky sessions and proxies that
 fight the upgrade, in exchange for a direction we do not use.
 
-**Why not polling alone.** The API allows 60 requests a minute per client in
-production. A 30-second refresh across a clinic's open screens spends that
-budget on requests where nothing changed. Auto-refresh stays in the frontend as
+**Why not polling alone.** Every screen a clinic has open would ask again every
+few seconds, and each answer is a disclosure the audit log records, for
+requests where nothing changed. Auto-refresh stays in the frontend as
 the fallback for a browser or proxy that drops the stream — a screen that goes
 silently stale is worse than one that polls.
 

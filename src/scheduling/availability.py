@@ -36,7 +36,7 @@ the sweep to delete it: the sweep is housekeeping, not the source of truth.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Final, Protocol
@@ -56,8 +56,8 @@ class _HolidayCalendar(Protocol):
 
 
 @lru_cache(maxsize=8)
-def colombian_holidays(year: int) -> frozenset[dt.date]:
-    """Public holidays in Colombia for one year.
+def colombian_holidays(year: int) -> Mapping[dt.date, str]:
+    """Public holidays in Colombia for one year, with their names in Spanish.
 
     From the `holidays` package rather than a list written here. Ley 51 de 1983
     (the "Emiliani" law) moves most Colombian holidays to the following Monday,
@@ -70,7 +70,7 @@ def colombian_holidays(year: int) -> frozenset[dt.date]:
 
     # `country_holidays` rather than the `Colombia` class: it is the documented
     # entry point, it is typed, and the ISO code will not be renamed.
-    return frozenset(holidays.country_holidays("CO", years=year).keys())
+    return dict(holidays.country_holidays("CO", years=year))
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +252,14 @@ def open_windows(
     for window in _merge(windows):
         out.extend(_subtract(window, partial_blocks))
     return sorted(out, key=lambda w: w.start)
+
+
+def fits(windows: Sequence[Window], start: dt.datetime, end: dt.datetime) -> bool:
+    """Whether a span lies inside one open window. Touching one is not enough: an appointment
+    at 11:50 in hours ending at 12:00 runs past closing."""
+    return any(
+        opens <= start and end <= closes for opens, closes in (w.as_instants() for w in windows)
+    )
 
 
 def free_windows(

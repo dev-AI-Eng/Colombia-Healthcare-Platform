@@ -16,9 +16,9 @@ Every report view is audit-logged. Rev3 requires it, and the reason is that a
 report *is* patient data in aggregate: a no-show list by neighbourhood is a
 disclosure even though no single row is a patient record.
 
-The clinic-admin role gate is M5's. Until then the whole `/review` surface is
-loopback-only in synthetic-data mode, which is what makes these routes safe to
-exist at all — see `review/__init__.py`.
+Attendance and the follow-up list are for all staff. The rest is management
+reporting, which the contract limits to the clinic's administrator: it is on
+`admin_router`, and `review/__init__.py` mounts that one behind the role.
 """
 
 from __future__ import annotations
@@ -31,13 +31,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, model_validator
 
-from src.api.dependencies import ClinicScopeDep, SessionDep
-from src.api.review import exports
-from src.api.review.auth import RoleDep
+from src.api.dependencies import ClinicScopeDep, Day, SessionDep, download
 from src.api.review.live import TOPIC_APPOINTMENTS, notify
 from src.api.review.masking import mask_email, mask_tail
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
+from src.core import tabular
 from src.core.timezones import BOGOTA
 from src.scheduling import attendance, reporting
 from src.scheduling.attendance import Refusal, Step
@@ -45,6 +44,7 @@ from src.scheduling.models import CancelledBy
 from src.scheduling.reporting import FORMULAS, MIN_GROUP_SIZE, ReportFilter
 
 router = APIRouter()
+admin_router = APIRouter()
 
 #: Refusal to status code. Each one is a different thing to tell a
 #: receptionist, so each gets its own code rather than a shared 400.
@@ -54,6 +54,7 @@ _REFUSAL_STATUS: dict[Refusal, int] = {
     # rather than a not-found: the row is there, the action is not available.
     Refusal.NOT_ACTIVE: status.HTTP_409_CONFLICT,
     Refusal.OUT_OF_ORDER: status.HTTP_409_CONFLICT,
+    Refusal.TOO_EARLY: status.HTTP_409_CONFLICT,
     # Already recorded. Also a conflict, and deliberately not an error the
     # screen shows in red: pressing twice is not a mistake worth alarming
     # anybody about.
@@ -65,6 +66,7 @@ _REFUSAL_DETAIL: dict[Refusal, str] = {
     Refusal.NOT_ACTIVE: "Esa cita ya está cancelada, completada o marcada como no asistida.",
     Refusal.OUT_OF_ORDER: "Falta un paso anterior: registre primero la llegada del paciente.",
     Refusal.ALREADY_RECORDED: "Ese paso ya estaba registrado.",
+    Refusal.TOO_EARLY: "Esa cita todavía no ha empezado.",
 }
 
 
@@ -90,10 +92,10 @@ class RangeIn(BaseModel):
     # the panel should see this month without choosing dates first, and a
     # required range means every caller -- including the audit-coverage test --
     # has to know the shape before it can ask anything at all.
-    start_date: dt.date = Field(
+    start_date: Day = Field(
         default_factory=lambda: dt.datetime.now(tz=BOGOTA).date() - dt.timedelta(days=30)
     )
-    end_date: dt.date = Field(default_factory=lambda: dt.datetime.now(tz=BOGOTA).date())
+    end_date: Day = Field(default_factory=lambda: dt.datetime.now(tz=BOGOTA).date())
     doctor_id: uuid.UUID | None = None
     location_id: uuid.UUID | None = None
     #: The doctor's specialty as the clinic writes it ("Pediatría").
@@ -238,7 +240,7 @@ def _to_filter(clinic_id: uuid.UUID, body: RangeIn) -> ReportFilter:
 @router.post(
     "/appointments/{appointment_id}/attendance/{step}",
     response_model=AttendanceOut,
-    summary="Record check-in, start, end or no-show",
+    summary="Record check-in, start, end, attended or no-show",
     responses={
         404: {"description": "No appointment with that id in this clinic."},
         409: {"description": "Already recorded, out of order, or no longer active."},
@@ -283,7 +285,7 @@ async def record_attendance(
 # ---------------------------------------------------------------- reports
 
 
-@router.get(
+@admin_router.get(
     "/reports/summary",
     response_model=SummaryOut,
     summary="Appointment funnel and rates for a date range",
@@ -316,7 +318,7 @@ async def report_summary(
     )
 
 
-@router.get(
+@admin_router.get(
     "/reports/zones",
     response_model=ZoneReportOut,
     summary="No-show rate by municipality and neighbourhood",
@@ -352,7 +354,7 @@ async def report_zones(
     )
 
 
-@router.get(
+@admin_router.get(
     "/reports/punctuality",
     response_model=list[PunctualityOut],
     summary="Start delay and overrun per doctor, with recording coverage",
@@ -395,7 +397,6 @@ async def report_punctuality(
 async def report_follow_up(
     session: SessionDep,
     scope: ClinicScopeDep,
-    role: RoleDep,
     filters: Annotated[FollowUpIn, Query()],
 ) -> list[FollowUpOut]:
     """The follow-up list.
@@ -559,7 +560,7 @@ def _doctor_out(row: reporting.DoctorRow) -> DoctorOut:
     )
 
 
-@router.get(
+@admin_router.get(
     "/reports/appointments",
     response_model=DetailPageOut,
     summary="The appointments behind one summary figure, masked",
@@ -585,7 +586,7 @@ async def report_detail(
     return DetailPageOut(figure=filters.figure, total=total, rows=[_detail_out(r) for r in rows])
 
 
-@router.get(
+@admin_router.get(
     "/reports/doctors",
     response_model=DoctorReportOut,
     summary="Per doctor: scheduled, attended, no-shows, who cancelled, days worked",
@@ -602,7 +603,7 @@ async def report_doctors(
     )
 
 
-@router.get(
+@admin_router.get(
     "/reports/roi",
     response_model=RoiOut,
     summary="What the agent's work is worth against what the platform costs",
@@ -649,8 +650,6 @@ _SIDE_ES: dict[str, str] = {
     reporting.UNSTATED: "sin indicar",
 }
 
-_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
 
 class SummaryExportIn(RangeIn):
     format: Literal["xlsx", "pdf"] = "xlsx"
@@ -661,7 +660,7 @@ class DetailExportIn(RangeIn):
     format: Literal["xlsx", "csv"] = "xlsx"
 
 
-def _head(*labels: str) -> list[exports.Cell]:
+def _head(*labels: str) -> list[tabular.Cell]:
     """A header row, typed as a row of cells so it concatenates with data rows."""
     return list(labels)
 
@@ -685,15 +684,7 @@ def _filters_line(filters: RangeIn) -> str:
     )
 
 
-def _download(content: bytes, *, media_type: str, name: str) -> Response:
-    return Response(
-        content=content,
-        media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{name}"'},
-    )
-
-
-@router.get(
+@admin_router.get(
     "/reports/summary/export",
     summary="Download the summary, the doctor report and punctuality as Excel or PDF",
     response_class=Response,
@@ -713,17 +704,17 @@ async def export_summary(
     punctual = await reporting.punctuality(session, narrowed)
 
     funnel = dataclasses.asdict(report.funnel)
-    counts: list[list[exports.Cell]] = [_head("Cifra", "Cantidad")] + [
+    counts: list[list[tabular.Cell]] = [_head("Cifra", "Cantidad")] + [
         [_FIGURE_ES[key], funnel[key]] for key in _FIGURE_ES
     ]
-    rates: list[list[exports.Cell]] = [_head("Indicador", "Valor", "Fórmula")] + [
+    rates: list[list[tabular.Cell]] = [_head("Indicador", "Valor", "Fórmula")] + [
         [_PCT_ES[key], value, FORMULAS[key]] for key, value in report.percentages.items()
     ]
-    cancellations: list[list[exports.Cell]] = [_head("Motivo", "Quién", "Cantidad")] + [
+    cancellations: list[list[tabular.Cell]] = [_head("Motivo", "Quién", "Cantidad")] + [
         [c.reason, c.actor, c.count] for c in report.cancellations
     ]
     sides = [*(member.value for member in CancelledBy), reporting.UNSTATED]
-    doctor_rows: list[list[exports.Cell]] = [
+    doctor_rows: list[list[tabular.Cell]] = [
         _head(
             "Médico",
             "Especialidad",
@@ -747,7 +738,7 @@ async def export_summary(
         ]
         for d in doctors
     ]
-    punctuality_rows: list[list[exports.Cell]] = [
+    punctuality_rows: list[list[tabular.Cell]] = [
         _head(
             "Médico",
             "Citas",
@@ -768,8 +759,8 @@ async def export_summary(
     stem = f"resumen_{filters.start_date}_{filters.end_date}"
 
     if filters.format == "xlsx":
-        header: list[list[exports.Cell]] = [["Resumen de citas"], [_filters_line(filters)], []]
-        content = exports.to_xlsx(
+        header: list[list[tabular.Cell]] = [["Resumen de citas"], [_filters_line(filters)], []]
+        content = tabular.to_xlsx(
             {
                 "Resumen": header + counts + [[]] + rates + [[]] + cancellations,
                 "Médicos": doctor_rows
@@ -778,9 +769,9 @@ async def export_summary(
                 "Puntualidad": punctuality_rows,
             }
         )
-        return _download(content, media_type=_XLSX, name=f"{stem}.xlsx")
+        return download(content, name=f"{stem}.xlsx")
 
-    def table(title: str, rows: list[list[exports.Cell]]) -> list[tuple[str, bool]]:
+    def table(title: str, rows: list[list[tabular.Cell]]) -> list[tuple[str, bool]]:
         printed = [(title, True)]
         printed += [
             (" | ".join("" if v is None else str(v) for v in row), i == 0)
@@ -794,10 +785,10 @@ async def export_summary(
     lines += table("Médicos", doctor_rows)
     lines += [(f"{key}: {text}", False) for key, text in reporting.DOCTOR_FORMULAS.items()]
     lines += [("", False), *table("Puntualidad", punctuality_rows)]
-    return _download(exports.to_pdf(lines), media_type="application/pdf", name=f"{stem}.pdf")
+    return download(tabular.to_pdf(lines), name=f"{stem}.pdf")
 
 
-@router.get(
+@admin_router.get(
     "/reports/appointments/export",
     summary="Download the appointments behind one figure as Excel or CSV, masked",
     response_class=Response,
@@ -817,7 +808,7 @@ async def export_detail(
     rows, _ = await reporting.detail(
         session, _to_filter(scope.clinic_id, filters), figure=filters.figure, limit=None
     )
-    table: list[list[exports.Cell]] = [
+    table: list[list[tabular.Cell]] = [
         _head(
             "Cita",
             "Fecha y hora",
@@ -859,7 +850,5 @@ async def export_detail(
         )
     stem = f"citas_{filters.figure}_{filters.start_date}_{filters.end_date}"
     if filters.format == "csv":
-        return _download(exports.to_csv(table), media_type="text/csv", name=f"{stem}.csv")
-    return _download(
-        exports.to_xlsx({_FIGURE_ES[filters.figure]: table}), media_type=_XLSX, name=f"{stem}.xlsx"
-    )
+        return download(tabular.to_csv(table), name=f"{stem}.csv")
+    return download(tabular.to_xlsx({_FIGURE_ES[filters.figure]: table}), name=f"{stem}.xlsx")

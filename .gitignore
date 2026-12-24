@@ -36,3 +36,7 @@ tests/fixtures/onboarding/*.xlsx
 tests/fixtures/onboarding/*.csv
 testing results
 deliverable/
+
+# What one server is and runs (deploy/deploy.sh), and the files it is about to take.
+deploy/server/
+deploy/.new/

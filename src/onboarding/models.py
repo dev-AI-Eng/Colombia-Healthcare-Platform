@@ -27,6 +27,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from src.core.crypto import EncryptedJSON, EncryptedString
 from src.core.db import Base
 
 
@@ -87,7 +88,8 @@ class ImportSession(Base):
     invalid_rows: Mapped[int | None] = mapped_column(Integer)
     review_rows: Mapped[int | None] = mapped_column(Integer)
     #: Structure findings and per-column proposals: what the review screen renders.
-    report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Encrypted, like every cell below: a reviewer's corrections are kept in it.
+    report: Mapped[dict[str, Any] | None] = mapped_column(EncryptedJSON)
     actor_id: Mapped[str | None] = mapped_column(String(120))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -113,10 +115,10 @@ class StagingRow(Base):
     #: 1-based row number in the source file, so an error report can point a
     #: receptionist at the row to fix.
     row_number: Mapped[int] = mapped_column(Integer)
-    raw: Mapped[dict[str, Any]] = mapped_column(JSONB)
-    normalized: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    raw: Mapped[dict[str, Any]] = mapped_column(EncryptedJSON)
+    normalized: Mapped[dict[str, Any] | None] = mapped_column(EncryptedJSON)
     status: Mapped[str] = mapped_column(String(20))
-    errors: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    errors: Mapped[dict[str, Any] | None] = mapped_column(EncryptedJSON)
 
 
 class TransformLogEntry(Base):
@@ -146,12 +148,13 @@ class TransformLogEntry(Base):
     column_name: Mapped[str] = mapped_column(String(255))
     target_field: Mapped[str | None] = mapped_column(String(80))
     #: What the file held. A reviewer's answer never overwrites it.
-    raw_value: Mapped[str | None] = mapped_column(Text)
+    raw_value: Mapped[str | None] = mapped_column(EncryptedString)
     #: What a reviewer supplied instead, when they answered this cell. Null
     #: otherwise, so a corrected value is always distinguishable from an
     #: exported one.
-    corrected_from_review: Mapped[str | None] = mapped_column(Text)
-    normalized_value: Mapped[str | None] = mapped_column(Text)
+    corrected_from_review: Mapped[str | None] = mapped_column(EncryptedString)
+    normalized_value: Mapped[str | None] = mapped_column(EncryptedString)
     rule: Mapped[str] = mapped_column(String(80))
     status: Mapped[str] = mapped_column(String(20))
-    message: Mapped[str | None] = mapped_column(Text)
+    # A refusal quotes the cell it is about.
+    message: Mapped[str | None] = mapped_column(EncryptedString)

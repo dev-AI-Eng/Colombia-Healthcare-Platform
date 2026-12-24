@@ -1,4 +1,4 @@
-"""Review routes for clinic reference data and the data overview.
+"""Routes for clinic reference data and the data overview.
 
 Clinics, locations, appointment types and doctors are not patient data, so these
 routes record no audit entries. They are still clinic-scoped: apart from the
@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter
+from sqlalchemy import func, select
 
 from src.api.dependencies import ClinicScopeDep, PageDep, SessionDep, SettingsDep, require_found
 from src.api.review.schemas import (
@@ -36,6 +37,8 @@ from src.scheduling.models import (
     AppointmentType,
     AvailabilityException,
     AvailabilityRule,
+    Escalation,
+    EscalationStatus,
 )
 
 router = APIRouter()
@@ -59,11 +62,17 @@ _CLINIC_TABLES = (
 async def summary(session: SessionDep, settings: SettingsDep, scope: ClinicScopeDep) -> Summary:
     """Row counts for the clinic in scope, and appointments per status.
 
-    `audit_log` is counted across all clinics: the audit log records actions
-    that have no clinic, and is not subject to the clinic policies.
+    The audit log has no clinic policy, so its count names the clinic itself.
     """
     counts = {name: await count_rows(session, model) for name, model in _CLINIC_TABLES}
-    counts["audit_log"] = await count_rows(session, AccessLogEntry)
+    counts["audit_log"] = (
+        await session.scalar(
+            select(func.count())
+            .select_from(AccessLogEntry)
+            .where(AccessLogEntry.clinic_id == scope.clinic_id)
+        )
+        or 0
+    )
     clinic = await registry.get_clinic(session, scope.clinic_id)
     configured = (clinic.settings or {}) if clinic is not None else {}
     return Summary(
@@ -72,14 +81,27 @@ async def summary(session: SessionDep, settings: SettingsDep, scope: ClinicScope
         real_patient_data_allowed=settings.allow_real_patient_data,
         row_counts=counts,
         appointments_by_status=await scheduling.count_by_status(session, clinic_id=scope.clinic_id),
+        open_cases=await session.scalar(
+            select(func.count())
+            .select_from(Escalation)
+            .where(
+                Escalation.clinic_id == scope.clinic_id,
+                Escalation.status == EscalationStatus.OPEN,
+            )
+        )
+        or 0,
         missing_setup=[] if configured.get(CLINIC_PHONE_SETTING) else [CLINIC_PHONE_SETTING],
     )
 
 
 @router.get("/clinics", response_model=list[ClinicOut])
-async def list_clinics(session: SessionDep) -> list[ClinicOut]:
-    """Every clinic. Use one of these ids as `clinic_id` on the other routes."""
-    return [ClinicOut.build(clinic) for clinic in await registry.list_clinics(session)]
+async def list_clinics(session: SessionDep, scope: ClinicScopeDep) -> list[ClinicOut]:
+    """The clinic of the signed-in account, as a list of one.
+
+    `app.clinics` is the one table without the clinic policy, so the narrowing is here.
+    """
+    clinic = require_found(await registry.get_clinic(session, scope.clinic_id), "Clinic")
+    return [ClinicOut.build(clinic)]
 
 
 @router.get("/locations", response_model=list[LocationOut])

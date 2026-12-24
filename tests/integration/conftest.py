@@ -27,13 +27,13 @@ from src.conversation.checkpointer import ensure_checkpoint_schema
 from src.core.config import Settings, get_settings
 
 _TABLES = (
-    # Onboarding first: its rows reference clinics and are cascaded from sessions.
     "onboarding.transform_log",
     "onboarding.staging_rows",
     "onboarding.import_sessions",
     "onboarding.import_profiles",
-    # Before appointments and patients: both reference them, and TRUNCATE
-    # refuses a table that another still points at.
+    "ops.events",
+    "ops.alerts",
+    "app.data_exports",
     "app.escalations",
     "app.appointment_events",
     "app.inbound_messages",
@@ -48,6 +48,8 @@ _TABLES = (
     "app.doctors",
     "app.specialties",
     "app.locations",
+    "app.user_sessions",
+    "app.users",
     "app.clinics",
     "audit.access_log",
     "audit.chain_anchor",
@@ -70,10 +72,28 @@ def provisioned_database(settings: Settings) -> None:
     asyncio.run(ensure_checkpoint_schema(settings))
 
 
-@pytest.fixture(autouse=True)
-def empty_tables(provisioned_database: None, settings: Settings) -> None:
+#: DELETE, not TRUNCATE: truncating rewrites the files of every table and syncs them to disk,
+#: which took a second or two before each test. As the table owner with triggers off, because
+#: the audit log refuses a deletion, and with every identity back at its start.
+_EMPTY = "; ".join(
+    [
+        "SET session_replication_role = replica",
+        *(f"DELETE FROM {table}" for table in _TABLES),  # noqa: S608 - the names above
+        "SELECT setval(format('%I.%I', schemaname, sequencename)::regclass, start_value, false)"
+        " FROM pg_sequences WHERE schemaname IN ('app', 'audit', 'onboarding', 'ops')",
+    ]
+)
+
+
+@pytest.fixture(scope="session")
+def _owner(provisioned_database: None, settings: Settings) -> Iterator[psycopg.Connection]:
     with psycopg.connect(settings.conninfo(admin=True), autocommit=True) as conn:
-        conn.execute(f"TRUNCATE {', '.join(_TABLES)} RESTART IDENTITY")
+        yield conn
+
+
+@pytest.fixture(autouse=True)
+def empty_tables(_owner: psycopg.Connection) -> None:
+    _owner.execute(_EMPTY)
 
 
 @pytest.fixture

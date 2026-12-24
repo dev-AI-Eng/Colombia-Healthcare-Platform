@@ -99,6 +99,7 @@ from src.conversation.validator import (
 )
 from src.core.config import Settings
 from src.core.logging import get_logger
+from src.core.ops import Signal, signal
 from src.core.timezones import BOGOTA
 from src.identity.models import Consent, ConsentPurpose, PhoneBinding
 from src.registry import repository as registry
@@ -974,6 +975,12 @@ async def gate(state: ConversationState, *, deps: Dependencies) -> ConversationS
             fields=("authored_text",),
         )
         verdict = deps.judge(draft.authored if draft.authored is not None else draft.text)
+        # In this turn's transaction, like the disclosure above: a turn that rolls back reached
+        # nobody and is counted as an error, and a second connection would make a patient wait.
+        await signal(
+            deps.session,
+            Signal.EVALUATOR_APPROVAL if verdict.approved else Signal.EVALUATOR_REJECTION,
+        )
 
     checked = replace(draft, findings=verdict.findings, approved=verdict.approved)
     updated = (*state["drafts"][:-1], checked)

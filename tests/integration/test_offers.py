@@ -56,7 +56,7 @@ def _first_open_monday() -> dt.date:
     monday = first + dt.timedelta(days=(0 - first.weekday()) % 7)
     for _ in range(6):
         week = {monday + dt.timedelta(days=offset) for offset in range(5)}
-        if not week & colombian_holidays(monday.year):
+        if not week & colombian_holidays(monday.year).keys():
             return monday
         monday += dt.timedelta(days=7)
     raise AssertionError("no holiday-free week found in the anchor month")

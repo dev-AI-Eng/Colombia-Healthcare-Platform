@@ -44,7 +44,6 @@ the staff case is open, and a person decides what happens next.
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import uuid
 from dataclasses import dataclass, replace
@@ -202,7 +201,7 @@ async def _fallback(
         if text is None:
             continue
         try:
-            await asyncio.to_thread(
+            await dispatch.deliver(
                 sender.send_text, to=address, text=text, subject=T.render(T.EMAIL_SUBJECT, facts)
             )
         except Exception:
@@ -297,7 +296,7 @@ async def _emergency_notice(
         ),
     )
     try:
-        await asyncio.to_thread(
+        await dispatch.deliver(
             dispatch.send_template,
             senders.whatsapp,
             to=patient.secondary_contact_phone,

@@ -1,18 +1,26 @@
 """Run the API under uvicorn.
 
+    python main.py                 a developer's machine: provisions, migrates, seeds, serves
+    python -m src.api.server       a deployed container: serves, and nothing else
+
+The second one is why this is a command. A deployed API holds only the runtime account's
+password; creating the database and migrating it need the owner's, and are a separate step.
+
 psycopg's async mode cannot run on a ProactorEventLoop, which is what uvicorn's
 default loop setting creates on Windows. Passing `asyncio:SelectorEventLoop` as
 the loop makes uvicorn use a selector loop on every platform, including in the
 child process started by `--reload`. On Linux and macOS the default loop is
 already a selector loop, so behaviour there does not change.
 
-While the review API is enabled there is no authentication in front of it, so
-`serve` refuses to bind anywhere but the loopback interface. That is a refusal
-rather than a warning because a warning is exactly what gets missed.
+In synthetic-data mode `serve` refuses to bind anywhere but the loopback interface. That
+mode is a developer's machine: it serves the API's documentation, accepts a session cookie
+over plain http, and holds the first account's activation link in its console. It is a
+refusal rather than a warning because a warning is exactly what gets missed.
 """
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 
 import uvicorn
@@ -25,7 +33,7 @@ LOOP_FACTORY = "asyncio:SelectorEventLoop"
 
 
 class UnsafeBindError(RuntimeError):
-    """Raised when the requested bind address would expose unauthenticated data."""
+    """Raised when the requested bind address would publish a developer's API."""
 
 
 def _is_loopback(host: str) -> bool:
@@ -43,21 +51,45 @@ def _is_loopback(host: str) -> bool:
 
 
 def check_bind_address(host: str) -> None:
-    """Refuse a bind address that would publish the review API to a network.
-
-    The review API serves whole patient records with no login in front of them.
-    It exists only in synthetic-data mode, where the records are synthetic, but
-    the same process would serve real data the moment that mode is turned off,
-    so the address is constrained while the routes exist at all.
-    """
+    """Refuse a bind address that would publish a developer's API to a network."""
     if get_settings().synthetic_data_mode and not _is_loopback(host):
         raise UnsafeBindError(
-            f"Refusing to bind {host}: the review API is enabled and has no authentication, "
-            "so it may be served on the loopback interface only. Use --host 127.0.0.1, or "
-            "set ALLOW_REAL_PATIENT_DATA=true or APP_ENV=staging to disable the review API."
+            f"Refusing to bind {host}: APP_ENV is local or ci, which is a developer's machine, "
+            "so the API may be served on the loopback interface only. Use --host 127.0.0.1, or "
+            "set APP_ENV=staging for a server."
         )
 
 
 def serve(host: str = "127.0.0.1", port: int = 8000, *, reload: bool = False) -> None:
     check_bind_address(host)
-    uvicorn.run(APP_FACTORY, factory=True, host=host, port=port, reload=reload, loop=LOOP_FACTORY)
+    settings = get_settings()
+    uvicorn.run(
+        APP_FACTORY,
+        factory=True,
+        host=host,
+        port=port,
+        reload=reload,
+        loop=LOOP_FACTORY,
+        proxy_headers=True,
+        forwarded_allow_ips=settings.forwarded_allow_ips,
+        # uvicorn's access log writes the query string, and a search for a patient is one:
+        # a phone, a document number or a name.
+        access_log=settings.synthetic_data_mode,
+        ssl_certfile=settings.api_tls_cert or None,
+        ssl_keyfile=settings.api_tls_key or None,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.api.server", description="Serve the API. Does not touch the schema."
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args(argv)
+    serve(host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through `main`
+    raise SystemExit(main())

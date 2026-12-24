@@ -31,6 +31,13 @@ class ProvisioningError(RuntimeError):
 
 def _connect_maintenance(settings: Settings) -> psycopg.Connection:
     """Connect as the owner to the always-present `postgres` database."""
+    if settings.app_env in ("staging", "production") and not (
+        settings.postgres_password.get_secret_value()
+    ):
+        raise ProvisioningError(
+            "POSTGRES_PASSWORD is empty. The API and the worker run without it on purpose; "
+            "creating the database and migrating it need the owner account."
+        )
     try:
         return psycopg.connect(
             settings.conninfo(admin=True, dbname="postgres"),
@@ -80,19 +87,25 @@ def ensure_runtime_role(settings: Settings) -> None:
     """Create the runtime login role, or align its password with configuration.
 
     Roles are cluster-wide, so every database on the server shares this role.
-    The password is sent inside the SQL statement; a server configured with
-    `log_statement = 'ddl'` or `'all'` will write it to the server log.
+    What is sent is the SCRAM verifier the server would store, computed here, so
+    a server that logs its DDL never writes the password.
     """
     role = settings.app_db_user
     password = settings.app_db_password.get_secret_value()
     if not password:
         raise ProvisioningError("APP_DB_PASSWORD is empty; the runtime role needs a password.")
     with _connect_maintenance(settings) as conn:
+        # Two runs at once would change the same row of the server's catalogue, and one of
+        # them would fail. Held until the connection closes.
+        conn.execute("SELECT pg_advisory_lock(hashtext('ensure_runtime_role'))")
         exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
         verb = "ALTER" if exists else "CREATE"
+        verifier = conn.pgconn.encrypt_password(
+            password.encode("utf-8"), role.encode("utf-8"), b"scram-sha-256"
+        ).decode("ascii")
         conn.execute(
             sql.SQL(verb + " ROLE {} WITH LOGIN PASSWORD {}").format(
-                sql.Identifier(role), sql.Literal(password)
+                sql.Identifier(role), sql.Literal(verifier)
             )
         )
 

@@ -43,6 +43,10 @@ reminders that are due, then one step of the no-reply ladder. Both are at-least-
 a crash after a send and before the commit repeats that message on the next run, and
 never loses it. A transactional outbox with provider message ids would make them
 exactly-once; it is not built, and the duplicate is bounded to one message per crash.
+
+WHAT WATCHES IT
+---------------
+`workers.monitor`, on a third queue: late and failed jobs among its other checks.
 """
 
 from __future__ import annotations
@@ -57,7 +61,7 @@ from psycopg.conninfo import make_conninfo
 
 from src.core.config import Settings, get_settings
 from src.core.db import configure_event_loop_policy
-from src.core.logging import get_logger
+from src.core.logging import configure_logging, get_logger
 from src.scheduling import sweeper
 
 log = get_logger(__name__)
@@ -76,6 +80,9 @@ SWEEP_QUEUE = "housekeeping"
 #: Reminders and the no-reply ladder. Their own queue, so a slow provider never delays
 #: the sweep that releases expired holds.
 OUTBOUND_QUEUE = "outbound"
+
+#: The checks of `workers.monitor`, apart from the work they watch.
+MONITOR_QUEUE = "monitoring"
 
 
 def jobs_conninfo(settings: Settings, *, admin: bool) -> str:
@@ -176,6 +183,20 @@ def register(app: App) -> App:
             attendance_flagged=report.attendance_flagged,
         )
 
+    @app.periodic(cron=SWEEP_CRON, queue=SWEEP_QUEUE)
+    @app.task(name="housekeeping.exports", queue=SWEEP_QUEUE)
+    async def exports(timestamp: int) -> None:
+        # The API makes each file as soon as it is approved. This one erases the files whose
+        # time ran out, and makes what an API that stopped in the middle left waiting.
+        from src.exports import service
+
+        made = await service.generate_waiting(now=dt.datetime.now(dt.UTC))
+        log.info(
+            "jobs.exports",
+            scheduled_for=dt.datetime.fromtimestamp(timestamp, dt.UTC).isoformat(),
+            made=made,
+        )
+
     @app.periodic(cron=SWEEP_CRON, queue=OUTBOUND_QUEUE)
     @app.task(name="outbound.send", queue=OUTBOUND_QUEUE)
     async def send(timestamp: int) -> None:
@@ -192,6 +213,13 @@ def register(app: App) -> App:
             escalated=report.escalated,
         )
 
+    @app.periodic(cron=SWEEP_CRON, queue=MONITOR_QUEUE)
+    @app.task(name="monitoring.check", queue=MONITOR_QUEUE)
+    async def check(timestamp: int) -> None:
+        from src.workers import monitor
+
+        await monitor.run_once(get_settings())
+
     return app
 
 
@@ -207,12 +235,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=2,
-        help="How many jobs to run at once. Two lets a slow send run beside the sweep.",
+        default=4,
+        help="How many jobs to run at once. Four, one for each: a slow one delays no other.",
     )
     args = parser.parse_args(argv)
 
     settings = get_settings()
+    configure_logging(settings.log_level)
     configure_event_loop_policy()
 
     if args.command == "schema":
@@ -222,10 +251,17 @@ def main(argv: list[str] | None = None) -> int:
 
     app = register(build_app(settings))
     print(
-        f"Worker starting. The sweep and the outbound messages run on '{SWEEP_CRON}' "
-        f"(queues '{SWEEP_QUEUE}' and '{OUTBOUND_QUEUE}'). Ctrl+C to stop."
+        f"Worker starting. The sweeps, the outbound messages and the monitoring run on "
+        f"'{SWEEP_CRON}' (queues '{SWEEP_QUEUE}', '{OUTBOUND_QUEUE}' and '{MONITOR_QUEUE}'). "
+        "Ctrl+C to stop."
     )
-    app.run_worker(queues=[SWEEP_QUEUE, OUTBOUND_QUEUE], concurrency=args.concurrency)
+    app.run_worker(
+        queues=[SWEEP_QUEUE, OUTBOUND_QUEUE, MONITOR_QUEUE],
+        concurrency=args.concurrency,
+        # Four jobs every five minutes is 400,000 rows a year. The failed ones stay, because
+        # the monitoring counts them and somebody has to read them.
+        delete_jobs="successful",
+    )
     return 0
 
 
