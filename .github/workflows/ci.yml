@@ -49,7 +49,14 @@ jobs:
       - run: mypy src main.py deploy/setup_volumes.py
       # The developers' machines run Windows, and mypy checks one platform at a time.
       - run: mypy --platform win32 src main.py
-      - run: shellcheck deploy/*.sh deploy/postgres/*.sh
+      # Its findings also go in the run's summary page, where they are read without the log.
+      - name: shellcheck
+        run: |
+          found=$(shellcheck -f gcc deploy/*.sh deploy/postgres/*.sh) || {
+            echo "$found"
+            echo "::error::${found//$'\n'/%0A}"
+            exit 1
+          }
 
   test:
     # Every authorization test is in here: who may open what is part of the ordinary suite,
