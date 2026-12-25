@@ -33,6 +33,7 @@ from src.scheduling.models import (
     EscalationStatus,
 )
 from src.surgical.models import Surgery, SurgeryPriority, SurgeryStatus
+from src.wellness.models import WellnessCheckin, WellnessStatus
 from tests.integration.factories import (
     DOCUMENT,
     PHONE,
@@ -51,7 +52,8 @@ PATIENT_DATA_ROUTES = re.compile(
     # `/surgical/rooms` and `/surgical/anesthesiologists` carry no patient data,
     # so they are deliberately not matched -- only the waitlist and a surgery do.
     r"^(/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
-    r"|/surgical/(waitlist|surgeries))"
+    r"|/surgical/(waitlist|surgeries)"
+    r"|/wellness/(checkins))"
 )
 
 
@@ -152,6 +154,15 @@ async def test_every_patient_data_route_records_an_audit_entry(
         status=SurgeryStatus.REQUESTED,
     )
     session.add(surgery)
+    # A wellness check-in so /wellness/checkins returns a row.
+    session.add(
+        WellnessCheckin(
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            scheduled_for=at(5, 9),
+            status=WellnessStatus.SCHEDULED,
+        )
+    )
     await session.commit()
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
     surgery_id = surgery.id

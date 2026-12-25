@@ -51,6 +51,7 @@ from src.core.logging import get_logger
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.registry.models import Clinic
 from src.scheduling.events import CHANNEL_WHATSAPP
+from src.wellness import inbound as wellness_inbound
 
 router = APIRouter(prefix="/webhooks/whatsapp", tags=["webhooks"])
 log = get_logger(__name__)
@@ -177,6 +178,9 @@ class Handled:
     #: The reply read aloud, when the patient spoke and a synthesizer is configured.
     voice_reply: bytes | None
     final: Any
+    #: Set when the message was a reply to a wellness check-in: the graph did not run,
+    #: an escalation was raised, and only the fixed acknowledgment template is sent (M7).
+    wellness: wellness_inbound.WellnessReply | None = None
 
 
 async def _handle(
@@ -200,6 +204,27 @@ async def _handle(
                 if spoke
                 else (text_for(inbound), False)
             )
+            # A reply to a wellness check-in never reaches the graph (ADR-06, M7): it is
+            # recorded for staff and answered with a fixed template, nothing generated.
+            wellness = await wellness_inbound.intercept(
+                session,
+                clinic_id=clinic_id,
+                sender_bidx=blind_index(inbound.sender_phone),
+                text=text,
+                now=now,
+            )
+            if wellness is not None:
+                if transcribed and engines.transcriber is not None:
+                    await _disclose(
+                        session,
+                        inbound=inbound,
+                        patient_id=wellness.patient_id,
+                        processor="speech_to_text",
+                        model=engines.transcriber.model,
+                        fields=("audio",),
+                    )
+                await session.commit()
+                return Handled(reply=None, voice_reply=None, final=None, wellness=wellness)
             final = await runner.run(
                 session,
                 settings,
@@ -280,6 +305,23 @@ async def receive(request: Request, settings: SettingsDep) -> dict[str, str]:
             continue
         if handled is None:
             log.info("whatsapp.duplicate", clinic_id=str(clinic_id))
+            continue
+        if handled.wellness is not None:
+            # A wellness reply: the case is in the staff queue; send only the fixed
+            # acknowledgment template, never generated free text (M7 exit criterion).
+            notify(clinic_id, TOPIC_ESCALATIONS)
+            if provider is not None:
+                try:
+                    await asyncio.to_thread(
+                        dispatch.send_template,
+                        provider,
+                        to=message.sender_phone,
+                        template=handled.wellness.ack_template,
+                        params=handled.wellness.ack_params,
+                        opted_in=True,
+                    )
+                except Exception:
+                    log.exception("whatsapp.wellness_ack_failed", clinic_id=str(clinic_id))
             continue
         final = handled.final
         if final["intent"] in CHANGES_THE_DIARY:

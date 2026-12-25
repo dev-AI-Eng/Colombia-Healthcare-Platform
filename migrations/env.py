@@ -23,7 +23,8 @@ import src.identity.models
 import src.onboarding.models
 import src.registry.models
 import src.scheduling.models
-import src.surgical.models  # noqa: F401
+import src.surgical.models
+import src.wellness.models  # noqa: F401
 from src.core.config import get_settings
 from src.core.db import Base, configure_event_loop_policy
 
