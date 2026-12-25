@@ -152,6 +152,7 @@ ACTOR_ES: Final = {
     "reminder_dispatcher": "Envío de recordatorios",
     "seeder": "Datos de prueba",
     "sweeper": "Tareas automáticas",
+    "wellness_dispatcher": "Envío de chequeos de bienestar",
     "whatsapp_agent": "Agente de WhatsApp",
 }
 RESOURCE_ES: Final = {
@@ -164,6 +165,7 @@ RESOURCE_ES: Final = {
     "consents": "Autorizaciones",
     "conversation_turns": "Conversación",
     "data_exports": "Exportación de datos completos",
+    "documents": "Documentos escaneados",
     "escalations": "Casos pendientes",
     "import_sessions": "Archivo importado",
     "offer_rounds": "Fechas ofrecidas",
@@ -171,9 +173,11 @@ RESOURCE_ES: Final = {
     "phone_bindings": "Teléfonos de contacto",
     "reports": "Reportes",
     "staging_rows": "Filas de un archivo importado",
+    "surgeries": "Cirugías",
     "transform_log": "Conversiones de un archivo importado",
     "users": "Cuentas del personal",
     "voice_notes": "Notas de voz",
+    "wellness_checkins": "Chequeos de bienestar",
 }
 #: Which report, after the `/` in `reports/<view>`.
 REPORT_ES: Final = {

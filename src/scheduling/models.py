@@ -334,6 +334,9 @@ class EscalationReason(StrEnum):
     #: The patient answered, but never with one of the options: three replies in a row that
     #: were not on the menu, or a list of dates left without a choice (M4).
     NO_VALID_ANSWER = "no_valid_answer"
+    #: A patient replied to a wellness check-in. Every such reply reaches a human, who
+    #: answers it; the system sends only a fixed acknowledgment, never a generated reply (M7).
+    WELLNESS_REPLY = "wellness_reply"
 
 
 class EscalationStatus(StrEnum):

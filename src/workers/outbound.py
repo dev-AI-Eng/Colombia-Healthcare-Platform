@@ -31,6 +31,7 @@ from src.core.db import configure_event_loop_policy, get_sessionmaker
 from src.core.logging import configure_logging, get_logger
 from src.core.ops import Signal, signal_apart
 from src.registry.models import Clinic
+from src.wellness import dispatch as wellness_dispatch
 from src.workers import no_response, reminder_dispatch
 
 log = get_logger(__name__)
@@ -48,6 +49,9 @@ class OutboundReport:
     ladder_failed: int = 0
     #: Clinics whose reminders could not be sent because WhatsApp is not configured for them.
     no_whatsapp: int = 0
+    #: Wellness check-ins sent and failed this pass (M7).
+    wellness_sent: int = 0
+    wellness_failed: int = 0
 
 
 async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> OutboundReport:
@@ -80,6 +84,11 @@ async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> Out
                 totals["reminders_sent"] += sent.sent
                 totals["reminders_failed"] += sent.failed
                 totals["reminders_skipped"] += sent.skipped
+                wellness = await wellness_dispatch.sweep_clinic(
+                    clinic_id=clinic_id, now=moment, provider=whatsapp
+                )
+                totals["wellness_sent"] += wellness.sent
+                totals["wellness_failed"] += wellness.failed
             ladder = await no_response.sweep_clinic(
                 clinic_id=clinic_id,
                 now=moment,
@@ -115,7 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{report.reminders_sent} reminder(s) sent, {report.reminders_failed} failed, "
         f"{report.reminders_skipped} skipped; {report.no_whatsapp} clinic(s) without WhatsApp "
         f"configured. No-reply ladder: {report.fallbacks} fallback(s), {report.escalated} "
-        f"case(s), {report.notices} emergency-contact notice(s), {report.ladder_failed} failed."
+        f"case(s), {report.notices} emergency-contact notice(s), {report.ladder_failed} failed. "
+        f"Wellness: {report.wellness_sent} sent, {report.wellness_failed} failed."
     )
     return 0
 

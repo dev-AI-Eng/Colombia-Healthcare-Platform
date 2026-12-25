@@ -22,8 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.models import AccessLogEntry
 from src.core.config import Settings
+from src.core.crypto import encrypt_bytes
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
+from src.documents.models import Document, DocumentKind, DocumentStatus
 from src.exports.models import DataExport, ExportFormat, ExportReason, ExportStatus
 from src.registry.models import Patient
 from src.scheduling.models import (
@@ -37,6 +39,8 @@ from src.scheduling.models import (
     EscalationStatus,
     ExceptionKind,
 )
+from src.surgical.models import Surgery, SurgeryPriority, SurgeryStatus
+from src.wellness.models import WellnessCheckin, WellnessStatus
 from tests.integration.factories import (
     DOCUMENT,
     PHONE,
@@ -54,8 +58,15 @@ PATIENT_DATA_ROUTES = re.compile(
     # `reports` is here because the follow-up list returns patient names, so it
     # is a disclosure however aggregated the screen looks. Rule 8 requires the
     # prefix added when a patient-data route arrives under a new one.
-    r"^/review/(patients|appointments|consents|phone-bindings|escalations|reports|conflicts"
+    # `/surgical/rooms` and `/surgical/anesthesiologists` carry no patient data,
+    # so they are deliberately not matched -- only the waitlist and a surgery do.
+    r"^(/review/(patients|appointments|consents|phone-bindings|escalations|reports|conflicts"
     r"|doctors/[^/]+/calendar|exports$|audit-log)"
+    r"|/surgical/(waitlist|surgeries)"
+    r"|/wellness/(checkins)"
+    # Every documents GET serves a clinical record: the list, one document's
+    # metadata, its proposed matches, and the decrypted file download.
+    r"|/documents)"
 )
 
 
@@ -184,6 +195,43 @@ async def test_every_patient_data_route_records_an_audit_entry(
     graph, appointment_id = await _prepare(session, client)
     await _finished_yesterday(session, graph)
     await _something_everywhere(session, graph, appointment_id)
+    # A requested surgery so the surgical waitlist and detail routes return data.
+    surgery = Surgery(
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        surgeon_id=graph.doctor_id,
+        specialty="Ortopedia",
+        priority=SurgeryPriority.ROUTINE,
+        status=SurgeryStatus.REQUESTED,
+    )
+    session.add(surgery)
+    # A wellness check-in so /wellness/checkins returns a row.
+    session.add(
+        WellnessCheckin(
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            scheduled_for=at(5, 9),
+            status=WellnessStatus.SCHEDULED,
+        )
+    )
+    # A linked, OCR-read document so the list, detail, matches and download routes
+    # all return data. The OCR text carries the patient's own document number, so
+    # the matches route proposes them (DOCUMENT is this patient's cédula).
+    document = Document(
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        kind=DocumentKind.TYPED,
+        status=DocumentStatus.LINKED,
+        mime_type="image/png",
+        original_filename="historia.png",
+        content_encrypted=encrypt_bytes(b"scanned-page"),
+        ocr_text=f"Historia clinica. Documento: {DOCUMENT}",
+    )
+    session.add(document)
+    await session.commit()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    surgery_id = surgery.id
+    document_id = document.id
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
@@ -193,7 +241,11 @@ async def test_every_patient_data_route_records_an_audit_entry(
 
     for template in paths:
         path = template.format(
-            patient_id=graph.patient_id, appointment_id=appointment_id, doctor_id=graph.doctor_id
+            patient_id=graph.patient_id,
+            appointment_id=appointment_id,
+            doctor_id=graph.doctor_id,
+            surgery_id=surgery_id,
+            document_id=document_id,
         )
         before = await _audit_count(session)
         response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))

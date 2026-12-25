@@ -38,6 +38,15 @@ _TABLES = (
     "app.appointment_events",
     "app.inbound_messages",
     "app.offer_rounds",
+    # Documents (M8) and wellness (M7): reference patients, so before them.
+    "app.documents",
+    "app.wellness_checkins",
+    # Surgical (M6): children before the rows they reference.
+    "app.surgery_approvals",
+    "app.surgery_supplies",
+    "app.surgeries",
+    "app.anesthesiologists",
+    "app.operating_rooms",
     "app.appointments",
     "app.availability_exceptions",
     "app.availability_rules",

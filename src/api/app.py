@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.api import auth, health
+from src.api.documents import router as documents_router
 from src.api.middleware import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
@@ -22,7 +23,9 @@ from src.api.middleware import (
 )
 from src.api.onboarding import router as onboarding_router
 from src.api.review import router as review_router
+from src.api.surgical import router as surgical_router
 from src.api.webhooks.whatsapp import router as whatsapp_router
+from src.api.wellness import router as wellness_router
 from src.audit.service import anchor_chain, write_external_anchor
 from src.core.config import get_settings
 from src.core.db import dispose_engine, get_sessionmaker
@@ -35,7 +38,7 @@ MAX_REQUEST_BODY_BYTES = 1_000_000
 
 #: The exact paths that receive a file rather than a JSON body. Matched exactly,
 #: so the JSON sub-routes under `/onboarding/uploads/...` stay bounded.
-UPLOAD_PATHS = ("/onboarding/uploads", "/onboarding/upload")
+UPLOAD_PATHS = ("/onboarding/uploads", "/onboarding/upload", "/documents")
 
 #: The routes that test a password, a code or an activation link. They have a strict limit
 #: of their own on top of the general one (`Settings.SIGN_IN_RATE_LIMIT`). The routes that
@@ -153,5 +156,8 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(review_router)
     app.include_router(onboarding_router)
+    app.include_router(documents_router)
+    app.include_router(surgical_router)
+    app.include_router(wellness_router)
     app.include_router(whatsapp_router)
     return app

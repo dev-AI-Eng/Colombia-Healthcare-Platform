@@ -31,7 +31,15 @@ from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.identity.models import BindingRelationship, PhoneBinding
 from src.registry.models import Clinic
-from src.scheduling.models import Appointment, AppointmentEvent, AppointmentStatus
+from src.scheduling.models import (
+    Appointment,
+    AppointmentEvent,
+    AppointmentStatus,
+    Escalation,
+    EscalationReason,
+)
+from src.wellness.models import WellnessCheckin, WellnessStatus
+from src.wellness.templates import ACK_TEMPLATE
 from tests.integration.factories import PHONE, Graph, appointment, at, create_graph
 
 SECRET = "test-app-secret"
@@ -219,6 +227,40 @@ async def test_a_confirmation_by_whatsapp_confirms_replies_and_records_the_chann
     assert {(e.patient_id, e.actor_kind, e.clinic_id) for e in entries} == {
         (graph.patient_id, "agent", graph.clinic_id)
     }
+
+
+async def test_a_wellness_reply_is_queued_and_only_acknowledged(
+    wired: tuple[TestClient, Graph, FakeProvider], session: AsyncSession
+) -> None:
+    """M7: a reply to a wellness check-in never runs the graph. It is raised for staff
+    and answered with the fixed acknowledgment template -- no generated free text."""
+    client, graph, provider = wired
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    sent_at = dt.datetime.now(tz=dt.UTC) - dt.timedelta(hours=1)
+    session.add(
+        WellnessCheckin(
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            scheduled_for=sent_at,
+            sent_at=sent_at,
+            status=WellnessStatus.SENT,
+        )
+    )
+    await session.commit()
+
+    assert _post(client, _text("wamid.w1", "Me he sentido bien, gracias")).status_code == 200
+
+    # Only the acknowledgment template went out, never free text.
+    assert [o.kind for o in provider.sent] == [OutboundKind.TEMPLATE]
+    assert provider.sent[0].template == ACK_TEMPLATE
+    assert provider.sent[0].body is None
+
+    await session.rollback()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    reasons = (await session.scalars(select(Escalation.reason))).all()
+    assert EscalationReason.WELLNESS_REPLY in reasons
+    status_ = await session.scalar(select(WellnessCheckin.status))
+    assert status_ is WellnessStatus.REPLIED
 
 
 async def test_a_redelivered_message_is_handled_once(

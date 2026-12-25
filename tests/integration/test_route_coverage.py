@@ -123,6 +123,14 @@ def _booking(world: World) -> dict[str, Any]:
 
 _ACCOUNTS = "tests/integration/test_accounts.py"
 _EXPORTS = "tests/integration/test_data_exports.py"
+_SURGICAL = "tests/integration/test_surgical.py"
+_WELLNESS = "tests/integration/test_wellness.py"
+_DOCUMENTS = "tests/integration/test_documents.py"
+# The GET reads of M6/M7/M8 are exercised, and their audit entries asserted, by
+# the patient-data route sweep in test_review_api (it signs in as the administrator).
+_DATA_SWEEP = (
+    "tests/integration/test_review_api.py::test_every_patient_data_route_records_an_audit_entry"
+)
 _UPLOADED = f"{Path(__file__).name}::test_a_file_leaves_an_entry_when_it_arrives"
 _PATIENT = "a patient's appointment"
 _MASKED = "patients, identifiers masked"
@@ -446,6 +454,107 @@ ROUTES: dict[str, Route] = {
     ),
     "POST /onboarding/uploads/{session_id}/review/{sheet}": Route(
         Who.ADMIN, note="which column is which; stores and returns no cell"
+    ),
+    # ------------------------------------------------------------- surgical (M6)
+    "GET /surgical/rooms": Route(Who.ADMIN, note="the clinic's operating rooms"),
+    "GET /surgical/anesthesiologists": Route(Who.ADMIN, note="the anaesthesiologist roster"),
+    "GET /surgical/waitlist": Route(
+        Who.ADMIN, "surgeries a patient is waiting for", ("read surgeries",), tested_in=_DATA_SWEEP
+    ),
+    "GET /surgical/surgeries/{surgery_id}": Route(
+        Who.ADMIN,
+        "a surgery: its patient, room and team",
+        ("read surgeries",),
+        tested_in=_DATA_SWEEP,
+    ),
+    "POST /surgical/surgeries": Route(
+        Who.ADMIN,
+        "a requested surgery and its patient",
+        ("create surgeries",),
+        tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/schedule": Route(
+        Who.ADMIN,
+        "a surgery's room, team and time",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/approvals": Route(
+        Who.ADMIN,
+        "an approval on a patient's surgery",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/confirm": Route(
+        Who.ADMIN,
+        "a confirmed surgery and its patient",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/checklist": Route(
+        Who.ADMIN,
+        "a surgery's supplies checklist",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    # ------------------------------------------------------------- wellness (M7)
+    "GET /wellness/checkins": Route(
+        Who.ADMIN,
+        "scheduled check-ins and their patients",
+        ("read wellness_checkins",),
+        tested_in=_DATA_SWEEP,
+    ),
+    "POST /wellness/checkins": Route(
+        Who.ADMIN,
+        "a scheduled check-in for a patient",
+        ("create wellness_checkins",),
+        tested_in=f"{_WELLNESS}::test_schedule_list_and_cancel_over_http",
+    ),
+    "POST /wellness/checkins/{checkin_id}/cancel": Route(
+        Who.ADMIN,
+        "a cancelled check-in for a patient",
+        ("update wellness_checkins",),
+        tested_in=f"{_WELLNESS}::test_schedule_list_and_cancel_over_http",
+    ),
+    # ------------------------------------------------------------ documents (M8)
+    "GET /documents": Route(
+        Who.ADMIN, "scanned clinical records", ("read documents",), tested_in=_DATA_SWEEP
+    ),
+    "GET /documents/{document_id}": Route(
+        Who.ADMIN, "one scanned record's metadata", ("read documents",), tested_in=_DATA_SWEEP
+    ),
+    "GET /documents/{document_id}/matches": Route(
+        Who.ADMIN,
+        "patients a scanned record may belong to",
+        ("read documents",),
+        tested_in=_DATA_SWEEP,
+    ),
+    "GET /documents/{document_id}/content": Route(
+        Who.ADMIN, "a scanned record's decrypted bytes", ("read documents",), tested_in=_DATA_SWEEP
+    ),
+    "POST /documents": Route(
+        Who.ADMIN,
+        "an uploaded scanned record",
+        ("create documents",),
+        tested_in=f"{_DOCUMENTS}::test_upload_ocr_match_and_link_over_http",
+    ),
+    "POST /documents/{document_id}/ocr": Route(
+        Who.ADMIN,
+        "a scanned page disclosed to the OCR engine",
+        ("disclose documents",),
+        tested_in=f"{_DOCUMENTS}::test_upload_ocr_match_and_link_over_http",
+    ),
+    "POST /documents/{document_id}/link": Route(
+        Who.ADMIN,
+        "a scanned record linked to a patient",
+        ("update documents",),
+        tested_in=f"{_DOCUMENTS}::test_upload_ocr_match_and_link_over_http",
+    ),
+    "POST /documents/{document_id}/index": Route(
+        Who.ADMIN,
+        "a handwritten record's staff-entered index fields",
+        ("update documents",),
+        tested_in=f"{_DOCUMENTS}::test_handwritten_index_fields_over_http",
     ),
 }
 
