@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import secrets
 import uuid
 from datetime import time
 
@@ -40,6 +41,7 @@ from src.scheduling.models import (
     ExceptionKind,
 )
 from src.surgical.models import Surgery, SurgeryPriority, SurgeryStatus
+from src.telemedicine.models import TelemedicineSession
 from src.wellness.models import WellnessCheckin, WellnessStatus
 from tests.integration.factories import (
     DOCUMENT,
@@ -64,6 +66,9 @@ PATIENT_DATA_ROUTES = re.compile(
     r"|doctors/[^/]+/calendar|exports$|audit-log)"
     r"|/surgical/(waitlist|surgeries)"
     r"|/wellness/(checkins)"
+    # Telemedicine session GETs name the patient; the token-gated public
+    # `/telemedicine/join` link is not matched (it carries no session).
+    r"|/telemedicine/sessions"
     # Every documents GET serves a clinical record: the list, one document's
     # metadata, its proposed matches, and the decrypted file download.
     r"|/documents)"
@@ -228,10 +233,27 @@ async def test_every_patient_data_route_records_an_audit_entry(
         ocr_text=f"Historia clinica. Documento: {DOCUMENT}",
     )
     session.add(document)
+    # A telemedicine session so the list and detail routes name the patient. The
+    # window is irrelevant to a GET (only the join link checks it).
+    telemedicine = TelemedicineSession(
+        clinic_id=graph.clinic_id,
+        appointment_id=appointment_id,
+        patient_id=graph.patient_id,
+        provider="fake",
+        provider_room="room",
+        patient_url="https://video.example/room?role=patient",
+        doctor_url="https://video.example/room?role=doctor",
+        patient_token=secrets.token_urlsafe(24),
+        doctor_token=secrets.token_urlsafe(24),
+        valid_from=at(1, 0),
+        valid_until=at(28, 23),
+    )
+    session.add(telemedicine)
     await session.commit()
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
     surgery_id = surgery.id
     document_id = document.id
+    session_id = telemedicine.id
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
@@ -246,6 +268,7 @@ async def test_every_patient_data_route_records_an_audit_entry(
             doctor_id=graph.doctor_id,
             surgery_id=surgery_id,
             document_id=document_id,
+            session_id=session_id,
         )
         before = await _audit_count(session)
         response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))

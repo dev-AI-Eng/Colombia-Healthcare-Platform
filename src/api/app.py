@@ -24,6 +24,8 @@ from src.api.middleware import (
 from src.api.onboarding import router as onboarding_router
 from src.api.review import router as review_router
 from src.api.surgical import router as surgical_router
+from src.api.telemedicine import public_router as telemedicine_public_router
+from src.api.telemedicine import router as telemedicine_router
 from src.api.webhooks.whatsapp import router as whatsapp_router
 from src.api.wellness import router as wellness_router
 from src.audit.service import anchor_chain, write_external_anchor
@@ -158,6 +160,8 @@ def create_app() -> FastAPI:
     app.include_router(onboarding_router)
     app.include_router(documents_router)
     app.include_router(surgical_router)
+    app.include_router(telemedicine_router)
+    app.include_router(telemedicine_public_router)
     app.include_router(wellness_router)
     app.include_router(whatsapp_router)
     return app

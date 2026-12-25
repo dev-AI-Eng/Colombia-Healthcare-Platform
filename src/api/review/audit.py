@@ -174,6 +174,7 @@ RESOURCE_ES: Final = {
     "reports": "Reportes",
     "staging_rows": "Filas de un archivo importado",
     "surgeries": "Cirugías",
+    "telemedicine_sessions": "Sesiones de telemedicina",
     "transform_log": "Conversiones de un archivo importado",
     "users": "Cuentas del personal",
     "voice_notes": "Notas de voz",

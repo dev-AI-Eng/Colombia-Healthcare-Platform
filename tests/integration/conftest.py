@@ -41,6 +41,8 @@ _TABLES = (
     # Documents (M8) and wellness (M7): reference patients, so before them.
     "app.documents",
     "app.wellness_checkins",
+    # Telemedicine (M9): references appointments and patients, so before both.
+    "app.telemedicine_sessions",
     # Surgical (M6): children before the rows they reference.
     "app.surgery_approvals",
     "app.surgery_supplies",
