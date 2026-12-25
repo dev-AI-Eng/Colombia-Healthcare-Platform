@@ -1,0 +1,383 @@
+"""The surgical scheduling service: the write paths and the rules they enforce.
+
+Every rule the milestone's definition of done names lives here or in the schema:
+
+* **Room and anaesthesiologist conflicts are structurally impossible.** That is
+  the schema's job, not this module's: `schedule` simply inserts, and a clash is
+  the database raising `exclusion_violation` (23P01) or `deadlock_detected`
+  (40P01), which becomes `ResourceTaken`. The check is the constraint, so no code
+  path can forget it -- the same reasoning as `scheduling.booking`.
+* **No surgery is confirmed without both approvals recorded.** `confirm` counts
+  the distinct roles in `surgery_approvals` inside the same transaction and
+  refuses unless both the surgeon and the anaesthesiologist have signed, and
+  unless every checklist line is checked.
+* **Night-shift surgeries are rejected unless they are emergencies.** `schedule`
+  checks the local start hour against the night window.
+
+Automatic anaesthesiologist assignment picks, from the clinic's roster, one who
+is free for the requested span; the exclusion constraint is still the final
+word, so a race that assigns the same anaesthesiologist twice loses one side.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import datetime
+
+from sqlalchemy import exists, func, select
+from sqlalchemy.dialects.postgresql import Range
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.audit.context import AccessAction
+from src.audit.service import Access, record_access
+from src.core.timezones import BOGOTA
+from src.surgical.models import (
+    ACTIVE_STATUSES,
+    Anesthesiologist,
+    ApprovalRole,
+    Surgery,
+    SurgeryApproval,
+    SurgeryPriority,
+    SurgeryStatus,
+    SurgerySupply,
+)
+
+#: The night shift, in Colombian local time. A surgery whose start falls at or
+#: after 19:00 or before 06:00 may only be scheduled when it is an emergency.
+NIGHT_START_HOUR = 19
+NIGHT_END_HOUR = 6
+
+#: SQLSTATEs that mean another transaction took the room, anaesthesiologist or
+#: surgeon first -- the same lost-race set `scheduling.booking` turns into an
+#: outcome. 23P01 is the exclusion constraint; 40P01 is two inserts deadlocking.
+_LOST_RACE_SQLSTATES = frozenset({"23P01", "40P01"})
+
+
+class SurgicalError(Exception):
+    """Base for a surgical write refused on a rule. Carries Spanish for staff."""
+
+    def __init__(self, detail_es: str) -> None:
+        super().__init__(detail_es)
+        self.detail_es = detail_es
+
+
+class ResourceTaken(SurgicalError):
+    """The room, the anaesthesiologist or the surgeon is busy for that span."""
+
+    def __init__(self) -> None:
+        super().__init__("Ese quirófano, anestesiólogo o cirujano ya está ocupado en ese horario.")
+
+
+class NoAnesthesiologistAvailable(SurgicalError):
+    """No anaesthesiologist on the roster is free for the requested span."""
+
+    def __init__(self) -> None:
+        super().__init__("Ningún anestesiólogo del equipo está libre en ese horario.")
+
+
+class NightShiftRestricted(SurgicalError):
+    """A non-emergency surgery was scheduled into the night shift."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "El turno de la noche está reservado para urgencias. "
+            "Marque la cirugía como urgencia o elija otro horario."
+        )
+
+
+class ApprovalsIncomplete(SurgicalError):
+    """Confirmation was attempted before both approvals were recorded."""
+
+    def __init__(self, missing: Sequence[ApprovalRole]) -> None:
+        names = {ApprovalRole.SURGEON: "cirujano", ApprovalRole.ANESTHESIOLOGIST: "anestesiólogo"}
+        faltan = ", ".join(names[role] for role in missing)
+        super().__init__(f"Falta la aprobación de: {faltan}.")
+        self.missing = tuple(missing)
+
+
+class ChecklistIncomplete(SurgicalError):
+    """Confirmation was attempted with unchecked supplies."""
+
+    def __init__(self) -> None:
+        super().__init__("La lista de insumos no está completa.")
+
+
+class NotSchedulable(SurgicalError):
+    """The surgery is not in a state that this operation can act on."""
+
+    def __init__(
+        self, detail_es: str = "La cirugía no está en un estado que permita esta acción."
+    ) -> None:
+        super().__init__(detail_es)
+
+
+def _is_night(start: datetime) -> bool:
+    """Whether a start time falls in the Colombian night shift."""
+    hour = start.astimezone(BOGOTA).hour
+    return hour >= NIGHT_START_HOUR or hour < NIGHT_END_HOUR
+
+
+async def request_surgery(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    surgeon_id: uuid.UUID,
+    specialty: str,
+    priority: SurgeryPriority,
+    supplies: Sequence[str] = (),
+) -> Surgery:
+    """Put a case on the waitlist: no room, anaesthesiologist or time yet."""
+    surgery = Surgery(
+        clinic_id=clinic_id,
+        patient_id=patient_id,
+        surgeon_id=surgeon_id,
+        specialty=specialty,
+        priority=priority,
+        status=SurgeryStatus.REQUESTED,
+    )
+    session.add(surgery)
+    await session.flush()
+    for item in dict.fromkeys(supplies):  # de-duplicate, keep order
+        session.add(
+            SurgerySupply(clinic_id=clinic_id, surgery_id=surgery.id, item=item, checked=False)
+        )
+    await record_access(
+        session,
+        AccessAction.CREATE,
+        Access(resource="surgeries", resource_id=str(surgery.id), patient_id=patient_id),
+    )
+    await session.flush()
+    return surgery
+
+
+async def _free_anesthesiologist(
+    session: AsyncSession, *, clinic_id: uuid.UUID, during: Range[datetime]
+) -> uuid.UUID | None:
+    """One rostered anaesthesiologist with no active surgery overlapping `during`.
+
+    The exclusion constraint is still the authority at insert time; this only
+    avoids picking someone obviously busy. Longest-idle first would need a last
+    assigned time; roster order is enough for the milestone.
+    """
+    clash = (
+        select(Surgery.id)
+        .where(
+            Surgery.clinic_id == clinic_id,
+            Surgery.anesthesiologist_id == Anesthesiologist.doctor_id,
+            Surgery.status.in_(ACTIVE_STATUSES),
+            Surgery.during.op("&&")(during),
+        )
+        .correlate(Anesthesiologist)
+    )
+    statement = (
+        select(Anesthesiologist.doctor_id)
+        .where(
+            Anesthesiologist.clinic_id == clinic_id,
+            Anesthesiologist.active.is_(True),
+            ~exists(clash),
+        )
+        .order_by(Anesthesiologist.created_at, Anesthesiologist.doctor_id)
+        .limit(1)
+    )
+    chosen: uuid.UUID | None = await session.scalar(statement)
+    return chosen
+
+
+async def schedule(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    surgery_id: uuid.UUID,
+    room_id: uuid.UUID,
+    during: Range[datetime],
+    anesthesiologist_id: uuid.UUID | None = None,
+) -> Surgery:
+    """Take a requested surgery off the waitlist into a room at a time.
+
+    Assigns an anaesthesiologist automatically when one is not named. Rejects a
+    night-shift slot for a non-emergency. A room, anaesthesiologist or surgeon
+    already booked for an overlapping span raises `ResourceTaken` -- the database
+    refuses the overlap, this does not re-check it.
+    """
+    surgery = await session.scalar(
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
+    )
+    if surgery is None:
+        raise NotSchedulable("No existe esa cirugía.")
+    if surgery.status != SurgeryStatus.REQUESTED:
+        raise NotSchedulable("Solo una cirugía en lista de espera puede programarse.")
+
+    if (
+        during.lower is not None
+        and _is_night(during.lower)
+        and surgery.priority != SurgeryPriority.EMERGENCY
+    ):
+        raise NightShiftRestricted()
+
+    if anesthesiologist_id is None:
+        anesthesiologist_id = await _free_anesthesiologist(
+            session, clinic_id=clinic_id, during=during
+        )
+        if anesthesiologist_id is None:
+            raise NoAnesthesiologistAvailable()
+
+    surgery.room_id = room_id
+    surgery.anesthesiologist_id = anesthesiologist_id
+    surgery.during = during
+    surgery.status = SurgeryStatus.SCHEDULED
+
+    # A SAVEPOINT so a lost race rolls back only this change, not the audit entry
+    # written next or anything the caller did before.
+    try:
+        async with session.begin_nested():
+            await session.flush()
+    except DBAPIError as error:
+        state = getattr(error.orig, "sqlstate", None)
+        if state in _LOST_RACE_SQLSTATES:
+            raise ResourceTaken() from error
+        raise
+
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery.id), patient_id=surgery.patient_id),
+    )
+    await session.flush()
+    return surgery
+
+
+async def approve(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    surgery_id: uuid.UUID,
+    role: ApprovalRole,
+    approver_doctor_id: uuid.UUID,
+    now: datetime,
+) -> None:
+    """Record one role's sign-off. A repeat for the same role updates in place."""
+    surgery = await session.scalar(
+        select(Surgery).where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+    )
+    if surgery is None:
+        raise NotSchedulable("No existe esa cirugía.")
+
+    existing = await session.scalar(
+        select(SurgeryApproval).where(
+            SurgeryApproval.clinic_id == clinic_id,
+            SurgeryApproval.surgery_id == surgery_id,
+            SurgeryApproval.role == role,
+        )
+    )
+    if existing is None:
+        session.add(
+            SurgeryApproval(
+                clinic_id=clinic_id,
+                surgery_id=surgery_id,
+                role=role,
+                approver_doctor_id=approver_doctor_id,
+                approved_at=now,
+            )
+        )
+    else:
+        existing.approver_doctor_id = approver_doctor_id
+        existing.approved_at = now
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery_id), patient_id=surgery.patient_id),
+    )
+    await session.flush()
+
+
+async def _recorded_roles(
+    session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
+) -> set[ApprovalRole]:
+    rows = await session.scalars(
+        select(SurgeryApproval.role).where(
+            SurgeryApproval.clinic_id == clinic_id, SurgeryApproval.surgery_id == surgery_id
+        )
+    )
+    return {ApprovalRole(role) for role in rows}
+
+
+async def _unchecked_supplies(
+    session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
+) -> int:
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(SurgerySupply)
+            .where(
+                SurgerySupply.clinic_id == clinic_id,
+                SurgerySupply.surgery_id == surgery_id,
+                SurgerySupply.checked.is_(False),
+            )
+        )
+        or 0
+    )
+
+
+async def confirm(session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID) -> Surgery:
+    """Confirm a scheduled surgery, but only with both approvals and a done list.
+
+    This is the exit criterion "no surgery can be confirmed without both
+    approvals recorded", checked in the transaction that confirms, so the state
+    cannot change between the check and the write.
+    """
+    surgery = await session.scalar(
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
+    )
+    if surgery is None:
+        raise NotSchedulable("No existe esa cirugía.")
+    if surgery.status != SurgeryStatus.SCHEDULED:
+        raise NotSchedulable("Solo una cirugía programada puede confirmarse.")
+
+    recorded = await _recorded_roles(session, clinic_id=clinic_id, surgery_id=surgery_id)
+    missing = [
+        role
+        for role in (ApprovalRole.SURGEON, ApprovalRole.ANESTHESIOLOGIST)
+        if role not in recorded
+    ]
+    if missing:
+        raise ApprovalsIncomplete(missing)
+    if await _unchecked_supplies(session, clinic_id=clinic_id, surgery_id=surgery_id):
+        raise ChecklistIncomplete()
+
+    surgery.status = SurgeryStatus.CONFIRMED
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery.id), patient_id=surgery.patient_id),
+    )
+    await session.flush()
+    return surgery
+
+
+async def set_supply_checked(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    surgery_id: uuid.UUID,
+    item: str,
+    checked: bool,
+) -> None:
+    """Tick or un-tick one checklist line."""
+    supply = await session.scalar(
+        select(SurgerySupply).where(
+            SurgerySupply.clinic_id == clinic_id,
+            SurgerySupply.surgery_id == surgery_id,
+            SurgerySupply.item == item,
+        )
+    )
+    if supply is None:
+        raise NotSchedulable("Ese insumo no está en la lista de la cirugía.")
+    supply.checked = checked
+    await session.flush()

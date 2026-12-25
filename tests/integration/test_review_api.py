@@ -32,6 +32,7 @@ from src.scheduling.models import (
     EscalationReason,
     EscalationStatus,
 )
+from src.surgical.models import Surgery, SurgeryPriority, SurgeryStatus
 from tests.integration.factories import (
     DOCUMENT,
     PHONE,
@@ -47,7 +48,10 @@ PATIENT_DATA_ROUTES = re.compile(
     # `reports` is here because the follow-up list returns patient names, so it
     # is a disclosure however aggregated the screen looks. Rule 8 requires the
     # prefix added when a patient-data route arrives under a new one.
-    r"^/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
+    # `/surgical/rooms` and `/surgical/anesthesiologists` carry no patient data,
+    # so they are deliberately not matched -- only the waitlist and a surgery do.
+    r"^(/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
+    r"|/surgical/(waitlist|surgeries))"
 )
 
 
@@ -138,6 +142,19 @@ async def test_every_patient_data_route_records_an_audit_entry(
 ) -> None:
     graph, appointment_id = await _prepare(session, client)
     await _finished_yesterday(session, graph)
+    # A requested surgery so the surgical waitlist and detail routes return data.
+    surgery = Surgery(
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        surgeon_id=graph.doctor_id,
+        specialty="Ortopedia",
+        priority=SurgeryPriority.ROUTINE,
+        status=SurgeryStatus.REQUESTED,
+    )
+    session.add(surgery)
+    await session.commit()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    surgery_id = surgery.id
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
@@ -146,7 +163,9 @@ async def test_every_patient_data_route_records_an_audit_entry(
     assert len(paths) >= 6, paths
 
     for template in paths:
-        path = template.format(patient_id=graph.patient_id, appointment_id=appointment_id)
+        path = template.format(
+            patient_id=graph.patient_id, appointment_id=appointment_id, surgery_id=surgery_id
+        )
         before = await _audit_count(session)
         response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))
         assert response.status_code == 200, (path, response.text)
