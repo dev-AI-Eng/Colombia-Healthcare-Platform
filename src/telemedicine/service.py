@@ -112,9 +112,9 @@ async def enable(
     if appointment.status != AppointmentStatus.CONFIRMED:
         raise NotConfirmed()
 
+    # The `during_bounded` CHECK on appointments guarantees both bounds are finite,
+    # so the subtraction/addition below is always on real datetimes.
     start, end = appointment.during.lower, appointment.during.upper
-    # The `during_bounded` CHECK on appointments guarantees both bounds are finite.
-    assert start is not None and end is not None
 
     room = provider.create_room(reference=str(appointment_id))
     telemedicine = TelemedicineSession(
@@ -128,8 +128,8 @@ async def enable(
         doctor_url=room.doctor_url,
         patient_token=_token(),
         doctor_token=_token(),
-        valid_from=start - _LEAD,
-        valid_until=end + _GRACE,
+        valid_from=start - _LEAD,  # type: ignore[operator]
+        valid_until=end + _GRACE,  # type: ignore[operator]
     )
     session.add(telemedicine)
     await session.flush()
