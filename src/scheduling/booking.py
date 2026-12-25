@@ -44,13 +44,21 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
 from src.scheduling.availability import Exception_, Rule, open_windows
+from src.scheduling.events import (
+    ACTOR_PATIENT,
+    ACTOR_STAFF,
+    CHANNEL_STAFF_WEB,
+    record_event,
+)
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
+    AppointmentEventKind,
     AppointmentStatus,
     AppointmentType,
     AvailabilityException,
     AvailabilityRule,
+    CancelledBy,
 )
 
 #: The SQLSTATEs that mean "another transaction took this time".
@@ -69,6 +77,13 @@ UNIQUE_VIOLATION: Final = "23505"
 #: this per-clinic eventually; until clinics can configure it, fifteen minutes
 #: is the documented default.
 DEFAULT_HOLD_MINUTES: Final = 15
+
+#: The reason recorded when whoever cancelled gave none, in the client's words. A doctor's
+#: cancellation has no default: the clinic's reports ask why, and only staff can say.
+DEFAULT_REASON: Final[dict[CancelledBy, str]] = {
+    CancelledBy.PATIENT: "Cancelado por paciente",
+    CancelledBy.CLINIC: "Cancelado por la clínica",
+}
 
 
 class Outcome(StrEnum):
@@ -220,6 +235,16 @@ class Ineligible(Exception):
         self.detail_es = detail_es
 
 
+#: The lengths staff may give one appointment, whatever its type usually lasts: 10 to 60
+#: minutes in steps of 5, the client's list.
+DURATIONS: Final = range(10, 61, 5)
+
+
+def duration_allowed(minutes: float, appointment_type: AppointmentType) -> bool:
+    """The type's own length, or one from the list staff choose from."""
+    return minutes == appointment_type.duration_minutes or minutes in DURATIONS
+
+
 async def check_eligible(
     session: AsyncSession,
     *,
@@ -233,8 +258,9 @@ async def check_eligible(
 ) -> None:
     """Raise `Ineligible` unless the clinic actually offers this time.
 
-    Checks what the constraint cannot: the appointment type's duration, the
-    doctor's weekly rules, the dated exceptions, and Colombian public holidays.
+    Checks what the constraint cannot: a duration the clinic uses, the doctor's
+    weekly rules, the dated exceptions, and Colombian public holidays.
+
     What it deliberately does *not* check is whether the time is still free --
     that is the constraint's job, decided at the moment of writing, and asking
     here would be the check-then-act race this module exists to avoid.
@@ -272,12 +298,12 @@ async def check_eligible(
         )
 
     minutes = (end - start).total_seconds() / 60
-    if minutes != appointment_type.duration_minutes:
+    if not duration_allowed(minutes, appointment_type):
         raise Ineligible(
-            f"{appointment_type.name} lasts {appointment_type.duration_minutes} minutes, "
-            f"not {minutes:g}",
-            f"Una cita de {appointment_type.name} dura "
-            f"{appointment_type.duration_minutes} minutos. "
+            f"an appointment lasts 10 to 60 minutes in steps of 5, or the "
+            f"{appointment_type.duration_minutes} of its type, not {minutes:g}",
+            f"La duración debe ser de 10 a 60 minutos, de 5 en 5, o los "
+            f"{appointment_type.duration_minutes} minutos de {appointment_type.name}. "
             f"La solicitud pedía {minutes:g}.",
         )
 
@@ -728,6 +754,7 @@ async def move_into_hold(
     clinic_id: uuid.UUID,
     hold_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> BookingResult:
     """Complete a reschedule onto a slot that was held as an offer.
 
@@ -778,9 +805,29 @@ async def move_into_hold(
 
     held.status = AppointmentStatus.CONFIRMED
     held.expires_at = None
+    # The reply to this pick states the new appointment in full, so it is its first message:
+    # no other goes out, and a new date less than 48 hours away gets no reminder either.
+    held.first_message_sent_at = now
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
     await session.flush()
+    # ADR-14, in this transaction. The move is the patient's own choice, and the two
+    # rows tell the story the funnel counts: the original was moved, the new one is
+    # confirmed. Before this the conversation's reschedule left no event at all.
+    await record_event(
+        session,
+        appointment=original,
+        kind=AppointmentEventKind.RESCHEDULED,
+        actor=ACTOR_PATIENT,
+        channel=channel,
+    )
+    await record_event(
+        session,
+        appointment=held,
+        kind=AppointmentEventKind.CONFIRMED,
+        actor=ACTOR_PATIENT,
+        channel=channel,
+    )
     for row in (held, original):
         await record_access(
             session,
@@ -824,8 +871,14 @@ async def cancel(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
     reason: str | None = None,
+    actor: str = ACTOR_STAFF,
+    channel: str = CHANNEL_STAFF_WEB,
+    cancelled_by: CancelledBy | None = None,
 ) -> bool:
     """Cancel a booking, freeing the doctor's time.
+
+    `cancelled_by` is the side the cancellation came from. A patient acting for
+    themselves is that side by definition; staff say which, or leave it unstated.
 
     The row stays. `cancelled` is outside the exclusion constraint's active
     statuses, so the time is immediately bookable again, while the patient's
@@ -843,9 +896,22 @@ async def cancel(
 
     found.status = AppointmentStatus.CANCELLED
     found.expires_at = None  # the CHECK ties an expiry to `hold` status
+    side = CancelledBy.PATIENT if actor == ACTOR_PATIENT else cancelled_by
+    reason = reason or (DEFAULT_REASON.get(side) if side else None)
     if reason:
         found.cancellation_reason = reason
     await session.flush()
+    # ADR-14, in this transaction: the event and the status change land
+    # together or not at all.
+    await record_event(
+        session,
+        appointment=found,
+        kind=AppointmentEventKind.CANCELLED,
+        actor=actor,
+        channel=channel,
+        reason=reason,
+        cancelled_by=side,
+    )
     await record_access(
         session,
         AccessAction.UPDATE,
@@ -862,6 +928,8 @@ async def reschedule(
     start: dt.datetime,
     end: dt.datetime,
     idempotency_key: str | None = None,
+    actor: str = ACTOR_STAFF,
+    channel: str = CHANNEL_STAFF_WEB,
     now: dt.datetime | None = None,
     override_reason: str | None = None,
 ) -> BookingResult:
@@ -961,10 +1029,24 @@ async def reschedule(
     original.status = AppointmentStatus.RESCHEDULED
     original.expires_at = None
     await session.flush()
+    # Against the original, not the replacement: the funnel counts "this
+    # appointment was moved", and the new row's own `offered`/`confirmed`
+    # events tell the rest of the story.
+    await record_event(
+        session,
+        appointment=original,
+        kind=AppointmentEventKind.RESCHEDULED,
+        actor=actor,
+        channel=channel,
+    )
     # QA finding 11: both halves of the move, not only the new row. An auditor
     # reading the log saw an appointment appear and nothing explaining where
     # the patient's earlier time went -- the release is a write to patient data
     # and Rule 8 does not distinguish between the two directions.
+    #
+    # The event above and these entries answer different questions: the event
+    # feeds the funnel, the audit entries record who read and wrote whose data.
+    # One does not substitute for the other.
     await record_access(
         session,
         AccessAction.CREATE,

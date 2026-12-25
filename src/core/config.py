@@ -119,6 +119,41 @@ class Settings(BaseSettings):
     #: A patient is waiting on this, so it is far tighter than the import's.
     conversation_timeout_seconds: float = Field(default=12.0, gt=0)
 
+    # M4's WhatsApp channel (Meta Cloud API). All three are secrets and arrive like every
+    # other one: the environment, `.env`, or a file in SECRETS_DIR (rule 6). With no app
+    # secret the webhook refuses every request rather than accept unsigned traffic. The
+    # API version is a setting because Meta retires versions: re-check it at deploy.
+    whatsapp_app_secret: SecretStr = SecretStr("")
+    whatsapp_verify_token: SecretStr = SecretStr("")
+    whatsapp_access_token: SecretStr = SecretStr("")
+    whatsapp_api_version: str = "v23.0"
+
+    # M4's email fallback, over SMTP: every email provider accepts it, so no provider is
+    # chosen by this code. No host means no email fallback, and the no-reply ladder goes
+    # to the next step instead. The password is a secret like the others (rule 6).
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    #: The From address. Required with a host: a mail with no sender is refused by most servers.
+    smtp_from: str = ""
+    #: STARTTLS on the submission port. Off only for a local test server.
+    smtp_starttls: bool = True
+
+    # M4's voice: speech to text for voice notes in, text to speech for voice replies out.
+    # Any OpenAI-compatible endpoint (OpenAI, Groq, a self-hosted server); the base URL is
+    # empty for OpenAI itself. No key or no model means the feature is off: a voice note is
+    # answered by asking the patient to write, and no voice reply is made. The provider is
+    # the client's to choose after the accuracy test, and his counsel's to approve.
+    speech_to_text_api_key: SecretStr = SecretStr("")
+    speech_to_text_base_url: str = ""
+    #: A Whisper-family model: the transcriber needs its `verbose_json` answer.
+    speech_to_text_model: str = ""
+    text_to_speech_api_key: SecretStr = SecretStr("")
+    text_to_speech_base_url: str = ""
+    text_to_speech_model: str = ""
+    text_to_speech_voice: str = ""
+
     @property
     def mapping_llm_available(self) -> bool:
         """Whether a model can be asked about an ambiguous column at all."""

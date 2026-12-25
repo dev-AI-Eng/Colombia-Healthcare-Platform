@@ -42,7 +42,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from sqlalchemy import exists, func, select, text
+from sqlalchemy import ColumnElement, exists, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -50,7 +50,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_accesses
 from src.core.timezones import BOGOTA
-from src.identity.models import Consent, ConsentPurpose
+from src.identity.models import Consent, ConsentChannel, ConsentPurpose
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -58,10 +58,20 @@ from src.scheduling.models import (
     Escalation,
     EscalationReason,
     EscalationStatus,
+    Menu,
 )
 
-#: Which reminder a due row is for. The two the appointment carries flags for.
-ReminderKind = Literal["48h", "24h"]
+#: Which message a due row is for: the first one, sent as soon as the appointment is in the
+#: system, or one of the two reminders the appointment carries flags for.
+ReminderKind = Literal["first", "48h", "24h"]
+
+#: The client's rule: an appointment less than this far away when its first message goes out
+#: gets that message only, and no reminder.
+FIRST_MESSAGE_ONLY: Final = dt.timedelta(hours=48)
+
+#: First messages go out from 7 a.m. to 7 p.m., clinic time. Reminders follow the
+#: appointment's own hour and are not held back.
+FIRST_MESSAGE_HOURS: Final = (dt.time(7), dt.time(19))
 
 #: How far ahead each reminder looks. A 48h reminder becomes due once the
 #: appointment is inside 48 hours; the 24h one once it is inside 24. Both are
@@ -106,13 +116,20 @@ class DueReminder:
     kind: ReminderKind
 
 
-#: The appointment's patient holds a live consent to appointment messages.
-_has_live_consent: Final = exists().where(
-    Consent.clinic_id == Appointment.clinic_id,
-    Consent.patient_id == Appointment.patient_id,
-    Consent.purpose == ConsentPurpose.APPOINTMENT_MESSAGING,
-    Consent.revoked_at.is_(None),
-)
+def _has_live_consent(channel: ConsentChannel) -> ColumnElement[bool]:
+    """The appointment's patient holds a live consent to appointment messages *on this channel*.
+
+    Consent is recorded per channel (ADR-19): agreeing to WhatsApp is not agreeing to SMS, and a
+    reminder sent where the patient never said yes is the harm this query exists to prevent.
+    `any` covers every channel, so a clinic that recorded one general consent still works.
+    """
+    return exists().where(
+        Consent.clinic_id == Appointment.clinic_id,
+        Consent.patient_id == Appointment.patient_id,
+        Consent.purpose == ConsentPurpose.APPOINTMENT_MESSAGING,
+        Consent.channel.in_((channel, ConsentChannel.ANY)),
+        Consent.revoked_at.is_(None),
+    )
 
 
 def _flag(kind: ReminderKind) -> InstrumentedAttribute[bool]:
@@ -125,6 +142,7 @@ async def reminders_due(
     *,
     clinic_id: uuid.UUID,
     now: dt.datetime,
+    channel: ConsentChannel = ConsentChannel.WHATSAPP,
 ) -> list[DueReminder]:
     """Appointments inside a reminder window that have not had that reminder.
 
@@ -133,6 +151,10 @@ async def reminders_due(
     windows, and sending two messages in one sweep reads as a glitch. The 48h
     flag is left alone rather than backfilled, because a flag means "we sent
     this", and we did not.
+
+    Only appointments whose first message went out at least 48 hours ahead: one closer than
+    that has just been told everything a reminder says (`FIRST_MESSAGE_ONLY`). None is due
+    while a list of dates awaits an answer, because the patient is choosing another time.
 
     Ordered by start time so a dispatcher works through the soonest first,
     which is the order that matters if it is rate-limited.
@@ -172,11 +194,26 @@ async def reminders_due(
                     # Half-open: inside the window, and not already past.
                     func.lower(Appointment.during) > now,
                     func.lower(Appointment.during) <= horizon,
+                    # The 48h reminder is due only while the appointment is still more than
+                    # 24h away. Once it is inside the 24h window the 24h reminder is the one
+                    # that matters, and without this bound the 48h flag -- deliberately left
+                    # unset when we did not send it -- made the same appointment due again
+                    # the sweep after the 24h reminder went out: two messages ten hours
+                    # before a visit, the glitch the preference above exists to prevent.
+                    func.lower(Appointment.during) > now + WINDOWS["24h"]
+                    if kind == "48h"
+                    else true(),
                     # A reminder is a message, so it is due only to a patient
                     # whose consent to appointment messages is live (ADR-19).
                     # One who opted out is never listed, so no dispatcher can
                     # reach them from here.
-                    _has_live_consent,
+                    _has_live_consent(channel),
+                    func.lower(Appointment.during) - Appointment.first_message_sent_at
+                    >= FIRST_MESSAGE_ONLY,
+                    or_(
+                        Appointment.last_menu.is_distinct_from(Menu.OFFER),
+                        Appointment.menu_misses.is_(None),
+                    ),
                 )
                 .order_by(func.lower(Appointment.during))
                 # One worker per reminder. Without this both workers in a
@@ -207,6 +244,79 @@ async def reminders_due(
                 )
             )
 
+    await _record_reads(session, due)
+    due.sort(key=lambda d: d.starts_at)
+    return due
+
+
+async def first_messages_due(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    now: dt.datetime,
+    limit: int,
+    channel: ConsentChannel = ConsentChannel.WHATSAPP,
+) -> list[DueReminder]:
+    """Upcoming appointments that have not had their first message, the nearest first.
+
+    Every appointment gets one, however it entered the system (a staff booking, an import),
+    except a date the patient picked in the conversation, whose reply already said it all
+    (`booking.move_into_hold`). Outside `FIRST_MESSAGE_HOURS` none is due; `limit` is what is
+    left of the day's sending allowance, so a large import goes out over several days. Claimed
+    and consented exactly as `reminders_due` claims.
+    """
+    opens, closes = FIRST_MESSAGE_HOURS
+    if limit <= 0 or not opens <= now.astimezone(BOGOTA).time() < closes:
+        return []
+    rows = await session.scalars(
+        select(Appointment)
+        .where(
+            Appointment.clinic_id == clinic_id,
+            Appointment.status.in_(REMINDABLE),
+            Appointment.first_message_sent_at.is_(None),
+            func.lower(Appointment.during) > now,
+            _has_live_consent(channel),
+        )
+        .order_by(func.lower(Appointment.during))
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    due = [
+        DueReminder(
+            appointment_id=row.id,
+            patient_id=row.patient_id,
+            doctor_id=row.doctor_id,
+            starts_at=row.during.lower,
+            kind="first",
+        )
+        for row in rows
+        if row.during.lower is not None
+    ]
+    await _record_reads(session, due)
+    return due
+
+
+async def sent_in_last_day(session: AsyncSession, *, clinic_id: uuid.UUID, now: dt.datetime) -> int:
+    """How many appointments had a message started by the clinic in the last 24 hours, which is
+    the window Meta counts its limit over."""
+    since = now - dt.timedelta(hours=24)
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(Appointment)
+            .where(
+                Appointment.clinic_id == clinic_id,
+                or_(
+                    Appointment.first_message_sent_at > since,
+                    Appointment.reminded_at > since,
+                ),
+            )
+        )
+        or 0
+    )
+
+
+async def _record_reads(session: AsyncSession, due: list[DueReminder]) -> None:
     if due:
         # Reading an appointment is reading a patient's data, whatever it is
         # read for. The repository convention is that the data layer records
@@ -224,9 +334,6 @@ async def reminders_due(
             ],
         )
 
-    due.sort(key=lambda d: d.starts_at)
-    return due
-
 
 async def mark_sent(
     session: AsyncSession,
@@ -234,8 +341,13 @@ async def mark_sent(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
     kind: ReminderKind,
+    now: dt.datetime | None = None,
 ) -> bool:
-    """Record that this reminder went out. Returns False if nothing matched.
+    """Record that this message went out. Returns False if nothing matched.
+
+    `now` is when it went out, which starts the no-reply ladder's clock
+    (`workers.no_response`) from its first step. Left out, the flag is set and no clock starts.
+    From here a bare number answers this message's options (`Menu`), whatever was asked before.
 
     Called by a dispatcher once the message is genuinely away, never before:
     the flag's whole job is to stop a second message, so setting it ahead of a
@@ -253,10 +365,19 @@ async def mark_sent(
     if row is None:
         return False
 
-    if kind == "48h":
+    if kind == "first":
+        row.first_message_sent_at = now or dt.datetime.now(tz=dt.UTC)
+    elif kind == "48h":
         row.reminder_48h_sent = True
     else:
         row.reminder_24h_sent = True
+    row.last_menu = Menu.FIRST if kind == "first" else Menu.REMINDER
+    row.menu_sent_at = now or dt.datetime.now(tz=dt.UTC)
+    row.menu_misses = 0
+    row.cancel_asked_at = None
+    if now is not None:
+        row.reminded_at = now
+        row.fallback_sent_at = None
 
     await record_accesses(
         session,
@@ -271,6 +392,41 @@ async def mark_sent(
     )
     await session.flush()
     return True
+
+
+async def record_reply(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID, now: dt.datetime
+) -> int:
+    """Note that the patient wrote, against each of their upcoming appointments.
+
+    Any message counts, not only an answer to the reminder: a patient who wrote back
+    has been reached, and sending them the SMS fallback as well would be a second
+    channel for someone already talking on the first. Returns how many appointments
+    were marked; each is an audited update (rule 8).
+    """
+    rows = (
+        await session.scalars(
+            select(Appointment).where(
+                Appointment.clinic_id == clinic_id,
+                Appointment.patient_id == patient_id,
+                Appointment.status.in_(REMINDABLE),
+                func.lower(Appointment.during) > now,
+            )
+        )
+    ).all()
+    for row in rows:
+        row.patient_replied_at = now
+    if rows:
+        await record_accesses(
+            session,
+            AccessAction.UPDATE,
+            [
+                Access(resource="appointments", resource_id=str(row.id), patient_id=patient_id)
+                for row in rows
+            ],
+        )
+        await session.flush()
+    return len(rows)
 
 
 async def flag_unrecorded_attendance(
@@ -407,5 +563,6 @@ __all__ = [
     "ReminderKind",
     "flag_unrecorded_attendance",
     "mark_sent",
+    "record_reply",
     "reminders_due",
 ]

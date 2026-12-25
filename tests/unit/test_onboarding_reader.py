@@ -49,7 +49,7 @@ def fixtures_exist() -> None:
 # --------------------------------------------------------------- file identity
 def test_an_executable_renamed_csv_is_refused() -> None:
     """The extension is a claim by the uploader; the bytes are the evidence."""
-    with pytest.raises(UnreadableFile, match="executable"):
+    with pytest.raises(UnreadableFile, match="ejecutable"):
         read(FIXTURES / "5_not_really_csv.csv")
 
 
@@ -71,7 +71,7 @@ def test_binary_data_posing_as_a_spreadsheet_is_refused(tmp_path: Path, kind: st
     path = tmp_path / f"{kind.replace(' ', '_')}.csv"
     path.write_bytes(_BINARY_FILES[kind])
 
-    with pytest.raises(UnreadableFile, match="not a spreadsheet"):
+    with pytest.raises(UnreadableFile, match="no es una hoja de cálculo"):
         read(path)
 
 
@@ -104,7 +104,7 @@ def test_kind_comes_from_the_bytes(tmp_path: Path) -> None:
 
 # ------------------------------------------------------------------- archives
 def test_a_zip_bomb_is_refused_before_it_is_parsed() -> None:
-    with pytest.raises(UnreadableFile, match=r"uncompressed|expands"):
+    with pytest.raises(UnreadableFile, match=r"descomprimido|se expande"):
         inspect_archive(FIXTURES / "5_zip_bomb.xlsx")
 
 
@@ -213,7 +213,7 @@ def test_a_ragged_row_is_padded_and_reported_not_dropped() -> None:
     result = read(FIXTURES / "3_excel_csv_es.csv")
     sheet = result.sheets[0]
     assert all(len(row) == len(sheet.headers) for row in sheet.rows)
-    assert any("fields, expected" in warning for warning in sheet.warnings)
+    assert any("y se esperaban" in warning for warning in sheet.warnings)
 
 
 # ------------------------------------------------------------------ structure
@@ -248,7 +248,7 @@ def test_hidden_rows_are_imported_and_flagged() -> None:
     """Hiding a row is not deleting it; dropping it silently loses a patient."""
     sheet = read(FIXTURES / "2_receptionist.xlsx").sheets[0]
     assert sheet.hidden_row_numbers == (15, 16)
-    assert any("hidden row" in warning for warning in sheet.warnings)
+    assert any("oculta(s)" in warning for warning in sheet.warnings)
 
 
 def test_hidden_columns_and_hidden_sheets_are_flagged() -> None:
@@ -256,7 +256,7 @@ def test_hidden_columns_and_hidden_sheets_are_flagged() -> None:
     agenda = result.sheets[0]
     assert "J" in agenda.hidden_columns
     assert "COD_EPS_INTERNO" in agenda.headers
-    assert any("hidden" in warning.lower() for warning in result.warnings)
+    assert any("oculta" in warning.lower() for warning in result.warnings)
 
 
 def test_a_lying_dimension_does_not_truncate_the_import() -> None:
@@ -279,7 +279,7 @@ def test_an_uncalculated_formula_is_kept_not_read_as_empty() -> None:
     """
     sheet = read(FIXTURES / "5_formula_injection.xlsx").sheets[0]
     assert sheet.rows[0][1].startswith("=")
-    assert any("formula" in warning for warning in sheet.warnings)
+    assert any("fórmula" in warning for warning in sheet.warnings)
 
 
 # ------------------------------------------------------------------- no typing
@@ -308,7 +308,7 @@ def test_values_are_returned_as_text_without_inference() -> None:
 def test_an_empty_file_is_refused(tmp_path: Path) -> None:
     empty = tmp_path / "empty.csv"
     empty.write_text("", encoding="utf-8")
-    with pytest.raises(UnreadableFile, match="empty"):
+    with pytest.raises(UnreadableFile, match="vacío"):
         read(empty)
 
 
@@ -317,7 +317,7 @@ def test_a_workbook_with_no_rows_is_refused(tmp_path: Path) -> None:
 
     path = tmp_path / "blank.xlsx"
     Workbook().save(path)
-    with pytest.raises(UnreadableFile, match="no readable sheet"):
+    with pytest.raises(UnreadableFile, match="ninguna hoja"):
         read(path)
 
 
@@ -329,7 +329,7 @@ def test_a_truncated_archive_is_refused_not_crashed(tmp_path: Path) -> None:
     """
     path = tmp_path / "truncated.xlsx"
     path.write_bytes(b"PK\x03\x04" + b"nonsense" * 20)
-    with pytest.raises(UnreadableFile, match="not a valid archive"):
+    with pytest.raises(UnreadableFile, match="incompleto o dañado"):
         read(path)
 
 
@@ -478,7 +478,7 @@ def test_a_newline_inside_a_quoted_field_stays_in_the_field(tmp_path: Path) -> N
 
 
 def test_an_empty_file_is_refused_clearly(tmp_path: Path) -> None:
-    with pytest.raises(UnreadableFile, match="empty"):
+    with pytest.raises(UnreadableFile, match="vacío"):
         read(_csv(tmp_path, b"   \n\n"))
 
 
@@ -579,7 +579,7 @@ def test_declining_never_loses_more_than_approving(tmp_path: Path) -> None:
 
     # Approving is the one that discards data (the trailing 5), and it says so.
     assert len(approved.sheets[0].rows) > len(declined.sheets[0].rows)
-    assert any("expected 2" in w for w in approved.sheets[0].warnings)
+    assert any("se esperaban 2" in w for w in approved.sheets[0].warnings)
 
 
 def test_a_row_number_means_the_line_in_the_reviewer_s_file(tmp_path: Path) -> None:
@@ -601,7 +601,7 @@ def test_a_warning_names_the_real_line_number(tmp_path: Path) -> None:
     raw = b"A;B\n\n1;2;3\n"
     sheet = read(_csv(tmp_path, raw), {"csv.overlong_rows": True}).sheets[0]
     # The ragged row is line 3, not line 2.
-    assert any("Row 3" in warning for warning in sheet.warnings)
+    assert any("fila 3" in warning for warning in sheet.warnings)
 
 
 # ------------------------------------------- parsing in a throwaway process
@@ -636,7 +636,7 @@ def test_a_refusal_from_the_child_reaches_the_caller_verbatim() -> None:
     The worker exits with its own code for this so the parent can tell a file it
     declined to read from a parse that died.
     """
-    with pytest.raises(UnreadableFile, match=r"uncompressed|expands"):
+    with pytest.raises(UnreadableFile, match=r"descomprimido|se expande"):
         read_isolated(FIXTURES / "5_zip_bomb.xlsx")
 
 
@@ -676,7 +676,7 @@ def test_a_child_that_dies_is_reported_as_an_unreadable_file(
         )
 
     monkeypatch.setattr(reader_module.subprocess, "run", _dies)
-    with pytest.raises(UnreadableFile, match="could not be read"):
+    with pytest.raises(UnreadableFile, match="No se pudo leer"):
         read_isolated(path)
 
 
@@ -698,7 +698,7 @@ def test_a_parse_that_never_finishes_is_stopped(
         raise subprocess.TimeoutExpired(cmd="parse", timeout=1)
 
     monkeypatch.setattr(reader_module.subprocess, "run", _hangs)
-    with pytest.raises(UnreadableFile, match="longer than"):
+    with pytest.raises(UnreadableFile, match="tardó más de"):
         read_isolated(path)
 
     assert seen.get("timeout") == reader_module.PARSE_TIMEOUT_SECONDS
@@ -719,7 +719,7 @@ def test_a_truncated_stream_from_the_child_is_not_trusted(
         )
 
     monkeypatch.setattr(reader_module.subprocess, "run", _garbage)
-    with pytest.raises(UnreadableFile, match="could not be read"):
+    with pytest.raises(UnreadableFile, match="No se pudo leer"):
         read_isolated(path)
 
 
@@ -871,7 +871,7 @@ def test_a_declared_uncompressed_size_over_the_limit_is_refused(tmp_path: Path) 
     oversized = b"\0" * (MAX_UNCOMPRESSED_BYTES + 1024)
     path = _archive(tmp_path, {"xl/workbook.xml": oversized})
 
-    with pytest.raises(UnreadableFile, match="uncompressed"):
+    with pytest.raises(UnreadableFile, match="descomprimido"):
         inspect_archive(path)
 
 
@@ -884,7 +884,7 @@ def test_a_compression_ratio_over_the_limit_is_refused(tmp_path: Path) -> None:
     payload = b"\0" * (MAX_UNCOMPRESSED_BYTES // 2)
     path = _archive(tmp_path, {"xl/workbook.xml": payload})
 
-    with pytest.raises(UnreadableFile, match=r"expands|ratio"):
+    with pytest.raises(UnreadableFile, match="se expande"):
         inspect_archive(path)
 
 
@@ -900,7 +900,7 @@ def test_too_many_members_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyP
     members = {f"xl/worksheets/sheet{i}.xml": b"<x/>" for i in range(11)}
     path = _archive(tmp_path, members)
 
-    with pytest.raises(UnreadableFile, match=r"parts|members"):
+    with pytest.raises(UnreadableFile, match="partes internas"):
         inspect_archive(path)
 
 

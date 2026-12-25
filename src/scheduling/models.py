@@ -22,15 +22,17 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, time
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     SmallInteger,
@@ -101,6 +103,17 @@ class AppointmentType(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+#: What a clinic starts with beside its general consultation: name and usual minutes, each
+#: longer than it, because an import books against the shortest one the clinic has. The
+#: client's example is the first one; the operator adds others (`manage add-appointment-type`).
+COMMON_APPOINTMENT_TYPES: Final = (
+    ("Cita con especialista", 30),
+    ("Cita de primera vez", 40),
+    ("Cita de control", 30),
+    ("Procedimiento menor", 60),
+)
+
+
 class AvailabilityRule(Base):
     """A recurring weekly window during which a doctor sees patients."""
 
@@ -153,6 +166,18 @@ class AvailabilityException(Base):
     start_time: Mapped[time | None] = mapped_column(Time)
     end_time: Mapped[time | None] = mapped_column(Time)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Menu(StrEnum):
+    """Which numbered message a patient is answering: the same digit means something
+    different under each."""
+
+    #: Sent as soon as the appointment is in the system: attend, cannot, reschedule.
+    FIRST = "first"
+    #: 48 and 24 hours ahead: attend, cancel.
+    REMINDER = "reminder"
+    #: The list of dates offered to move the appointment.
+    OFFER = "offer"
 
 
 class Appointment(Base):
@@ -236,6 +261,32 @@ class Appointment(Base):
     preferred_channel: Mapped[str | None] = mapped_column(String(30))
     reminder_48h_sent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     reminder_24h_sent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # M4's no-reply ladder (`workers.no_response`). When the last reminder went out, when the
+    # patient last wrote while this appointment was upcoming, and when the SMS or email
+    # fallback went out. A reply after the reminder stops the ladder; silence moves it on.
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    patient_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fallback_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the conversation asked "do you want to cancel?" and has not been answered: the trace
+    # that lets the next reply be read as yes or no. Cleared on any answer, ignored after ten minutes.
+    cancel_asked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The first message, and the last numbered menu sent about this appointment (migration 0018).
+    # `menu_misses` counts the answers in a row that were not one of its options; it is null
+    # when no menu awaits an answer, which is what keeps "gracias" after a confirmation from
+    # being answered with a warning.
+    first_message_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_menu: Mapped[Menu | None] = mapped_column(string_enum(Menu, "last_menu_valid"))
+    menu_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    menu_misses: Mapped[int | None] = mapped_column(SmallInteger)
+    # M4, ADR-14: when the consultation actually happened, as against when it
+    # was booked. Recorded only when staff or the doctor press Check-in, Start
+    # or End -- Rev3 is explicit that "the system cannot detect on its own when
+    # a consultation starts or ends", so each of these is null until a person
+    # says otherwise. Reports show their coverage rather than assuming it:
+    # punctuality computed from a tenth of the rows is a number that misleads.
+    checked_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     external_ref: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -260,6 +311,11 @@ class EscalationReason(StrEnum):
     CLINICAL_CONCERN = "clinical_concern"
     EVALUATOR_EXHAUSTED = "evaluator_exhausted"
     PATIENT_ASKED_FOR_A_HUMAN = "patient_asked_for_a_human"
+    #: The patient answered neither the reminder nor its SMS or email fallback (M4).
+    NO_RESPONSE = "no_response"
+    #: The patient answered, but never with one of the options: three replies in a row that
+    #: were not on the menu, or a list of dates left without a choice (M4).
+    NO_VALID_ANSWER = "no_valid_answer"
 
 
 class EscalationStatus(StrEnum):
@@ -298,6 +354,15 @@ class Escalation(Base):
                 "reason = 'attendance_unrecorded' AND appointment_id IS NOT NULL"
             ),
         ),
+        # The same rule for the no-reply ladder: one case per appointment, decided by the
+        # database, so two workers climbing at once raise one case and not two.
+        Index(
+            "uq_escalations_no_response_per_appointment",
+            "clinic_id",
+            "appointment_id",
+            unique=True,
+            postgresql_where=text("reason = 'no_response' AND appointment_id IS NOT NULL"),
+        ),
         {"schema": "app"},
     )
 
@@ -314,6 +379,98 @@ class Escalation(Base):
     context: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AppointmentEventKind(StrEnum):
+    """What happened to an appointment, as a thing that happened.
+
+    ADR-14: management reporting is computed from these rather than from
+    current status, because status alone loses the history. An appointment
+    rescheduled twice and then attended reads as `completed` today, and no
+    report built on that can tell you it was rescheduled at all -- which is
+    exactly the number a manager wants.
+
+    `OFFERED` is the one that is not a status change. Rev3 names it explicitly
+    in the funnel, and it is the denominator of the only metric that measures
+    the bot rather than the clinic: slots proposed against slots accepted.
+    """
+
+    OFFERED = "offered"
+    CONFIRMED = "confirmed"
+    RESCHEDULED = "rescheduled"
+    CANCELLED = "cancelled"
+    CHECKED_IN = "checked_in"
+    STARTED = "started"
+    COMPLETED = "completed"
+    NO_SHOW = "no_show"
+
+
+class CancelledBy(StrEnum):
+    """On whose side a cancellation came from (the client's doctor report).
+
+    Not the same as `actor`, which is who pressed the button: a receptionist
+    cancelling because the doctor is ill is actor `staff` and cancelled by
+    `doctor`. A patient cancelling through the agent is `patient` on both.
+    """
+
+    PATIENT = "patient"
+    DOCTOR = "doctor"
+    CLINIC = "clinic"
+
+
+class AppointmentEvent(Base):
+    """One thing that happened to one appointment. Append-only.
+
+    Written in the same transaction as the change it records (ADR-14), so a
+    booking that commits without its event is impossible rather than unlikely:
+    the two share a transaction and either both land or neither does.
+
+    Nothing updates or deletes a row here. The migration grants the runtime
+    role INSERT and SELECT and nothing else, which is the same reasoning as the
+    audit log -- a report whose underlying events can be edited is a report
+    that proves nothing.
+
+    `actor` records who caused it, and is deliberately coarse: `patient`,
+    `staff` or `system`. A patient cancelling and a receptionist cancelling are
+    different facts about the clinic, and the funnel is misleading if they are
+    the same row. It is not a user id -- M5 brings accounts, and until then
+    there is no id to record.
+    """
+
+    __tablename__ = "appointment_events"
+    __table_args__ = (
+        Index("ix_appointment_events_clinic_id_occurred_at", "clinic_id", "occurred_at"),
+        Index("ix_appointment_events_appointment_id", "appointment_id"),
+        {"schema": "app"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.clinics.id"))
+    appointment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.appointments.id"))
+    # Denormalised from the appointment so the funnel can group by doctor and
+    # by site without joining a table whose rows may since have changed: a
+    # doctor moved to another sede must not retroactively move their history.
+    doctor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.doctors.id"))
+    location_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.locations.id"))
+    kind: Mapped[AppointmentEventKind] = mapped_column(
+        string_enum(AppointmentEventKind, "kind_valid")
+    )
+    actor: Mapped[str] = mapped_column(String(16))
+    # Through which door: whatsapp, sms, email, staff_web, simulator or system. Null only
+    # for rows written before this column existed; every new event states one.
+    channel: Mapped[str | None] = mapped_column(String(16))
+    # The clinic's own reason code where there is one, so the funnel can break
+    # cancellations down without re-reading the appointment.
+    reason: Mapped[str | None] = mapped_column(String(200))
+    # Cancellations only: patient, doctor or clinic. Null on every other kind, and on a
+    # staff cancellation that did not say, which the doctor report shows as "not stated"
+    # rather than guessing a side.
+    cancelled_by: Mapped[CancelledBy | None] = mapped_column(
+        string_enum(CancelledBy, "cancelled_by_valid")
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class OfferRound(Base):

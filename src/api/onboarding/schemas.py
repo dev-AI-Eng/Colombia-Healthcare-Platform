@@ -159,6 +159,11 @@ class RowOut(BaseModel):
     )
     status: str
     values: dict[str, Any]
+    cells: dict[str, str] = Field(
+        default_factory=dict,
+        description="The row's text under the file's own headings, which is what a "
+        "correction names.",
+    )
     errors: list[str]
     reviews: list[str]
 

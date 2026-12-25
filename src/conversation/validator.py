@@ -70,6 +70,15 @@ REQUIRED: Final[dict[MessageKind, tuple[str, ...]]] = {
     MessageKind.FALLBACK: (),
 }
 
+#: The one sentence every appointment message carries about what to bring (the client's
+#: decision of December 2026, replacing a note per clinic). It mentions the medical order and
+#: the copay, which stage 2 refuses as claims no fact supports, so this exact sentence is
+#: exempt from that group, as a clinic's own note is. Any other wording is still refused.
+ATTENDANCE_SENTENCE: Final[str] = (
+    "Favor asistir con documento de identidad y órdenes médicas, como también verificar si "
+    "debe realizar copago para su cita."
+)
+
 # --------------------------------------------------------------- stage 2 lexicon
 #
 # Spanish for Colombia (rule 10). Patterns, not a word list, because "tome dos
@@ -235,12 +244,16 @@ _SPELLED_DATE = re.compile(
 #: The title branch accepts a Spanish particle ("Dra. Ana de la Cruz") because
 #: Colombian surnames carry them and the old pattern stopped at the particle,
 #: tokenising "Dra. Ana" and reporting the clinic's own doctor as a fabrication.
+#:
+#: The words of one name sit on one line (`_GAP`): the client's messages put each detail on
+#: its own, and "Sara Betancur" followed by a line starting "Sede" is not one name.
 _PARTICLE = r"(?:de|del|la|las|los|y)"
+_GAP = r"[^\S\n]+"
 _PROPER = re.compile(
-    r"\b(?:Dr\.?|Dra\.?|Doctor|Doctora)\s+[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ]+"
-    rf"(?:\s+(?:{_PARTICLE}\s+)*[A-ZÁÉÍÓÚÑ\wáéíóúñ][\wÁÉÍÓÚÑáéíóúñ]*)*"
+    rf"\b(?:Dr\.?|Dra\.?|Doctor|Doctora){_GAP}[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ]+"
+    rf"(?:{_GAP}(?:{_PARTICLE}{_GAP})*[A-ZÁÉÍÓÚÑ\wáéíóúñ][\wÁÉÍÓÚÑáéíóúñ]*)*"
     r"|\b[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ]{2,}"
-    rf"(?:\s+(?:{_PARTICLE}\s+)*[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ]{{2,}})+"
+    rf"(?:{_GAP}(?:{_PARTICLE}{_GAP})*[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ]{{2,}})+"
 )
 
 #: Words that look like facts but state none, so they never need to resolve.
@@ -366,6 +379,8 @@ def check_authored(authored: str) -> list[Finding]:
     contains a date, time, number or doctor name." Facts are appended by code
     after this check, so anything fact-shaped here came from the model.
     """
+    # On one line first, so a name a model broke across two lines is still one name.
+    authored = " ".join(authored.split())
     lowered = normalise(authored)
     spans = list(_fact_tokens(authored))
     for pattern in (_ANY_DIGIT, _MONTH, _RELATIVE_DAY, _SPELLED_NUMBER, _CONTACT):
@@ -398,7 +413,8 @@ def check_clinic_text(text: str) -> list[Finding]:
 def _without_clinic_wording(text: str, facts: VerifiedFacts) -> str:
     """The text with the clinic's own configured wording blanked out.
 
-    The address and the note are verified facts: what they say is the clinic's
+    The approved sentence about what to bring is the client's own wording. The address and
+    the note are verified facts: what they say is the clinic's
     statement, not a claim somebody invented. Removing them before the
     claims-no-fact-supports patterns run is what keeps "Traiga su orden médica"
     from being refused as an invented precondition, while the same sentence
@@ -407,6 +423,7 @@ def _without_clinic_wording(text: str, facts: VerifiedFacts) -> str:
     owned = {
         normalise(written)
         for written in (
+            ATTENDANCE_SENTENCE,
             facts.clinic_note,
             facts.location_address,
             (facts.location_address or "").rstrip(". "),

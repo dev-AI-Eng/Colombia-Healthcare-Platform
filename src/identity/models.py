@@ -31,6 +31,9 @@ class ConsentPurpose(StrEnum):
     WELLNESS_CHECKINS = "wellness_checkins"
     SENSITIVE_DATA = "sensitive_data"
     TELEMEDICINE = "telemedicine"
+    #: The patient allows the clinic to send their emergency contact a "please contact the
+    #: clinic" notice, with nothing about the patient or the appointment (M4).
+    EMERGENCY_CONTACT = "emergency_contact"
 
 
 class ConsentChannel(StrEnum):

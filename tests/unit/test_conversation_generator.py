@@ -301,7 +301,8 @@ def test_the_offer_numbers_every_slot() -> None:
     from src.conversation.facts import SlotFact
 
     facts = VerifiedFacts(
-        doctor_name="Dra. Sara Betancur",
+        patient_given_name="Ana",
+        specialty="Medicina General",
         offered_slots=tuple(SlotFact(APPOINTMENT + dt.timedelta(days=day), 30) for day in range(3)),
     )
     block = facts_block(facts, MessageKind.SLOT_OFFER)

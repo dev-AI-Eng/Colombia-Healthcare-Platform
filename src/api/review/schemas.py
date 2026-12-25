@@ -52,6 +52,9 @@ class Summary(BaseModel):
     real_patient_data_allowed: bool
     row_counts: dict[str, int]
     appointments_by_status: dict[str, int]
+    #: Clinic settings a patient message needs and the clinic has not set. Without the public
+    #: phone every first message and reminder is refused by the gate, so the dashboard says so.
+    missing_setup: list[str] = []
 
 
 class ClinicOut(_Out):

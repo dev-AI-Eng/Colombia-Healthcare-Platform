@@ -44,7 +44,7 @@ from src.api.onboarding.schemas import (
     ValidationOut,
 )
 from src.onboarding import guidance, repository, service
-from src.onboarding.canonical import FIELDS_BY_ENTITY, Entity, field_for
+from src.onboarding.canonical import ENTITY_ES, FIELDS_BY_ENTITY, Entity, field_for, field_label
 from src.onboarding.matcher import SHARED_FIELDS
 from src.onboarding.models import ImportProfile
 from src.onboarding.reader import ReadResult, UnreadableFile, read_isolated
@@ -76,13 +76,15 @@ async def _load(
     if record is None:
         # Not 403 for another clinic's session: "exists, but not yours" would
         # leak one clinic's activity to another.
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such import session.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Esa importación no existe.")
     parsed = _PARSED.get(session_id)
     if parsed is None:
         raise HTTPException(
             status.HTTP_410_GONE,
-            "The uploaded file is no longer held in memory, which happens after a "
-            "restart. Upload it again to continue.",
+            (
+                "El archivo ya no está en memoria, lo que pasa después de un reinicio. Súbalo "
+                "otra vez para continuar."
+            ),
         )
     return record, parsed
 
@@ -202,8 +204,10 @@ async def upload(
                         # Stated in whichever unit reads sensibly: integer MB
                         # rendered a sub-megabyte limit as "0 MB", which tells
                         # a receptionist nothing about the file they chose.
-                        f"File is larger than the {_readable_size(MAX_UPLOAD_BYTES)} "
-                        f"limit for an upload.",
+                        (
+                            f"El archivo supera el límite de {_readable_size(MAX_UPLOAD_BYTES)} "
+                            "por carga."
+                        ),
                     )
                 digest.update(chunk)
                 handle.write(chunk)
@@ -429,22 +433,26 @@ async def answer_structure(
     """
     record, _ = await _load(db, session_id, scope.clinic_id)
     if record.status == "committed":
-        raise HTTPException(status.HTTP_409_CONFLICT, "This import was already committed.")
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esta importación ya se completó.")
 
     source = _SOURCE.get(session_id)
     if source is None or not source.exists():
         raise HTTPException(
             status.HTTP_410_GONE,
-            "The uploaded file is no longer on disk, which happens after a restart. "
-            "Upload it again to continue.",
+            (
+                "El archivo ya no está en el disco, lo que pasa después de un reinicio. Súbalo "
+                "otra vez para continuar."
+            ),
         )
 
     known = {q.id for sheet in _PARSED[session_id].sheets for q in sheet.questions}
     if body.id not in known:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"{body.id!r} is not a question about this file. Open the file to see "
-            f"which questions it raises.",
+            (
+                f"«{body.id}» no es una pregunta de este archivo. Abra el archivo para ver cuáles "
+                "tiene."
+            ),
         )
 
     answers = _structure_answers(record)
@@ -504,7 +512,7 @@ async def set_mapping(
     reports = _reports(record)
     report = next((r for r in reports if r.sheet == body.sheet), None)
     if report is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No sheet named {body.sheet!r}.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, (f"No hay una hoja llamada «{body.sheet}»."))
     index = reports.index(report)
 
     known = {c.column for c in report.columns}
@@ -512,7 +520,7 @@ async def set_mapping(
     if unknown:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"These columns are not in the sheet: {sorted(unknown)}.",
+            f"Estas columnas no están en la hoja: {', '.join(sorted(unknown))}.",
         )
 
     # A target must be a field we define, on the sheet's own entity or named
@@ -530,8 +538,10 @@ async def set_mapping(
     if invented:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"These are not fields of a {sheet_entity.value} sheet: {invented}. "
-            f"Choose one of {sorted(f.name for f in FIELDS_BY_ENTITY[sheet_entity])}.",
+            (
+                f"Estos no son campos de {ENTITY_ES[sheet_entity]}: {', '.join(invented)}. Elija "
+                f"uno de {sorted(f.name for f in FIELDS_BY_ENTITY[sheet_entity])}."
+            ),
         )
 
     # The name fields are exempt: RIPS exports a name in four columns, and
@@ -543,7 +553,11 @@ async def set_mapping(
     if duplicated:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"More than one column maps to {sorted(duplicated)}; one would overwrite the other.",
+            (
+                "Hay más de una columna asignada a "
+                f"{', '.join(field_label(t) for t in sorted(duplicated))}; una reemplazaría a "
+                "la otra."
+            ),
         )
 
     stored = dict(record.report or {})
@@ -557,7 +571,8 @@ async def set_mapping(
     excluded = dict(stored.get("excluded", {}))
     if body.excluded_rows:
         excluded[body.sheet] = sorted(set(excluded.get(body.sheet, [])) | set(body.excluded_rows))
-    decisions[body.sheet] = dict(body.decisions)
+    # Merged as well: answering the second date column must not undo the first.
+    decisions[body.sheet] = {**decisions.get(body.sheet, {}), **body.decisions}
 
     if body.entity == SKIP_SHEET:
         # A workbook often carries a stale sheet nobody wants imported. Clearing
@@ -572,8 +587,10 @@ async def set_mapping(
     if body.entity and body.entity not in {e.value for e in Entity}:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"{body.entity!r} is not a kind of sheet. Choose one of "
-            f"{[*sorted(e.value for e in Entity), SKIP_SHEET]}.",
+            (
+                f"«{body.entity}» no es un tipo de hoja. Elija uno de "
+                f"{[*sorted(e.value for e in Entity), SKIP_SHEET]}."
+            ),
         )
 
     if body.entity and body.entity != report.entity.value:
@@ -618,25 +635,27 @@ async def correct_row(
     """
     record, parsed = await _load(db, session_id, scope.clinic_id)
     if record.status == "committed":
-        raise HTTPException(status.HTTP_409_CONFLICT, "This import was already committed.")
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esta importación ya se completó.")
 
     sheet = next((s for s in parsed.sheets if s.name == body.sheet), None)
     if sheet is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No sheet named {body.sheet!r}.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, (f"No hay una hoja llamada «{body.sheet}»."))
 
     unknown = set(body.cells) - set(sheet.headers)
     if unknown:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"These columns are not in the sheet: {sorted(unknown)}.",
+            f"Estas columnas no están en la hoja: {', '.join(sorted(unknown))}.",
         )
 
     last_row = sheet.header_row + len(sheet.rows)
     if not sheet.header_row < body.row_number <= last_row:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"Row {body.row_number} is not a data row; this sheet holds rows "
-            f"{sheet.header_row + 1} to {last_row}.",
+            (
+                f"La fila {body.row_number} no es una fila de datos; esta hoja tiene las filas "
+                f"{sheet.header_row + 1} a {last_row}."
+            ),
         )
 
     stored = dict(record.report or {})
@@ -733,23 +752,25 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
             allowed = service.tolerable_invalid_rows(summary.total_rows)
             if summary.invalid_rows > allowed:
                 blocking.append(
-                    f"{summary.sheet}: {summary.invalid_rows} of {summary.total_rows} row(s) "
-                    f"could not be converted, which is more than the {allowed} this file's "
-                    f"size allows. The export itself looks wrong. Each row is listed below "
-                    f"with the reason, so the source file can be corrected."
+                    f"{summary.sheet}: {summary.invalid_rows} de {summary.total_rows} filas no se "
+                    f"pudieron convertir, más de las {allowed} que se admiten para este tamaño. El "
+                    f"archivo exportado parece estar mal. Cada fila aparece con su motivo, para "
+                    f"corregir el archivo de origen."
                 )
             else:
                 tolerated.append(
-                    f"{summary.sheet}: {summary.invalid_rows} of {summary.total_rows} row(s) "
-                    f"could not be converted and will not be imported. Each one is listed "
-                    f"with its reason."
+                    f"{summary.sheet}: {summary.invalid_rows} de {summary.total_rows} filas no se "
+                    f"pudieron convertir y no se importarán. Cada una aparece con su motivo."
                 )
         if summary.missing_required:
             blocking.append(
-                f"{summary.sheet}: no column was mapped to {list(summary.missing_required)}."
+                f"{summary.sheet}: falta asignar una columna a "
+                f"{', '.join(field_label(name) for name in summary.missing_required)}."
             )
         if summary.questions:
-            blocking.append(f"{summary.sheet}: {len(summary.questions)} question(s) unanswered.")
+            blocking.append(
+                f"{summary.sheet}: hay {len(summary.questions)} pregunta(s) sin responder."
+            )
 
     # ---- duplicates, and references that point at nothing (scope: validation)
     # Both are properties of the file as a whole, so they run once every sheet
@@ -760,9 +781,9 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
         dangling = service.find_dangling_references(rows, report.entity, known=known)
 
         for row_number, reason in sorted(duplicates.items()):
-            blocking.append(f"{report.sheet} row {row_number}: {reason}.")
+            blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
         for row_number, reason in sorted(dangling.items()):
-            blocking.append(f"{report.sheet} row {row_number}: {reason}.")
+            blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
 
     # A question about the file's shape decides which rows and headings exist at
     # all, so leaving one unanswered would commit a reading nobody confirmed.
@@ -775,11 +796,13 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
     ]
     for question_id in unanswered:
         blocking.append(
-            f"{question_id}: approve or decline how this file is read before importing it."
+            f"{question_id}: apruebe o rechace cómo se lee este archivo antes de importarlo."
         )
 
     if not summaries:
-        blocking.append("No sheet has a confirmed mapping, so there is nothing to import.")
+        blocking.append(
+            "Ninguna hoja tiene sus columnas confirmadas, así que no hay nada que importar."
+        )
 
     record.status = "validated" if not blocking else "needs_review"
     record.valid_rows = totals["valid"]
@@ -821,14 +844,15 @@ async def get_rows(
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> list[RowOut]:
     record, _ = await _load(db, session_id, scope.clinic_id)
+    corrected = dict((record.report or {}).get("corrections", {}))
     if sheet is not None and sheet not in {r.sheet for r in _reports(record)}:
         # A sheet that does not exist is not a sheet with no rows.
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No sheet named {sheet!r}.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No hay una hoja llamada «{sheet}».")
     if not await repository.staged_rows(
         db, clinic_id=scope.clinic_id, session_id=session_id, limit=1
     ):
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "Validate the import before reading its rows."
+            status.HTTP_409_CONFLICT, "Revise las filas de la importación antes de verlas."
         )
     rows = await repository.staged_rows(
         db,
@@ -842,7 +866,11 @@ async def get_rows(
         RowOut(
             row_number=r.row_number,
             status=r.status,
-            values={k: str(v) for k, v in (r.normalized or {}).items()},
+            values={k: str(v) for k, v in (r.normalized or {}).items() if v is not None},
+            # What the reviewer can correct: every cell under the file's own heading,
+            # with any answer already given. `values` holds only what converted, so the
+            # cell that needs correcting is exactly the one it leaves out.
+            cells={**(r.raw or {}), **corrected.get(r.sheet or "", {}).get(str(r.row_number), {})},
             errors=list((r.errors or {}).get("errors", [])),
             reviews=list((r.errors or {}).get("reviews", [])),
         )
@@ -878,7 +906,8 @@ async def transform_log(
         db, clinic_id=scope.clinic_id, session_id=session_id, limit=1
     ):
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "Validate the import before reading its transform log."
+            status.HTTP_409_CONFLICT,
+            ("Revise las filas de la importación antes de ver su registro."),
         )
     out: list[CellOut] = []
     for e in entries:
@@ -932,14 +961,16 @@ async def commit(
     stored = record.report or {}
 
     if record.status == "committed":
-        raise HTTPException(status.HTTP_409_CONFLICT, "This import was already committed.")
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esta importación ya se completó.")
     # What blocked validation is reported before "validate it first", so the
     # reviewer is told what is actually wrong rather than to repeat a step they
     # have already done.
     if blocking := list(stored.get("blocking", [])):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Refusing to commit. " + " ".join(blocking))
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "No se puede importar todavía. " + " ".join(blocking)
+        )
     if record.status != "validated":
-        raise HTTPException(status.HTTP_409_CONFLICT, "Validate the import before committing it.")
+        raise HTTPException(status.HTTP_409_CONFLICT, ("Revise todas las filas antes de importar."))
 
     committed: dict[str, int] = {}
     created: dict[str, int] = {}
@@ -1026,20 +1057,24 @@ async def commit(
 
     total_created = sum(created.values())
     total_updated = sum(updated.values())
-    saved = " The mapping was saved for the next file of this shape." if save_profile else ""
+    saved = (
+        " Las columnas quedaron guardadas para el próximo archivo con esta forma."
+        if save_profile
+        else ""
+    )
     if total_created or total_updated:
         # Overwrites are named, because the clinic cannot see them any other way.
-        written = f"Imported {total_created} new record(s)"
+        written = f"Se crearon {total_created} registro(s)"
         if total_updated:
             written += (
-                f" and replaced {total_updated} existing one(s). Anything edited by "
-                "hand in those records since the last import has been overwritten"
+                f" y se reemplazaron {total_updated} que ya existían. Lo que se había "
+                "cambiado a mano en ellos desde la última importación se perdió"
             )
-        message = f"{written}. Rows awaiting review were not written.{saved}"
+        message = f"{written}. Las filas por revisar no se guardaron.{saved}"
     else:
         # "Imported." for a commit that wrote nothing tells a receptionist the
         # opposite of what happened.
-        message = f"Nothing was written: every row is awaiting review or was excluded.{saved}"
+        message = f"No se guardó nada: todas las filas están por revisar o se excluyeron.{saved}"
 
     return CommitOut(
         session_id=record.id,
@@ -1086,6 +1121,7 @@ async def canonical_fields() -> dict[str, list[dict[str, object]]]:
         entity.value: [
             {
                 "name": f.name,
+                "label": field_label(f.name),
                 "requirement": f.requirement.value,
                 "description": f.description,
                 "examples": list(f.examples),

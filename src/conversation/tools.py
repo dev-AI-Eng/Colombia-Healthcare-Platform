@@ -39,7 +39,8 @@ from src.identity import repository as identity
 from src.identity.models import ConsentPurpose
 from src.scheduling import booking, offers
 from src.scheduling.availability import MAX_HORIZON_DAYS
-from src.scheduling.models import AppointmentStatus
+from src.scheduling.events import ACTOR_PATIENT, record_event, record_offer
+from src.scheduling.models import AppointmentEventKind, AppointmentStatus
 
 
 class ToolError(Exception):
@@ -80,14 +81,14 @@ OFFER_MONTHS_AHEAD_MAX: Final = 3
 def offer_window(
     today: dt.date, months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT
 ) -> tuple[dt.date, dt.date]:
-    """The dates a reschedule searches: the rest of this month and `months_ahead`
-    whole months after it (one by default, as the client asked). Clinic-local
+    """The dates a reschedule searches: from tomorrow (the client's rule) to the end of this
+    month and `months_ahead` whole months after it (one by default, as the client asked). Clinic-local
     dates, so "this month" is the month in Bogotá. Never longer than the
     availability engine accepts."""
     month_index = today.year * 12 + (today.month - 1) + months_ahead + 1
     first_after = dt.date(month_index // 12, month_index % 12 + 1, 1)
     last = first_after - dt.timedelta(days=1)
-    return today, min(last, today + dt.timedelta(days=MAX_HORIZON_DAYS - 1))
+    return today + dt.timedelta(days=1), min(last, today + dt.timedelta(days=MAX_HORIZON_DAYS - 1))
 
 
 async def confirm_appointment(
@@ -96,6 +97,7 @@ async def confirm_appointment(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Record that the patient says they will attend.
 
@@ -140,6 +142,17 @@ async def confirm_appointment(
     if found.status is AppointmentStatus.SCHEDULED:
         found.status = AppointmentStatus.CONFIRMED
         await session.flush()
+        # ADR-14, in this transaction. `patient` because this path is only
+        # ever reached by a patient replying -- a receptionist confirming on
+        # their behalf goes through the staff route, and the funnel has to
+        # tell those apart.
+        await record_event(
+            session,
+            appointment=found,
+            kind=AppointmentEventKind.CONFIRMED,
+            actor=ACTOR_PATIENT,
+            channel=channel,
+        )
         # Rule 8: every patient-data write is audited. `confirm_hold` records
         # its own update; this second transition is ours, so it records its
         # own rather than relying on the one above having covered it.
@@ -171,6 +184,7 @@ async def cancel_appointment(
     *,
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
+    channel: str,
     reason_code: str | None = None,
 ) -> ToolResult:
     """Cancel, freeing the doctor's time immediately.
@@ -181,7 +195,16 @@ async def cancel_appointment(
     text as data.
     """
     cancelled = await booking.cancel(
-        session, clinic_id=clinic_id, appointment_id=appointment_id, reason=reason_code
+        session,
+        clinic_id=clinic_id,
+        appointment_id=appointment_id,
+        reason=reason_code,
+        # The patient asked. A receptionist cancelling on their behalf goes
+        # through the staff route, and the funnel has to tell them apart --
+        # "patients cancel 30% of appointments" and "staff cancel 30%" are
+        # different problems with different answers.
+        actor=ACTOR_PATIENT,
+        channel=channel,
     )
     if not cancelled:
         # Already cancelled, or never active. Not an error: the patient's
@@ -195,15 +218,18 @@ async def find_slots(
     *,
     clinic_id: uuid.UUID,
     doctor_id: uuid.UUID,
+    location_id: uuid.UUID,
     appointment_type_id: uuid.UUID,
     now: dt.datetime,
+    duration_minutes: int | None = None,
     months_ahead: int = OFFER_MONTHS_AHEAD_DEFAULT,
     exclude_dates: tuple[dt.date, ...] = (),
     only_dates: tuple[dt.date, ...] = (),
     earliest: dt.time | None = None,
     latest: dt.time | None = None,
 ) -> ToolResult:
-    """Compute offerable times, one per date and spread through the day (the
+    """Compute offerable times with any doctor of the same specialty as `doctor_id` at that
+    site (the client's rule), one per date and spread through the day (the
     client's condition on the offer: not every date at the same early hour),
     never on `exclude_dates` and, when `only_dates` is given, only on those.
     Nothing is reserved.
@@ -213,10 +239,14 @@ async def find_slots(
     a holiday is declared (CLAUDE.md §11).
     """
     begins, ends = offer_window(now.astimezone(BOGOTA).date(), months_ahead)
+    if begins > ends:
+        # The last day of the month, at a clinic that offers this month only.
+        return ToolResult(ok=False, facts=FactsBuilder(), detail="no_slots")
     search = offers.SlotSearch(
         clinic_id=clinic_id,
         doctor_id=doctor_id,
         appointment_type_id=appointment_type_id,
+        location_id=location_id,
         start_date=begins,
         end_date=ends,
         earliest=earliest,
@@ -225,12 +255,18 @@ async def find_slots(
         only_dates=frozenset(only_dates),
         one_per_day=True,
         spread_times=True,
+        duration_minutes=duration_minutes,
     )
-    found = await offers.find_slots(session, search, now=now, limit=MAX_OFFERED_SLOTS)
+    found = await offers.find_slots_for_specialty(session, search, now=now, limit=MAX_OFFERED_SLOTS)
 
     facts = FactsBuilder()
-    for slot in found:
-        facts.offer(slot.start, _minutes(slot.start, slot.end))
+    for slot, doctor in found:
+        facts.offer(
+            slot.start,
+            _minutes(slot.start, slot.end),
+            doctor_name=doctor.full_name,
+            doctor_id=doctor.id,
+        )
     # No slots is an answer, not a failure: it is M2's escalation path, and the
     # graph routes it to a person rather than to a model.
     return ToolResult(ok=bool(found), facts=facts, detail="" if found else "no_slots")
@@ -288,6 +324,7 @@ async def move_to_offered_slot(
     clinic_id: uuid.UUID,
     hold_id: uuid.UUID,
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Move the appointment into the offered slot the patient picked.
 
@@ -296,7 +333,9 @@ async def move_to_offered_slot(
     An expired or released offer is `ok=False`, and the conversation offers
     again rather than reporting a fault.
     """
-    result = await booking.move_into_hold(session, clinic_id=clinic_id, hold_id=hold_id, now=now)
+    result = await booking.move_into_hold(
+        session, clinic_id=clinic_id, hold_id=hold_id, now=now, channel=channel
+    )
     facts = FactsBuilder()
     if result.appointment is None:
         return ToolResult(ok=False, facts=facts, detail="expired_or_taken")
@@ -316,9 +355,32 @@ async def record_offer_round(
     patient_id: uuid.UUID,
     offered_dates: tuple[dt.date, ...],
     now: dt.datetime,
+    channel: str,
 ) -> ToolResult:
     """Remember the dates this round offered, so the next round offers others
-    and the conversation can count its rounds."""
+    and the conversation can count its rounds, and record the offer for the funnel."""
+    from sqlalchemy import select
+
+    from src.scheduling.models import Appointment
+
+    original = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.clinic_id == clinic_id, Appointment.id == appointment_id
+            )
+        )
+    ).scalar_one_or_none()
+    if original is None:
+        raise ToolError(f"appointment {appointment_id} not found in clinic {clinic_id}")
+    await record_offer(
+        session,
+        clinic_id=clinic_id,
+        doctor_id=original.doctor_id,
+        location_id=original.location_id,
+        appointment_id=appointment_id,
+        count=len(offered_dates),
+        channel=channel,
+    )
     await offers.record_round(
         session,
         clinic_id=clinic_id,

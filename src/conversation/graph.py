@@ -16,7 +16,7 @@
      ├ cancel ─────► [act: cancel_appointment] ──┤
      ├ reschedule ─► [act: find_slots ──► hold_slot per date ──► record_offer_round]
      │   (5 dates, one per day; a second round never repeats the first;
-     │    after two rounds turned down: templated NO_MORE_OFFERS + escalate ──► END)
+     │    a second round turned down: templated NO_MORE_OFFERS + escalate ──► END)
      └ unclear ────────────────────────────────► │
                                                  ▼
                                             [compose]
@@ -57,14 +57,30 @@ from typing import Any, Final, Protocol
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
+from src.conversation import appointment_facts, tools
 from src.conversation import templates as T
-from src.conversation import tools
-from src.conversation.classify import chosen_slot, classify_intent, declines_offer
+from src.conversation.appointment_facts import (  # noqa: F401  (re-exported: tests import them here)
+    CLINIC_PHONE_SETTING,
+    CONFIRMATION_NOTE_SETTING,
+    DEFAULT_ARRIVE_MINUTES,
+    DEFAULT_CONFIRMATION_NOTE,
+    MAX_CONFIRMATION_NOTE_CHARS,
+)
+from src.conversation.classify import (
+    OfferOption,
+    answers_menu,
+    cancel_answer,
+    chosen_slot,
+    classify_intent,
+    declines_offer,
+    menu_option,
+    offer_option,
+)
 from src.conversation.facts import FactsBuilder, VerifiedFacts
 from src.conversation.state import (
     ConversationState,
@@ -79,7 +95,6 @@ from src.conversation.validator import (
     Reason,
     Verdict,
     check_authored,
-    check_clinic_text,
     validate,
 )
 from src.core.config import Settings
@@ -87,13 +102,16 @@ from src.core.logging import get_logger
 from src.core.timezones import BOGOTA
 from src.identity.models import Consent, ConsentPurpose, PhoneBinding
 from src.registry import repository as registry
-from src.registry.models import Clinic, Doctor, Location
 from src.scheduling import booking, offers
+from src.scheduling.events import CHANNEL_SIMULATOR
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
     AppointmentStatus,
+    Escalation,
     EscalationReason,
+    EscalationStatus,
+    Menu,
     OfferRound,
 )
 
@@ -123,9 +141,13 @@ MAX_RETRIES: Final = 2
 #: Total compositions allowed per turn, derived rather than written twice.
 MAX_ATTEMPTS: Final = MAX_RETRIES + 1
 
-#: The client's reschedule rule: five dates, then five different ones, then a
-#: closing message. A third request in the same reschedule gets the message.
+#: The client's reschedule rule: five dates, then five different ones. Turning the second
+#: group down gets the closing message (`Stop.NO_MORE_OFFERS`), not a third group.
 MAX_OFFER_ROUNDS: Final = 2
+
+#: How many answers in a row may be none of the options before staff also get a case.
+#: The patient keeps getting the warning and the message after that, as the client asked.
+MAX_MENU_MISSES: Final = 3
 
 #: How long one reschedule lasts for counting rounds. A day, so a patient who
 #: comes back next week to move the appointment starts from the first round
@@ -150,6 +172,9 @@ class Dependencies:
     generate: Callable[[ConversationState], Draft]
     #: Stage 4. Returns a verdict and can only withhold approval.
     judge: Callable[[str], Verdict]
+    #: The door this conversation came through, recorded on every event it causes. The
+    #: review screen's simulator is the default; the webhook route sets `whatsapp`.
+    channel: str = CHANNEL_SIMULATOR
 
 
 # ------------------------------------------------------------------- identify
@@ -306,7 +331,7 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
         return {"stop": Stop.OPTED_OUT}
 
     facts, clinic_config = await _clinic_facts(state, deps)
-    appointment = await _active_appointment(state, deps, patient_id)
+    appointment = await active_appointment(state, deps, patient_id)
     if appointment is not None:
         facts.set(
             **await _doctor_facts(
@@ -319,20 +344,79 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
 
     offers = await _offers(state, deps, appointment) if appointment else []
     rounds = await _rounds(state, deps, appointment) if appointment else []
-    if appointment is not None and (offers or rounds) and declines_offer(state["inbound_text"]):
-        # An answer to an open offer that turns every date down: the next
-        # round, never a cancellation of the appointment it would replace.
-        # Checked before a number is read, so "el 3 no me sirve" is a refusal
-        # rather than a pick of the third date.
-        intent = Intent.RESCHEDULE
+
+    # A question about cancelling is open: this reply answers it, and nothing else. "1" and "2"
+    # are yes and no here, ahead of the dates of an open offer and the options of a reminder,
+    # because the last thing the patient read was the question.
+    pending_cancel = (
+        appointment is not None
+        and appointment.cancel_asked_at is not None
+        and state["now"] - appointment.cancel_asked_at <= CANCEL_QUESTION_WINDOW
+    )
+    confirmed_cancel = False
+    if appointment is not None and appointment.cancel_asked_at is not None and not pending_cancel:
+        # A late answer. The question is still the last thing the patient read, so its "1" must
+        # not confirm the appointment they asked to cancel; it is asked again instead, with the
+        # date in it. Anything that is not an answer to it is a new conversation.
+        if cancel_answer(state["inbound_text"]) is not None:
+            return await _ask_to_cancel(state, deps, appointment, facts)
+        appointment.cancel_asked_at = None
+    if pending_cancel and appointment is not None:
+        answer = cancel_answer(state["inbound_text"])
+        if answer is None:
+            # Neither yes nor no: nothing is cancelled, and the question is asked again.
+            appointment.cancel_asked_at = state["now"]
+            return await _not_an_option(state, deps, appointment, facts, Stop.INVALID_CANCEL)
+        appointment.cancel_asked_at = None
+        await deps.session.flush()
+        if answer is False:
+            appointment.menu_misses = None
+            facts.set(**_appointment_time(appointment))
+            return {
+                "stop": Stop.CANCEL_KEPT,
+                "appointment_id": appointment.id,
+                "verified_facts": facts.build(),
+            }
+        confirmed_cancel = True
+        intent = Intent.CANCEL
+    #: Which message a bare number answers. A list of dates counts only while it is the last
+    #: one sent: a reminder that went out after it is what the patient is looking at.
+    menu = appointment.last_menu if appointment else None
+    list_open = bool(offers or rounds) and menu in {None, Menu.OFFER} and not pending_cancel
+    awaiting = appointment is not None and appointment.menu_misses is not None
+    last_group = len(rounds) >= MAX_OFFER_ROUNDS
+    #: True when the reply was none of the list's options, so the list is sent again.
+    repeated = False
+    #: How many dates the open offer showed, which is what numbers its options.
+    shown = len(offers) or (len(rounds[-1].offered_dates) if rounds else 0)
+    if list_open:
+        option = offer_option(state["inbound_text"], shown, last=last_group)
+        if option is OfferOption.OTHER_DATES or declines_offer(state["inbound_text"]):
+            # An answer to an open offer that turns every date down, by words or
+            # by the "other dates" number: the next round, never a cancellation
+            # of the appointment it would replace. Checked before a number is
+            # read as a date, so "el 3 no me sirve" is a refusal rather than a
+            # pick of the third date.
+            intent = Intent.RESCHEDULE
+        elif option is OfferOption.CANCEL:
+            # The "cancel" number: the real appointment, which the cancel branch
+            # below asks about before anything is given back.
+            intent = Intent.CANCEL
+    elif appointment is not None and menu is not None and not pending_cancel:
+        # The last message sent carried numbered options: they are the reading of a bare
+        # number, and while it is unanswered nothing else is an answer.
+        if (answered := menu_option(state["inbound_text"], menu)) is not None:
+            intent = answered
+        elif (
+            awaiting
+            and menu in _INVALID_ANSWER
+            and not answers_menu(state["inbound_text"], menu, intent)
+        ):
+            return await _not_an_option(state, deps, appointment, facts, _INVALID_ANSWER[menu])
     live = [o for o in offers if o.expires_at is not None and o.expires_at > state["now"]]
     #: The dates of an offer the patient picked from too late, to offer again.
     again: tuple[dt.date, ...] = ()
-    if (
-        appointment is not None
-        and (offers or rounds)
-        and intent in {Intent.CONFIRM, Intent.UNCLEAR}
-    ):
+    if appointment is not None and list_open and intent in {Intent.CONFIRM, Intent.UNCLEAR}:
         # An earlier turn offered numbered times. A reply naming one of them
         # is a choice; "1" is a choice here, not "confirm", because the
         # patient is answering the offer.
@@ -343,14 +427,22 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 clinic_id=state["clinic_id"],
                 hold_id=live[index - 1].id,
                 now=state["now"],
+                channel=deps.channel,
             )
             if moved.ok:
+                # The doctor of the date picked, who need not be the one being left.
+                facts.set(
+                    **await _doctor_facts(
+                        deps,
+                        clinic_id=state["clinic_id"],
+                        doctor_id=live[index - 1].doctor_id,
+                    )
+                )
                 return {
                     "intent": Intent.CHOOSE,
                     "appointment_id": live[index - 1].id,
                     "verified_facts": _merge(facts, moved.facts),
                 }
-        shown = len(offers) or (len(rounds[-1].offered_dates) if rounds else 0)
         if chosen_slot(state["inbound_text"], shown) is not None:
             # A pick of a time no longer held: expired, swept, or taken
             # between the read and the lock. ADR-17: offer again rather than
@@ -359,13 +451,26 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
             # neither uses up a round nor rules out the date it named.
             intent = Intent.RESCHEDULE
             again = tuple(rounds[-1].offered_dates) if rounds else ()
+        elif awaiting:
+            # None of the list's options: the warning, and the same list again.
+            intent = Intent.RESCHEDULE
+            repeated = True
 
-    if appointment is not None and offers and intent in {Intent.CONFIRM, Intent.CANCEL}:
+    if (
+        appointment is not None
+        and offers
+        and (intent is Intent.CONFIRM or (intent is Intent.CANCEL and confirmed_cancel))
+    ):
         # The patient answered about the appointment itself, so the times
         # held as alternatives go back now rather than at expiry.
         await booking.release_offers(
             deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
         )
+
+    if appointment is not None and intent is not Intent.UNCLEAR and not repeated:
+        # Answered: what follows is no longer read against the menu. Asking to cancel or
+        # listing dates opens the next one below.
+        appointment.menu_misses = None
 
     if intent in {Intent.CONFIRM, Intent.CANCEL}:
         if appointment is None:
@@ -378,17 +483,27 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 clinic_id=state["clinic_id"],
                 appointment_id=appointment.id,
                 now=state["now"],
+                channel=deps.channel,
             )
             if not result.ok:
                 return {"stop": Stop.NO_APPOINTMENT, "verified_facts": facts.build()}
         else:
+            if not confirmed_cancel:
+                # Ask first (9 December): one number or one tap cancels, and the agent cannot
+                # book a new appointment afterwards. The trace is what lets the next reply be
+                # read as the answer; nothing is released or cancelled until it is "yes".
+                return await _ask_to_cancel(state, deps, appointment, facts)
             result = await tools.cancel_appointment(
                 deps.session,
                 clinic_id=state["clinic_id"],
                 appointment_id=appointment.id,
-                reason_code="patient_request",
+                channel=deps.channel,
             )
+        # The intent acted on, not the one classified: the "cancel" number of an
+        # open offer classifies as unclear and is turned into a cancellation
+        # above, and the reply is composed from what was done.
         return {
+            "intent": intent,
             "appointment_id": appointment.id,
             "verified_facts": _merge(facts, result.facts),
         }
@@ -400,15 +515,19 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
         acted: ConversationState = {"intent": Intent.RESCHEDULE}
         if appointment is None:
             return {**acted, "stop": Stop.NO_APPOINTMENT, "verified_facts": facts.build()}
-        if not again and len(rounds) >= MAX_OFFER_ROUNDS:
-            # Both rounds turned down: the closing message, and a case for
-            # staff so a patient the channel could not serve is not lost.
+        if repeated:
+            again = tuple(rounds[-1].offered_dates) if rounds else ()
+        if last_group and not again:
+            # There is no third group. The appointment stays as it is, and staff take it from
+            # here; a late pick of a date, or a reply that is none of the options, does not
+            # come this way: the list is sent again for both.
+            appointment.menu_misses = None
             await booking.release_offers(
                 deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
             )
             return {
                 **acted,
-                "stop": Stop.OFFER_ROUNDS_EXHAUSTED,
+                "stop": Stop.NO_MORE_OFFERS,
                 "appointment_id": appointment.id,
                 "verified_facts": facts.build(),
             }
@@ -417,32 +536,39 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
         refused = set() if starts is None else {starts.astimezone(BOGOTA).date()}
         if not again:
             refused |= {day for r in rounds for day in r.offered_dates}
+        # A fresh offer replaces any earlier one. Given back before the search, so a list
+        # sent again finds the same times free instead of blocked by its own holds.
+        await booking.release_offers(
+            deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
+        )
         result = await tools.find_slots(
             deps.session,
             clinic_id=state["clinic_id"],
             doctor_id=appointment.doctor_id,
+            location_id=appointment.location_id,
             appointment_type_id=appointment.appointment_type_id,
+            # Staff may have given this one its own length.
+            duration_minutes=tools._minutes(appointment.during.lower, appointment.during.upper),
             now=state["now"],
             months_ahead=_offer_months_ahead(clinic_config),
             exclude_dates=tuple(sorted(refused)),
             only_dates=again,
         )
         if not result.ok:
+            appointment.menu_misses = None  # staff take it from here
             return {**acted, "stop": Stop.NO_SLOTS, "verified_facts": facts.build()}
         # Each offered time is held (ADR-17), linked to the appointment it
         # would replace, so the patient's later "2" names a time nobody else
-        # can take meanwhile. A fresh offer replaces any earlier one.
-        await booking.release_offers(
-            deps.session, clinic_id=state["clinic_id"], appointment_id=appointment.id
-        )
+        # can take meanwhile.
         held = FactsBuilder()
         for slot in result.facts.build().offered_slots:
             end = slot.starts_at + dt.timedelta(minutes=slot.duration_minutes)
+            doctor_id = slot.doctor_id or appointment.doctor_id
             taken = await tools.hold_slot(
                 deps.session,
                 clinic_id=state["clinic_id"],
                 patient_id=patient_id,
-                doctor_id=appointment.doctor_id,
+                doctor_id=doctor_id,
                 location_id=appointment.location_id,
                 appointment_type_id=appointment.appointment_type_id,
                 start=slot.starts_at,
@@ -455,9 +581,15 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 replaces_appointment_id=appointment.id,
             )
             if taken.ok:
-                held.offer(slot.starts_at, slot.duration_minutes)
+                held.offer(
+                    slot.starts_at,
+                    slot.duration_minutes,
+                    doctor_name=slot.doctor_name,
+                    doctor_id=doctor_id,
+                )
         offered = held.build().offered_slots
         if not offered:
+            appointment.menu_misses = None
             return {**acted, "stop": Stop.NO_SLOTS, "verified_facts": facts.build()}
         if not again:
             await tools.record_offer_round(
@@ -467,7 +599,18 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
                 patient_id=patient_id,
                 offered_dates=tuple(slot.starts_at.astimezone(BOGOTA).date() for slot in offered),
                 now=state["now"],
+                channel=deps.channel,
             )
+        misses = (appointment.menu_misses or 0) if repeated else None
+        _open_menu(appointment, Menu.OFFER, state["now"])
+        if misses is not None:
+            appointment.menu_misses = misses
+            acted["escalation_id"] = await _count_miss(state, deps, appointment)
+        # The last group numbers its two extra options the other way round.
+        facts.set(
+            last_offer=(len(rounds) if again else len(rounds) + 1) >= MAX_OFFER_ROUNDS,
+            offer_repeated=repeated,
+        )
         return {
             **acted,
             "appointment_id": appointment.id,
@@ -479,33 +622,12 @@ async def act(state: ConversationState, *, deps: Dependencies) -> ConversationSt
     return {"verified_facts": facts.build()}
 
 
-#: Where a clinic's public contact number lives. `clinics.settings` is a JSONB
-#: column that existed unused until now, which is the right home for a value
-#: the schema has no dedicated field for: a migration adding `clinics.phone`
-#: belongs to M4, where the channel layer needs it for real, rather than being
-#: slipped into M3 as a side effect of writing a template.
-CLINIC_PHONE_SETTING: Final = "public_phone_e164"
-
-#: How early a patient is asked to arrive. A clinic policy rather than a
-#: clinical instruction, which is why a template may state it at all — but it
-#: is a number the clinic should own, so it reads from settings with this as
-#: the fallback.
-DEFAULT_ARRIVE_MINUTES: Final = 30
-
-
 #: The clinic settings this module reads, all optional, all in `clinics.settings`.
 #: `offer_months_ahead`: how many whole months after this one a reschedule
 #: searches (0 to `OFFER_MONTHS_AHEAD_MAX`; anything else is the default).
 #: `confirmation_note`: the sentence ending a confirmation; empty for none, and
 #: absent for `DEFAULT_CONFIRMATION_NOTE`.
 OFFER_MONTHS_AHEAD_SETTING: Final = "offer_months_ahead"
-CONFIRMATION_NOTE_SETTING: Final = "confirmation_note"
-
-#: What a clinic that has not written its own note tells its patients.
-DEFAULT_CONFIRMATION_NOTE: Final = "Si tiene exámenes o imágenes previas, tráigalos."
-
-#: A note longer than this is cut: it is one sentence in a message, not a page.
-MAX_CONFIRMATION_NOTE_CHARS: Final = 200
 
 
 def _offer_months_ahead(config: dict[str, Any]) -> int:
@@ -519,77 +641,110 @@ def _offer_months_ahead(config: dict[str, Any]) -> int:
     return value
 
 
-def _confirmation_note(config: dict[str, Any]) -> tuple[str | None, tuple[str, ...]]:
-    """The sentence a clinic ends its confirmations with, and why it was dropped.
+#: How long a question about cancelling stays open. A reply after this is a new conversation, not
+#: the answer to something asked so long ago the patient has forgotten it.
+CANCEL_QUESTION_WINDOW: Final = dt.timedelta(minutes=10)
 
-    Tidied first: whitespace and line breaks become single spaces, and it ends
-    as a sentence. A note with no letter or digit in it ("." or "-") says
-    nothing and is no note. Rule 5 covers what a clinic configures as much as what a
-    model writes, so a note with medical advice or clinical preparation in it
-    (`check_clinic_text`) is dropped here, once, and the confirmation goes out
-    without it instead of every confirmation for the clinic being refused at
-    the gate and handed to staff. The second value names what was refused, for
-    the log; it is empty when the note is used or was never configured.
-    """
-    note = config.get(CONFIRMATION_NOTE_SETTING, DEFAULT_CONFIRMATION_NOTE)
-    if not isinstance(note, str):
-        return None, ()
-    note = " ".join(note.split())[:MAX_CONFIRMATION_NOTE_CHARS].rstrip(" :;,")
-    if not any(character.isalnum() for character in note):
-        return None, ()
-    if note[-1] not in ".!?":
-        note += "."
-    refused = check_clinic_text(note)
-    if refused:
-        return None, tuple(dict.fromkeys(finding.detail for finding in refused))
-    return note, ()
+
+#: What a reply that is none of the options gets, per message the clinic sends. The list of
+#: dates is not here: `act` sends it again as an offer, with its times held.
+_INVALID_ANSWER: Final[dict[Menu, Stop]] = {
+    Menu.FIRST: Stop.INVALID_FIRST,
+    Menu.REMINDER: Stop.INVALID_REMINDER,
+}
+
+
+def _open_menu(appointment: Appointment, menu: Menu, now: dt.datetime) -> None:
+    """`menu` is now the last message the patient read, and it awaits an answer."""
+    appointment.last_menu = menu
+    appointment.menu_sent_at = now
+    appointment.menu_misses = 0
+
+
+async def _ask_to_cancel(
+    state: ConversationState, deps: Dependencies, appointment: Appointment, facts: FactsBuilder
+) -> ConversationState:
+    """Ask before cancelling. The time it was asked is what lets the next reply be read as the
+    answer; `last_menu` stays, for the reading of a number once the question is settled."""
+    appointment.cancel_asked_at = state["now"]
+    appointment.menu_sent_at = state["now"]
+    appointment.menu_misses = 0
+    await deps.session.flush()
+    facts.set(**_appointment_time(appointment))
+    return {
+        "intent": Intent.CANCEL,
+        "stop": Stop.CONFIRM_CANCEL,
+        "appointment_id": appointment.id,
+        "verified_facts": facts.build(),
+    }
+
+
+async def _not_an_option(
+    state: ConversationState,
+    deps: Dependencies,
+    appointment: Appointment,
+    facts: FactsBuilder,
+    stop: Stop,
+) -> ConversationState:
+    """The warning and the same message again (`stop` names which)."""
+    escalation_id = await _count_miss(state, deps, appointment)
+    appointment.menu_sent_at = state["now"]
+    await deps.session.flush()
+    facts.set(**_appointment_time(appointment))
+    return {
+        "intent": Intent.UNCLEAR,
+        "stop": stop,
+        "appointment_id": appointment.id,
+        "escalation_id": escalation_id,
+        "verified_facts": facts.build(),
+    }
+
+
+async def _count_miss(
+    state: ConversationState, deps: Dependencies, appointment: Appointment
+) -> uuid.UUID | None:
+    """One more answer in a row that was none of the options; the case staff get at
+    `MAX_MENU_MISSES`, once."""
+    appointment.menu_misses = (appointment.menu_misses or 0) + 1
+    if appointment.menu_misses != MAX_MENU_MISSES:
+        return None
+    case_row = await offers.escalate(
+        deps.session,
+        clinic_id=state["clinic_id"],
+        reason=EscalationReason.NO_VALID_ANSWER,
+        detail_es=(
+            f"El paciente respondió {MAX_MENU_MISSES} veces seguidas algo que no es una de las "
+            "opciones del mensaje. Llámelo para ayudarle con su cita."
+        ),
+        patient_id=appointment.patient_id,
+        appointment_id=appointment.id,
+        context={"thread_id": state["thread_id"], "menu": appointment.last_menu},
+    )
+    return case_row.id
+
+
+def _appointment_time(appointment: Appointment) -> dict[str, Any]:
+    """The appointment's own start and length, for a reply that must say which one it means."""
+    start, end = appointment.during.lower, appointment.during.upper
+    minutes = int((end - start).total_seconds() // 60) if start and end else None
+    return {"appointment_starts_at": start, "appointment_duration_minutes": minutes}
 
 
 async def _location_facts(
     deps: Dependencies, *, clinic_id: uuid.UUID, location_id: uuid.UUID
 ) -> dict[str, str | None]:
-    """The site's name and address, from its own record."""
-    site = (
-        await deps.session.execute(
-            select(Location).where(Location.clinic_id == clinic_id, Location.id == location_id)
-        )
-    ).scalar_one_or_none()
-    if site is None:
-        return {}
-    address = " ".join((site.address or "").split())
-    return {"location_name": site.name, "location_address": address or None}
+    return await appointment_facts.location_facts(
+        deps.session, clinic_id=clinic_id, location_id=location_id
+    )
 
 
 async def _clinic_facts(
     state: ConversationState, deps: Dependencies
 ) -> tuple[FactsBuilder, dict[str, Any]]:
-    """The clinic's own details, which several templates need, and its settings.
-
-    A clinic with no configured phone number yields no `clinic_phone` fact,
-    and the templates that need one then raise `MissingFact` rather than
-    sending "llame al �". That is the correct failure: a cancellation
-    telling a patient to call a number that is not there is worse than an
-    escalation telling staff to call the patient.
-    """
-    builder = FactsBuilder()
-    clinic = (
-        await deps.session.execute(select(Clinic).where(Clinic.id == state["clinic_id"]))
-    ).scalar_one_or_none()
-    config: dict[str, Any] = {}
-    if clinic is not None:
-        config = dict(clinic.settings or {})
-        phone = config.get(CLINIC_PHONE_SETTING)
-        note, refused = _confirmation_note(config)
-        if refused:
-            # What was refused, never the note: it is the clinic's to fix, and
-            # the log is where it can find out why its confirmations changed.
-            log.warning("clinic_note_dropped", clinic_id=str(clinic.id), refused=refused)
-        builder.set(
-            clinic_name=clinic.name,
-            clinic_phone=str(phone) if phone else None,
-            arrive_minutes_early=int(config.get("arrive_minutes_early", DEFAULT_ARRIVE_MINUTES)),
-            clinic_note=note,
-        )
+    """The clinic's details and settings, plus the patient's own first name."""
+    builder, config = await appointment_facts.clinic_facts(
+        deps.session, clinic_id=state["clinic_id"]
+    )
     builder.set(patient_given_name=state["patient"].given_name)
     return builder, config
 
@@ -639,10 +794,13 @@ async def _rounds(
     )
 
 
-async def _active_appointment(
+async def active_appointment(
     state: ConversationState, deps: Dependencies, patient_id: uuid.UUID
 ) -> Appointment | None:
-    """The patient's next active appointment, resolved by code not by text.
+    """The appointment a reply is about, resolved by code not by text: the one whose menu was
+    sent last and is still unanswered, else the patient's next active one. Every appointment
+    gets a first message, so without that a "1" to the message about the second appointment
+    would confirm the first.
 
     The ORM row rather than `scheduling.repository`'s projection, because the
     tools mutate it. That means the access is recorded here: the repository
@@ -664,7 +822,12 @@ async def _active_appointment(
                     Appointment.rescheduled_from_appointment_id.is_(None),
                 ),
             )
-            .order_by(Appointment.during)
+            .order_by(
+                case((Appointment.menu_misses.is_not(None), Appointment.menu_sent_at))
+                .desc()
+                .nulls_last(),
+                Appointment.during,
+            )
             .limit(1)
         )
     ).scalar_one_or_none()
@@ -684,21 +847,9 @@ async def _active_appointment(
 async def _doctor_facts(
     deps: Dependencies, *, clinic_id: uuid.UUID, doctor_id: uuid.UUID
 ) -> dict[str, str | None]:
-    """The doctor's name and specialty, for the templates that state them.
-
-    Resolved here rather than returned by a tool: a tool reports what it *did*,
-    and no tool changes a doctor. Without this the confirmation template cannot
-    render — which is how it failed the first time the graph met a real
-    database, exhausting the gate on a draft that was never going to pass.
-    """
-    doctor = (
-        await deps.session.execute(
-            select(Doctor).where(Doctor.clinic_id == clinic_id, Doctor.id == doctor_id)
-        )
-    ).scalar_one_or_none()
-    if doctor is None:
-        return {}
-    return {"doctor_name": doctor.full_name, "specialty": doctor.specialty}
+    return await appointment_facts.doctor_facts(
+        deps.session, clinic_id=clinic_id, doctor_id=doctor_id
+    )
 
 
 def _merge(base: FactsBuilder, extra: FactsBuilder) -> VerifiedFacts:
@@ -888,8 +1039,23 @@ async def stop_with_template(state: ConversationState, *, deps: Dependencies) ->
     reason = state.get("stop") or Stop.GATE_EXHAUSTED
     text, escalate_as = _STOP_REPLIES[reason]
 
-    escalation_id: uuid.UUID | None = None
-    if escalate_as is not None:
+    escalation_id = state.get("escalation_id")
+    open_case: uuid.UUID | None = None
+    if reason is Stop.NO_MORE_OFFERS:
+        # Said once more, the closing message is about the call already asked for.
+        open_case = await deps.session.scalar(
+            select(Escalation.id)
+            .where(
+                Escalation.clinic_id == state["clinic_id"],
+                Escalation.appointment_id == state.get("appointment_id"),
+                Escalation.reason == EscalationReason.NO_ACCEPTABLE_SLOT,
+                Escalation.status == EscalationStatus.OPEN,
+            )
+            .limit(1)
+        )
+    if open_case is not None:
+        escalation_id = open_case
+    elif escalate_as is not None:
         row = await offers.escalate(
             deps.session,
             clinic_id=state["clinic_id"],
@@ -915,6 +1081,18 @@ async def stop_with_template(state: ConversationState, *, deps: Dependencies) ->
     # refuse -- and then the patient gets the one reply proven to pass.
     if not validate(rendered, state["verified_facts"], MessageKind.FALLBACK).approved:
         rendered = T.STAFF_WILL_CALL
+    if rendered == T.STAFF_WILL_CALL and escalation_id is None:
+        # It promises a call, so somebody has to be told to make it.
+        fallback = await offers.escalate(
+            deps.session,
+            clinic_id=state["clinic_id"],
+            reason=EscalationReason.EVALUATOR_EXHAUSTED,
+            detail_es=_ESCALATION_DETAIL[Stop.GATE_EXHAUSTED],
+            patient_id=state["patient"].patient_id,
+            appointment_id=state.get("appointment_id"),
+            context={"thread_id": state["thread_id"], "stop": reason.value},
+        )
+        escalation_id = fallback.id
 
     return {"outbound_text": rendered, "escalation_id": escalation_id}
 
@@ -929,19 +1107,29 @@ _STOP_REPLIES: Final[dict[Stop, tuple[str, EscalationReason | None]]] = {
     Stop.NO_CONSENT: (T.NO_CONSENT, EscalationReason.MISSING_CONSENT),
     Stop.NO_APPOINTMENT: (T.NO_APPOINTMENT, None),
     Stop.NO_SLOTS: (T.NO_SLOTS, EscalationReason.NO_ACCEPTABLE_SLOT),
+    Stop.NO_MORE_OFFERS: (T.NO_MORE_OFFERS, EscalationReason.NO_ACCEPTABLE_SLOT),
     Stop.CLINICAL_CONCERN: (T.CLINICAL_TO_HUMAN, EscalationReason.CLINICAL_CONCERN),
     Stop.ASKED_FOR_HUMAN: (T.STAFF_WILL_CALL, EscalationReason.PATIENT_ASKED_FOR_A_HUMAN),
     Stop.GATE_EXHAUSTED: (T.STAFF_WILL_CALL, EscalationReason.EVALUATOR_EXHAUSTED),
     # No escalation: a staff case is a promise that someone will call, and the
     # patient has just asked not to be contacted.
     Stop.OPTED_OUT: (T.OPTED_OUT, None),
-    # M2's no-acceptable-slot case, which M14's waitlist later builds on.
-    Stop.OFFER_ROUNDS_EXHAUSTED: (T.NO_MORE_OFFERS, EscalationReason.NO_ACCEPTABLE_SLOT),
+    # The third in a row also opens a case (`_count_miss`), whichever message it answered.
+    Stop.INVALID_FIRST: (T.INVALID_FIRST, None),
+    Stop.INVALID_REMINDER: (T.INVALID_REMINDER, None),
+    Stop.INVALID_CANCEL: (T.INVALID_CANCEL, None),
+    # Questions and acknowledgements, not hand-offs: nobody needs to act on either.
+    Stop.CONFIRM_CANCEL: (T.CANCEL_CONFIRM, None),
+    Stop.CANCEL_KEPT: (T.CANCEL_KEPT, None),
 }
 
 _ESCALATION_DETAIL: Final[dict[Stop, str]] = {
     Stop.NO_CONSENT: "El paciente escribió sin autorización vigente para este canal.",
     Stop.NO_SLOTS: "No hay horarios disponibles que el paciente pueda tomar.",
+    Stop.NO_MORE_OFFERS: (
+        "El paciente quiere cambiar su cita y no aceptó ninguna de las fechas ofrecidas. "
+        "La cita actual sigue igual."
+    ),
     Stop.CLINICAL_CONCERN: "El paciente hizo una consulta clínica por este canal.",
     Stop.ASKED_FOR_HUMAN: "El paciente pidió hablar con una persona.",
     Stop.GATE_EXHAUSTED: "El evaluador rechazó el mensaje en todos los intentos; no se envió nada generado.",
@@ -949,9 +1137,6 @@ _ESCALATION_DETAIL: Final[dict[Stop, str]] = {
     Stop.SHARED_HANDSET: "Número compartido por varios pacientes.",
     Stop.NO_APPOINTMENT: "No hay cita activa.",
     Stop.OPTED_OUT: "El paciente pidió no recibir más mensajes.",
-    Stop.OFFER_ROUNDS_EXHAUSTED: (
-        "El paciente rechazó las dos rondas de fechas ofrecidas para reprogramar su cita."
-    ),
 }
 
 

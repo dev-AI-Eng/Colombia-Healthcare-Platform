@@ -945,33 +945,34 @@ async def test_a_booking_during_a_dated_closure_is_refused(session: AsyncSession
         )
 
 
-async def test_a_duration_that_is_not_the_appointment_types_is_refused(
-    session: AsyncSession,
+@pytest.mark.parametrize(("minutes", "allowed"), [(7, False), (22, False), (65, False), (40, True)])
+async def test_a_duration_is_the_types_or_one_from_the_clients_list(
+    session: AsyncSession, minutes: int, allowed: bool
 ) -> None:
-    """The reviewer's "invalid duration".
-
-    The factory's appointment type is 20 minutes. A caller sending a 10-minute
-    end was booking a consultation shorter than the clinic allots, which is how
-    a diary ends up with four patients in an hour that holds three.
-    """
+    """The reviewer's "invalid duration", with the rule he set on 24 December: 10 to 60
+    minutes in steps of 5, whatever the type (here 20) usually lasts."""
     graph = await create_graph(session)
     day = dt.date(2026, 11, 3)
     await _schedule(session, graph, day)
     morning = dt.datetime.combine(day, dt.time(9, 0), tzinfo=BOGOTA)
 
+    attempt = booking.book(
+        session,
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        doctor_id=graph.doctor_id,
+        location_id=graph.location_id,
+        appointment_type_id=graph.appointment_type_id,
+        start=morning,
+        end=morning + dt.timedelta(minutes=minutes),
+        now=_before(day),
+    )
+    if allowed:
+        assert (await attempt).outcome is booking.Outcome.BOOKED
+        return
     with pytest.raises(booking.Ineligible) as refused:
-        await booking.book(
-            session,
-            clinic_id=graph.clinic_id,
-            patient_id=graph.patient_id,
-            doctor_id=graph.doctor_id,
-            location_id=graph.location_id,
-            appointment_type_id=graph.appointment_type_id,
-            start=morning,
-            end=morning + dt.timedelta(minutes=10),
-            now=_before(day),
-        )
-    assert "20" in refused.value.detail_es
+        await attempt
+    assert "10 a 60 minutos" in refused.value.detail_es
 
 
 async def test_a_refused_booking_writes_no_appointment_and_no_audit_entry(
@@ -1443,12 +1444,12 @@ async def test_two_workers_do_not_report_the_same_reminder(
     """
     graph = await create_graph(session, hours=True, consent=True)
     start = dt.datetime.now(tz=dt.UTC) + dt.timedelta(hours=23)
-    session.add(
-        appointment(
-            graph,
-            start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
-        )
+    row = appointment(
+        graph,
+        start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
     )
+    row.first_message_sent_at = start - dt.timedelta(days=5)
+    session.add(row)
     await session.flush()
     await session.commit()
 
@@ -1507,12 +1508,12 @@ async def test_a_reminder_released_without_being_sent_is_found_again(
     at-least-once, which is the behaviour M4's outbox builds on."""
     graph = await create_graph(session, hours=True, consent=True)
     start = dt.datetime.now(tz=dt.UTC) + dt.timedelta(hours=23)
-    session.add(
-        appointment(
-            graph,
-            start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
-        )
+    row = appointment(
+        graph,
+        start.astimezone(BOGOTA).replace(minute=0, second=0, microsecond=0),
     )
+    row.first_message_sent_at = start - dt.timedelta(days=5)
+    session.add(row)
     await session.flush()
     await session.commit()
 

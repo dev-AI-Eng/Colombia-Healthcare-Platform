@@ -7,15 +7,18 @@ and voice replies to confirm, cancel or reschedule, and offers new times from ea
 doctor's real availability. Every model-written message is checked by an independent
 evaluator before it reaches a patient.
 
-**Status: milestones M0-M3 delivered.** This repository contains the data
+**Status: milestones M0-M3 delivered; M4 in progress.** This repository contains the data
 model, encryption, audit logging, database provisioning, CI, the spreadsheet
 importer (M1), the scheduling engine with database-enforced conflict prevention
 and background sweeps (M2), and the conversational pipeline prototype (M3):
 LangGraph orchestration, a generator that writes only courtesy wording while
 code renders every appointment fact (ADR-02), a deterministic validator, and
-an independent model judge. Patient messaging over WhatsApp arrives in M4; the
-pipeline is exercised today through `/review/conversation/turn` and the
-dashboard's conversation simulator.
+an independent model judge. The M4 code adds the WhatsApp webhook and
+dispatcher, reminders, the no-reply ladder (email; SMS has no provider adapter
+yet), voice notes and voice replies (both need a speech provider), and the
+management reports with their downloads. The pipeline can be exercised without
+any provider through `/review/conversation/turn`, `/review/conversation/reminder`
+and the dashboard's conversation simulator.
 
 ---
 
@@ -138,8 +141,9 @@ Safeguards while staff authentication does not exist (it arrives in M11):
 - Document and phone numbers show only their last four characters; emails show only the
   first character and the domain.
 - Every patient-data read writes an audit entry attributed to `local-reviewer`.
-- Names and identifiers are encrypted at rest, so there is no name search; lookups by
-  phone or document number are exact matches through HMAC blind indexes.
+- Names and identifiers are encrypted at rest. Lookups by phone or document number are
+  exact matches through HMAC blind indexes; a search by name opens the clinic's names in
+  memory, keeps nothing of them, and is recorded without what was typed.
 
 ## What M0 guarantees, and the test that proves each
 
@@ -235,7 +239,9 @@ src/audit/           audit context, access log model, recording and verification
 src/registry/        clinics, locations, doctors, patients
 src/identity/        phone bindings, consents
 src/scheduling/      appointment types, availability, appointments
-src/conversation/    LangGraph checkpoint storage
+src/conversation/    conversation graph, templates, safety gate, checkpoint storage
+src/channels/        WhatsApp, email and speech providers; the 24-hour window
+src/workers/         outbound sending: reminders and the no-reply ladder
 src/devdata/         synthetic data seeder
 src/api/             application factory, middleware, health, review API
 migrations/          Alembic migrations

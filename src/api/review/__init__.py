@@ -16,6 +16,7 @@ from src.api.review import (
     live,
     patients,
     reference,
+    reporting,
     scheduling,
     session,
 )
@@ -33,8 +34,9 @@ for module in (
     audit,
     scheduling,
     session,
-    live,
     conversation,
+    reporting,
+    live,
 ):
     router.include_router(module.router)
 

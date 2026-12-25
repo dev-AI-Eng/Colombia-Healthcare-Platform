@@ -8,6 +8,7 @@ Patient-data routes under a new prefix must be added to that pattern.
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 import uuid
 from datetime import time
@@ -15,12 +16,14 @@ from datetime import time
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.models import AccessLogEntry
 from src.core.config import Settings
 from src.core.tenancy import ClinicScope, apply_clinic_scope
+from src.core.timezones import BOGOTA
 from src.registry.models import Patient
 from src.scheduling.models import (
     AppointmentStatus,
@@ -41,7 +44,10 @@ from tests.integration.factories import (
 )
 
 PATIENT_DATA_ROUTES = re.compile(
-    r"^/review/(patients|appointments|consents|phone-bindings|escalations)"
+    # `reports` is here because the follow-up list returns patient names, so it
+    # is a disclosure however aggregated the screen looks. Rule 8 requires the
+    # prefix added when a patient-data route arrives under a new one.
+    r"^/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
 )
 
 
@@ -74,6 +80,25 @@ async def _audit_count(session: AsyncSession) -> int:
     return int(await session.scalar(select(func.count()).select_from(AccessLogEntry)) or 0)
 
 
+#: Routes that cannot answer without a parameter only the caller knows: the ROI
+#: calculator needs the clinic's own prices. The call list looks 30 days ahead, and
+#: the appointments of these tests are in a month further on.
+REQUIRED_PARAMS: dict[str, dict[str, str]] = {
+    "/review/reports/follow-up": {
+        "end_date": (dt.datetime.now(tz=BOGOTA) + dt.timedelta(days=400)).date().isoformat()
+    },
+    "/review/reports/roi": {"consultation_price": "60000", "monthly_cost": "300000"},
+}
+
+
+def _records_in(response: Response) -> int:
+    """How many records a response carries. A download counts as one when it has content:
+    the check that matters below is the audit entry, which a file needs as much as JSON."""
+    if not response.headers["content-type"].startswith("application/json"):
+        return 1 if response.content else 0
+    return _records_returned(response.json())
+
+
 def _records_returned(body: object) -> int:
     if isinstance(body, list):
         return len(body)
@@ -82,10 +107,37 @@ def _records_returned(body: object) -> int:
     raise AssertionError(f"unexpected response body: {body!r}")
 
 
+async def _finished_yesterday(session: AsyncSession, graph: Graph) -> None:
+    """One completed appointment in the recent past, with both times recorded.
+
+    The reporting routes bucket by date and default to the last 30 days, while
+    `at()` anchors its fixtures to a *future* month -- deliberately, because
+    the booking path refuses a start in the past. So a report of what already
+    happened cannot see them, and `/reports/punctuality` answered with an empty
+    list, which the audit check below rightly refuses to accept as proof that
+    the route audits anything.
+
+    Added here rather than in `_prepare` because it changes the clinic's
+    appointment counts, and other tests in this file assert on those.
+    """
+    yesterday = dt.datetime.now(tz=BOGOTA) - dt.timedelta(days=1)
+    finished = appointment(
+        graph,
+        yesterday.replace(hour=9, minute=0, second=0, microsecond=0),
+        status=AppointmentStatus.COMPLETED,
+    )
+    finished.started_at = yesterday.replace(hour=9, minute=5, second=0, microsecond=0)
+    finished.ended_at = yesterday.replace(hour=9, minute=25, second=0, microsecond=0)
+    session.add(finished)
+    await session.commit()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+
+
 async def test_every_patient_data_route_records_an_audit_entry(
     session: AsyncSession, client: TestClient
 ) -> None:
     graph, appointment_id = await _prepare(session, client)
+    await _finished_yesterday(session, graph)
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
@@ -96,9 +148,9 @@ async def test_every_patient_data_route_records_an_audit_entry(
     for template in paths:
         path = template.format(patient_id=graph.patient_id, appointment_id=appointment_id)
         before = await _audit_count(session)
-        response = client.get(path)
+        response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))
         assert response.status_code == 200, (path, response.text)
-        assert _records_returned(response.json()) > 0, (
+        assert _records_in(response) > 0, (
             f"{path} returned no records, so this check would prove nothing"
         )
         assert await _audit_count(session) > before, f"{path} returned patient data unaudited"
@@ -277,6 +329,8 @@ async def test_summary_and_audit_chain(session: AsyncSession, client: TestClient
     summary = client.get("/review/summary").json()
     assert summary["row_counts"]["patients"] == 2
     assert summary["appointments_by_status"] == {"scheduled": 1}
+    # The test clinic has no public phone, so no first message or reminder could go out.
+    assert summary["missing_setup"] == ["public_phone_e164"]
 
     client.get("/review/patients")
     log = client.get("/review/audit-log").json()

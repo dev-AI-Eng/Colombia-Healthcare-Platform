@@ -61,6 +61,7 @@ from src.scheduling.models import (
     Appointment,
     AppointmentStatus,
     AppointmentType,
+    CancelledBy,
     EscalationStatus,
 )
 
@@ -155,8 +156,8 @@ async def _span(
     configured duration was never consulted at all.
 
     A supplied `end` is still accepted and still checked, by
-    `booking.check_eligible`, which refuses an interval that does not match the
-    type's duration. Validating it here as well would put the rule in two
+    `booking.check_eligible`, which refuses a length that is neither the type's
+    nor one staff may choose. Validating it here as well would put the rule in two
     places and let the engine's callers past it.
     """
     if end is not None:
@@ -202,9 +203,8 @@ async def book_appointment(
     """Write one appointment, inside the transaction the constraint guards.
 
     The end time is computed from the appointment type's duration when the body
-    does not give one, and an end the caller does send is checked against that
-    duration by the engine -- so a caller cannot book a 20-minute consultation
-    into a 10-minute slot by sending its own end.
+    does not give one. A length the caller does send has to be the type's or one
+    of those staff may choose (`booking.DURATIONS`), checked by the engine.
 
     The engine also refuses a time the clinic does not work (QA finding 3),
     which arrives here as a 422 carrying the Spanish explanation: a time
@@ -373,6 +373,9 @@ async def cancel_appointment(
         clinic_id=scope.clinic_id,
         appointment_id=appointment_id,
         reason=body.reason,
+        # A patient cancelling their own appointment is the patient's side, whatever the
+        # body says; staff say which side, or leave it unstated.
+        cancelled_by=CancelledBy.PATIENT if caller_patient_id is not None else body.cancelled_by,
     )
     if not changed:
         # Either no such appointment in this clinic, or it is already in a
@@ -420,19 +423,25 @@ async def reschedule_appointment(
     # `_span` was written to replace, and this was the one caller still
     # carrying it -- so a duration a caller could omit on `book` had to be
     # supplied here. The appointment type comes from the row being moved,
-    # because a reschedule does not change what the appointment is for.
-    original_type = await session.scalar(
-        select(Appointment.appointment_type_id).where(
-            Appointment.clinic_id == scope.clinic_id,
-            Appointment.id == appointment_id,
-        )
+    # because a reschedule does not change what the appointment is for, nor how
+    # long staff decided it lasts.
+    original = require_found(
+        await session.scalar(
+            select(Appointment).where(
+                Appointment.clinic_id == scope.clinic_id,
+                Appointment.id == appointment_id,
+            )
+        ),
+        "appointment",
     )
+    booked_for = original.during.upper - original.during.lower  # type: ignore[operator]
+    length = int(booked_for.total_seconds() // 60)
     end = await _span(
         session,
-        appointment_type_id=require_found(original_type, "appointment"),
+        appointment_type_id=original.appointment_type_id,
         start=body.start,
         end=body.end,
-        duration_minutes=body.duration_minutes,
+        duration_minutes=body.duration_minutes or length,
     )
     if end <= body.start:
         raise HTTPException(
@@ -544,6 +553,7 @@ async def list_escalations(
         EscalationStatus | None,
         Query(alias="status", description="Only open ones, or only resolved ones."),
     ] = None,
+    patient_id: uuid.UUID | None = None,
 ) -> Page[EscalationOut]:
     """Open escalations first, newest first within each status.
 
@@ -552,7 +562,7 @@ async def list_escalations(
     attendance sweep writes here too.
     """
     result = await repository.list_escalations(
-        session, clinic_id=scope.clinic_id, page=page, status=status_filter
+        session, clinic_id=scope.clinic_id, page=page, status=status_filter, patient_id=patient_id
     )
     return to_page(result, [EscalationOut.build(view) for view in result.items])
 

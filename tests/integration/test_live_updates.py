@@ -193,6 +193,24 @@ async def test_a_write_reaches_an_open_stream(session: AsyncSession, client: Tes
     assert json.loads(queue.get_nowait())["topic"] == live.TOPIC_APPOINTMENTS
 
 
+async def test_recording_attendance_reaches_an_open_stream(
+    session: AsyncSession, client: TestClient
+) -> None:
+    """Check-in changes what the follow-up list shows, so it notifies too."""
+    graph = await create_graph(session)
+    row = appointment(graph, at(3, 9, 0))
+    session.add(row)
+    await session.commit()
+    scoped = scope_client(client, graph)
+
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=live.QUEUE_LIMIT)
+    live._listeners[graph.clinic_id] = {queue}
+
+    response = scoped.post(f"/review/appointments/{row.id}/attendance/check_in")
+    assert response.status_code == 200, response.text
+    assert queue.qsize() >= 1, "recording attendance notified nobody"
+
+
 def test_the_heartbeat_is_shorter_than_a_common_proxy_timeout() -> None:
     """A proxy closes an idle connection, usually at 30 or 60 seconds. The
     heartbeat has to beat the shortest of those or the stream dies quietly and

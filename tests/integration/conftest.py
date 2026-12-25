@@ -32,8 +32,11 @@ _TABLES = (
     "onboarding.staging_rows",
     "onboarding.import_sessions",
     "onboarding.import_profiles",
-    # Before appointments and patients: they reference both.
+    # Before appointments and patients: both reference them, and TRUNCATE
+    # refuses a table that another still points at.
     "app.escalations",
+    "app.appointment_events",
+    "app.inbound_messages",
     "app.offer_rounds",
     "app.appointments",
     "app.availability_exceptions",

@@ -212,13 +212,13 @@ def document_type(raw: str) -> Outcome[DocumentType]:
     """
     text = strip_accents(raw)
     if not text:
-        return _review("document_type.empty", "No document type given.")
+        return _review("document_type.empty", "Falta el tipo de documento.")
     # Whole-token match only. "DE" is also the preposition inside almost every
     # other label ("cedula DE ciudadania"), so a substring match would see it
     # everywhere.
     found = _DOCUMENT_TYPE_ALIASES.get(text) or _DOCUMENT_TYPE_ALIASES.get(text.replace(".", ""))
     if found is None:
-        return _review("document_type.unknown", f"Unrecognised document type {raw!r}.")
+        return _review("document_type.unknown", f"El tipo de documento «{raw}» no se reconoce.")
     return _valid(found, "document_type.alias")
 
 
@@ -259,20 +259,24 @@ def document_number(raw: str) -> Outcome[str]:
     """
     text = raw.strip()
     if not text:
-        return _invalid("document_number.empty", "Document number is empty.")
+        return _invalid("document_number.empty", "El número de documento está vacío.")
 
     if _SCIENTIFIC.match(text):
         return _invalid(
             "document_number.scientific_notation",
-            f"{raw!r} was stored as a number and its digits are lost. "
-            "Re-export the column formatted as text.",
+            (
+                f"«{raw}» se guardó como número y perdió dígitos. Vuelva a exportar la columna "
+                "con formato de texto."
+            ),
         )
 
     if has_space_or_dash(text):
         return _review(
             "document_number.spacing",
-            f"{raw!r} has a space or a dash. Write the number without spaces or dashes, "
-            "only numbers and letters.",
+            (
+                f"«{raw}» tiene un espacio o un guion. Escriba el número sin espacios ni guiones, "
+                "solo con números y letras."
+            ),
         )
 
     # "1.045.678.901" is the Spanish thousands form; "1045678901.0" is a float
@@ -286,12 +290,14 @@ def document_number(raw: str) -> Outcome[str]:
         # Passports and foreign documents legitimately contain letters.
         if re.fullmatch(r"[A-Za-z0-9]{4,20}", text):
             return _valid(text.upper(), "document_number.alphanumeric")
-        return _review("document_number.unexpected", f"{raw!r} is not a recognisable number.")
+        return _review(
+            "document_number.unexpected", (f"«{raw}» no es un número que el sistema reconozca.")
+        )
 
     if not 4 <= len(text) <= 20:
         return _invalid(
             "document_number.length",
-            f"{raw!r} has {len(text)} digits; RIPS allows 4 to 20.",
+            f"«{raw}» tiene {len(text)} dígitos; RIPS admite de 4 a 20.",
         )
     return _valid(text, "document_number.digits")
 
@@ -311,13 +317,13 @@ def phone(raw: str, *, region: str = "CO") -> Outcome[str]:
     """
     text = raw.strip()
     if not text:
-        return _review("phone.empty", "No phone number given.")
+        return _review("phone.empty", "Falta el número de teléfono.")
 
     digits = re.sub(r"[^\d+]", "", text)
     try:
         parsed = phonenumbers.parse(digits, region)
-    except phonenumbers.NumberParseException as error:
-        return _review("phone.unparseable", f"{raw!r} is not a phone number ({error}).")
+    except phonenumbers.NumberParseException:
+        return _review("phone.unparseable", f"«{raw}» no es un número de teléfono.")
 
     # Which mobile prefixes exist is libphonenumber's metadata, not ours: its CO
     # pattern currently admits 300-305 and 310-319 but not 306-309. If real
@@ -328,7 +334,7 @@ def phone(raw: str, *, region: str = "CO") -> Outcome[str]:
     if not phonenumbers.is_valid_number(parsed):
         return _review(
             "phone.not_assigned",
-            f"{raw!r} is not an assigned Colombian number, so it cannot be reached.",
+            f"«{raw}» no es un número asignado en Colombia, así que no se puede contactar.",
         )
     return _valid(
         phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
@@ -391,7 +397,7 @@ def weekday(raw: str) -> Outcome[int]:
     """
     text = strip_accents(raw.strip())
     if not text:
-        return _review("weekday.empty", "No day of the week given.")
+        return _review("weekday.empty", "Falta el día de la semana.")
 
     if (found := _WEEKDAYS.get(text)) is not None:
         return _valid(found, "weekday.name")
@@ -399,14 +405,16 @@ def weekday(raw: str) -> Outcome[int]:
     if _ascii_digits(text):
         return _review(
             "weekday.numeric",
-            f"{raw!r} is a number, and a numbered day is ambiguous: 1 is Monday in "
-            f"one convention and Sunday in another. Export the day names instead, "
-            f"or confirm which convention this file uses.",
+            (
+                f"«{raw}» es un número, y un día en número es ambiguo: 1 es lunes en unos "
+                "sistemas y domingo en otros. Exporte el nombre del día, o confirme qué orden "
+                "usa este archivo."
+            ),
         )
 
     return _review(
         "weekday.unknown",
-        f"{raw!r} is not a day of the week this system recognises.",
+        f"«{raw}» no es un día de la semana que el sistema reconozca.",
     )
 
 
@@ -429,6 +437,10 @@ _CONSENT_PURPOSES: Final = {
     "sensitive_data": "sensitive_data",
     "telemedicina": "telemedicine",
     "telemedicine": "telemedicine",
+    "contacto de emergencia": "emergency_contact",
+    "aviso a contacto de emergencia": "emergency_contact",
+    "emergency_contact": "emergency_contact",
+    "emergency contact": "emergency_contact",
 }
 
 #: How the consent was obtained. `imported_declaration` is the honest value when
@@ -461,14 +473,16 @@ def consent_purpose(raw: str) -> Outcome[str]:
     """
     text = strip_accents(raw.strip()).casefold()
     if not text:
-        return _review("consent.purpose_empty", "No consent purpose given.")
+        return _review("consent.purpose_empty", "Falta el propósito del consentimiento.")
     found = _CONSENT_PURPOSES.get(text)
     if found is None:
         return _review(
             "consent.purpose_unknown",
-            f"{raw!r} is not a consent purpose this system recognises. Confirm which "
-            f"of appointment messaging, wellness check-ins, sensitive data or "
-            f"telemedicine it means.",
+            (
+                f"«{raw}» no es un propósito de consentimiento que el sistema reconozca. Confirme "
+                "si es para mensajes de citas, seguimiento de bienestar, datos sensibles, "
+                "telemedicina o contacto de emergencia."
+            ),
         )
     return _valid(found, "consent.purpose")
 
@@ -477,14 +491,16 @@ def consent_evidence(raw: str) -> Outcome[str]:
     """How the consent was obtained."""
     text = strip_accents(raw.strip()).casefold()
     if not text:
-        return _review("consent.evidence_empty", "No consent evidence given.")
+        return _review("consent.evidence_empty", "Falta la evidencia del consentimiento.")
     found = _EVIDENCE_KINDS.get(text)
     if found is None:
         return _review(
             "consent.evidence_unknown",
-            f"{raw!r} is not a kind of consent evidence this system recognises. "
-            f"Confirm whether it was written, verbal and recorded, a digital form, "
-            f"or the clinic declaring it on import.",
+            (
+                f"«{raw}» no es un tipo de evidencia que el sistema reconozca. Confirme si el "
+                "consentimiento fue escrito, verbal y grabado, por formulario digital, o "
+                "declarado por la clínica al importar."
+            ),
         )
     return _valid(found, "consent.evidence")
 
@@ -502,14 +518,14 @@ def boolean(raw: str) -> Outcome[bool]:
     """
     text = strip_accents(raw).replace(".", "")
     if not text:
-        return _review("boolean.empty", "Empty; it is not clear whether this means no.")
+        return _review("boolean.empty", "Vacío; no está claro si significa que no.")
     if text in _TRUE:
         return _valid(True, "boolean.true")
     if text in _FALSE:
         return _valid(False, "boolean.false")
     # "N/A" is ambiguous in Spanish clinic files between "no aplica" and
     # "no asistió", which are opposites.
-    return _review("boolean.unknown", f"{raw!r} is not a clear yes or no.")
+    return _review("boolean.unknown", f"«{raw}» no es un sí o un no claro.")
 
 
 # ------------------------------------------------------------------------ name
@@ -595,7 +611,7 @@ def split_full_name(raw: str) -> Outcome[SplitName]:
     """
     text = " ".join(raw.split())
     if not text:
-        return _review("name.empty", "No name given.")
+        return _review("name.empty", "Falta el nombre.")
 
     # A name is the one free-text field here, and a cell beginning with one of
     # these is a formula to Excel, LibreOffice and Sheets. Stored as a name it
@@ -613,8 +629,10 @@ def split_full_name(raw: str) -> Outcome[SplitName]:
         if token[0] in FORMULA_LEADS:
             return _review(
                 "name.looks_like_a_formula",
-                f"{raw!r} contains {token[0]!r} where a name should be, so a "
-                "spreadsheet would read it as a formula. Confirm the real name.",
+                (
+                    f"«{raw}» tiene el signo «{token[0]}» donde va un nombre, y una hoja de "
+                    "cálculo lo leería como fórmula. Confirme el nombre real."
+                ),
             )
 
     # "PEREZ GOMEZ, CARLOS ANDRES" is surnames first. The comma says so, which
@@ -628,13 +646,15 @@ def split_full_name(raw: str) -> Outcome[SplitName]:
             return _valid(SplitName(given_part, family_part), "name.surnames_first_comma")
         return _review(
             "name.comma_incomplete",
-            f"{raw!r} has a comma but only one side of it. A name written "
-            f"'APELLIDOS, NOMBRES' needs both.",
+            (
+                f"«{raw}» tiene una coma pero solo uno de los dos lados. Un nombre escrito como "
+                "APELLIDOS, NOMBRES necesita ambos."
+            ),
         )
     if text.count(",") > 1:
         return _review(
             "name.multiple_commas",
-            f"{raw!r} has more than one comma, so where the surnames end cannot be read from it.",
+            f"«{raw}» tiene más de una coma, así que no se sabe dónde terminan los apellidos.",
         )
 
     tokens = text.split()
@@ -649,7 +669,10 @@ def split_full_name(raw: str) -> Outcome[SplitName]:
         glued.append(" ".join([*buffer, token]) if buffer else token)
         buffer = []
     if buffer:  # trailing particle: the name is malformed
-        return _review("name.trailing_particle", f"{raw!r} ends with a connecting word.")
+        return _review(
+            "name.trailing_particle",
+            (f"«{raw}» termina en una palabra de enlace, como «de» o «la»."),
+        )
 
     # Four parts are two given names and two surnames. The compound list is not
     # consulted here: "Carlos Andrés Pérez Gómez" splits the same way whether or
@@ -671,12 +694,15 @@ def split_full_name(raw: str) -> Outcome[SplitName]:
             return _valid(SplitName(f"{glued[0]} {glued[1]}", glued[2]), "name.compound_given")
         return _review(
             "name.three_tokens",
-            f"{raw!r} could be one given name and two surnames, or two given names and one. "
-            "Confirm the split, or export the name as separate columns.",
+            (
+                f"«{raw}» puede ser un nombre y dos apellidos, o dos nombres y un apellido. "
+                "Confirme la división escribiendo «Apellidos, Nombres», o exporte los nombres y "
+                "los apellidos en columnas separadas."
+            ),
         )
     return _review(
         "name.unsupported_shape",
-        f"{raw!r} has {len(glued)} parts; confirm which are given names and which are surnames.",
+        (f"«{raw}» tiene {len(glued)} partes; confirme cuáles son nombres y cuáles son apellidos."),
     )
 
 
@@ -733,7 +759,7 @@ def date(raw: str, *, order: DayFirst, epoch_1904: bool = False) -> Outcome[dt.d
     """Convert one cell to a date under a decision already made for the column."""
     text = raw.strip()
     if not text:
-        return _review("date.empty", "No date given.")
+        return _review("date.empty", "Falta la fecha.")
 
     # openpyxl hands back real date cells already converted, as ISO text.
     if " " in text and _ISO.match(text.split(" ")[0]):
@@ -741,21 +767,21 @@ def date(raw: str, *, order: DayFirst, epoch_1904: bool = False) -> Outcome[dt.d
     if _ISO.match(text):
         try:
             return _valid(dt.date.fromisoformat(text), "date.iso")
-        except ValueError as error:
-            return _invalid("date.impossible", f"{raw!r} is not a real date ({error}).")
+        except ValueError:
+            return _invalid("date.impossible", f"«{raw}» no es una fecha que exista.")
 
     if match := _SLASHED.match(text):
         first, second, year = (int(g) for g in match.groups())
         if order is DayFirst.UNDECIDED:
             return _review(
                 "date.ambiguous_column",
-                f"{raw!r} could be day/month or month/day. Confirm the format for this column.",
+                f"«{raw}» puede ser día/mes o mes/día. Confirme el formato de esta columna.",
             )
         day, month = (first, second) if order is DayFirst.DAY_FIRST else (second, first)
         try:
             return _valid(dt.date(year, month, day), f"date.{order.value}")
-        except ValueError as error:
-            return _invalid("date.impossible", f"{raw!r} is not a real date ({error}).")
+        except ValueError:
+            return _invalid("date.impossible", f"«{raw}» no es una fecha que exista.")
 
     if _ascii_digits(text):
         # `19900315` is a compact date, not a serial: eight digits beginning
@@ -768,11 +794,11 @@ def date(raw: str, *, order: DayFirst, epoch_1904: bool = False) -> Outcome[dt.d
             except ValueError:
                 return _review(
                     "date.compact_invalid",
-                    f"{raw!r} looks like a yyyymmdd date but is not a real one.",
+                    f"«{raw}» parece una fecha con forma aaaammdd, pero no existe.",
                 )
         return _excel_serial(int(text), epoch_1904=epoch_1904)
 
-    return _review("date.unrecognised", f"{raw!r} is not a date we recognise.")
+    return _review("date.unrecognised", f"«{raw}» no es una fecha que el sistema reconozca.")
 
 
 #: The largest serial Excel itself accepts, which is 31 December 9999. Beyond it
@@ -786,8 +812,10 @@ def _excel_serial(serial: int, *, epoch_1904: bool) -> Outcome[dt.date]:
     if serial > _MAX_SERIAL or serial < 0:
         return _review(
             "date.serial_out_of_range",
-            f"{serial} is too large to be a date. If this is a number rather than "
-            f"a date, the column is mapped to the wrong field.",
+            (
+                f"{serial} es demasiado grande para ser una fecha. Si es un número y no una "
+                "fecha, la columna está asignada al campo equivocado."
+            ),
         )
     if epoch_1904:
         return _valid(_EPOCH_1904 + dt.timedelta(days=serial), "date.serial_1904")
@@ -796,7 +824,10 @@ def _excel_serial(serial: int, *, epoch_1904: bool) -> Outcome[dt.date]:
         # it is off by one depending on who is counting.
         return _invalid(
             "date.serial_pre_1900_bug",
-            f"Serial {serial} falls in the range Excel dates incorrectly (before 1 March 1900).",
+            (
+                f"El número {serial} cae en un rango de fechas que Excel calcula mal (antes del 1 "
+                "de marzo de 1900)."
+            ),
         )
     return _valid(_EPOCH_1900 + dt.timedelta(days=serial), "date.serial_1900")
 
@@ -818,14 +849,16 @@ def time_of_day(raw: str) -> Outcome[dt.time]:
     """Convert a clock time, in 24-hour or Spanish 12-hour form."""
     text = raw.strip().translate(_SPACES)
     if not text:
-        return _review("time.empty", "No time given.")
+        return _review("time.empty", "Falta la hora.")
 
     if match := _TIME_12H.match(text):
         hour, minute = int(match.group(1)), int(match.group(2))
         second = int(match.group(3) or 0)
         meridiem = match.group(4).lower()
         if not 1 <= hour <= 12:
-            return _invalid("time.impossible", f"{raw!r} has no valid 12-hour clock hour.")
+            return _invalid(
+                "time.impossible", (f"«{raw}» no es una hora válida en formato de 12 horas.")
+            )
         if meridiem == "p" and hour != 12:
             hour += 12
         elif meridiem == "a" and hour == 12:
@@ -836,16 +869,16 @@ def time_of_day(raw: str) -> Outcome[dt.time]:
         hour, minute = int(match.group(1)), int(match.group(2))
         second = int(match.group(3) or 0)
         if hour > 23 or minute > 59 or second > 59:
-            return _invalid("time.impossible", f"{raw!r} is not a real time.")
+            return _invalid("time.impossible", f"«{raw}» no es una hora que exista.")
         return _valid(dt.time(hour, minute, second), "time.twenty_four_hour")
 
     # Excel stores a time as a fraction of a day.
     try:
         fraction = float(text)
     except ValueError:
-        return _review("time.unrecognised", f"{raw!r} is not a time we recognise.")
+        return _review("time.unrecognised", f"«{raw}» no es una hora que el sistema reconozca.")
     if not 0.0 <= fraction < 1.0:
-        return _review("time.out_of_range", f"{raw!r} is not a fraction of a day.")
+        return _review("time.out_of_range", f"«{raw}» no corresponde a una hora del día.")
     # Rounded, not truncated: 0.354166666 is 08:29:59.99, which truncates to
     # 08:29:59 and reads as a minute earlier than the clinic wrote.
     total = round(fraction * 86_400)
@@ -891,9 +924,9 @@ def appointment_status(raw: str) -> Outcome[str]:
     """
     text = strip_accents(raw)
     if not text:
-        return _review("status.empty", "No status given.")
+        return _review("status.empty", "Falta el estado.")
     if found := _STATUS_ALIASES.get(text):
         return _valid(found, "status.alias")
     if text in {"pendiente", "na", "n/a"}:
-        return _review("status.ambiguous", f"{raw!r} has more than one meaning; confirm it.")
-    return _review("status.unknown", f"Unrecognised status {raw!r}.")
+        return _review("status.ambiguous", f"«{raw}» tiene más de un significado; confírmelo.")
+    return _review("status.unknown", f"El estado «{raw}» no se reconoce.")

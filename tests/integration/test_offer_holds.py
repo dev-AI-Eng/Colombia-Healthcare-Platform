@@ -55,7 +55,7 @@ async def test_moving_into_a_live_offer_completes_the_reschedule(session: AsyncS
     graph, original, offer = await _original_and_offer(session)
 
     result = await booking.move_into_hold(
-        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW
+        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW, channel="whatsapp"
     )
 
     assert result.outcome is booking.Outcome.BOOKED
@@ -71,7 +71,7 @@ async def test_an_expired_offer_changes_nothing(session: AsyncSession) -> None:
     graph, original, offer = await _original_and_offer(session, expires_in=dt.timedelta(minutes=-1))
 
     result = await booking.move_into_hold(
-        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW
+        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW, channel="whatsapp"
     )
 
     assert result.outcome is booking.Outcome.TAKEN
@@ -87,7 +87,7 @@ async def test_a_hold_that_is_not_an_offer_is_not_a_reschedule(session: AsyncSes
     await session.flush()
 
     result = await booking.move_into_hold(
-        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW
+        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW, channel="whatsapp"
     )
 
     assert result.outcome is booking.Outcome.TAKEN
@@ -105,7 +105,7 @@ async def test_an_offer_for_an_appointment_no_longer_active_changes_nothing(
     await session.flush()
 
     result = await booking.move_into_hold(
-        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW
+        session, clinic_id=graph.clinic_id, hold_id=offer.id, now=NOW, channel="whatsapp"
     )
 
     assert result.outcome is booking.Outcome.TAKEN
