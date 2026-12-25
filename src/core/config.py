@@ -193,6 +193,13 @@ class Settings(BaseSettings):
     document_ocr_base_url: str = ""
     document_ocr_model: str = ""
 
+    #: The telemedicine video provider (M9). Deferred to the milestone's technical spike;
+    #: until the client's vendor is wired up, a deterministic fake mints placeholder rooms
+    #: and the time-boxed join links (ours, not the provider's) work end to end.
+    telemedicine_provider: str = ""
+    telemedicine_api_key: SecretStr = SecretStr("")
+    telemedicine_base_url: str = ""
+
     @property
     def mapping_llm_available(self) -> bool:
         """Whether a model can be asked about an ambiguous column at all."""

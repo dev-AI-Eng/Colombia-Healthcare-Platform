@@ -30,6 +30,8 @@ PUBLIC = {
     "/auth/second-factor",
     "/auth/activation",
     "/auth/activation/complete",
+    # The telemedicine join link: the unguessable token is the authority, not a session.
+    "/telemedicine/join/{clinic_id}/{token}",
 }
 
 

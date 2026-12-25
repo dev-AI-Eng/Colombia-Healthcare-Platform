@@ -126,6 +126,7 @@ _EXPORTS = "tests/integration/test_data_exports.py"
 _SURGICAL = "tests/integration/test_surgical.py"
 _WELLNESS = "tests/integration/test_wellness.py"
 _DOCUMENTS = "tests/integration/test_documents.py"
+_TELEMEDICINE = "tests/integration/test_telemedicine.py"
 # The GET reads of M6/M7/M8 are exercised, and their audit entries asserted, by
 # the patient-data route sweep in test_review_api (it signs in as the administrator).
 _DATA_SWEEP = (
@@ -555,6 +556,36 @@ ROUTES: dict[str, Route] = {
         "a handwritten record's staff-entered index fields",
         ("update documents",),
         tested_in=f"{_DOCUMENTS}::test_handwritten_index_fields_over_http",
+    ),
+    # --------------------------------------------------------- telemedicine (M9)
+    "GET /telemedicine/sessions": Route(
+        Who.ADMIN,
+        "telemedicine sessions and their patients",
+        ("read telemedicine_sessions",),
+        tested_in=_DATA_SWEEP,
+    ),
+    "GET /telemedicine/sessions/{session_id}": Route(
+        Who.ADMIN,
+        "one telemedicine session's patient",
+        ("read telemedicine_sessions",),
+        tested_in=_DATA_SWEEP,
+    ),
+    "POST /telemedicine/sessions": Route(
+        Who.ADMIN,
+        "a telemedicine session on a confirmed appointment",
+        ("create telemedicine_sessions",),
+        tested_in=f"{_TELEMEDICINE}::test_enable_join_and_complete_over_http",
+    ),
+    "POST /telemedicine/sessions/{session_id}/complete": Route(
+        Who.ADMIN,
+        "a closed telemedicine session",
+        ("update telemedicine_sessions",),
+        tested_in=f"{_TELEMEDICINE}::test_enable_join_and_complete_over_http",
+    ),
+    # The join link carries no session: the token is the authority. It redirects to
+    # the provider's room within the time box and audits the disclosure at runtime.
+    "GET /telemedicine/join/{clinic_id}/{token}": Route(
+        Who.PUBLIC, note="follows a time-boxed join link to the video room"
     ),
 }
 

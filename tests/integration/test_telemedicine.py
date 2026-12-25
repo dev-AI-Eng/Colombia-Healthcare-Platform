@@ -1,0 +1,197 @@
+"""M9 telemedicine, against a real PostgreSQL.
+
+The exit criterion is proven here and must fail if the guarantee is removed:
+
+* **A confirmed telemedicine appointment produces a valid, time-boxed join link
+  on both sides.** `enable` refuses an unconfirmed appointment; `join` returns the
+  patient's and the doctor's provider URL only inside the time box, and the link
+  is dead before it opens, after it closes, and once the session is completed.
+
+Every access is audited; the route-level half of that is in
+`test_review_api.py::test_every_patient_data_route_records_an_audit_entry`.
+
+The video provider is deferred to the client's technical spike, so tests use the
+deterministic `FakeVideoProvider`, never a live vendor. Automated patient
+delivery of the link over WhatsApp is a client-side dependency (an approved
+template, and the Art. 24.5 legal question) and is not exercised here.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.timezones import BOGOTA
+from src.scheduling.models import AppointmentStatus
+from src.telemedicine import service
+from src.telemedicine.models import TelemedicineStatus
+from src.telemedicine.provider import FakeVideoProvider
+from tests.integration.factories import appointment, create_graph, scope_client
+
+_PROVIDER = FakeVideoProvider()
+_START = dt.datetime(2026, 6, 1, 9, 0, tzinfo=BOGOTA)
+
+
+async def _count(session: AsyncSession, action: str) -> int:
+    total = await session.scalar(
+        select(func.count())
+        .select_from(text("audit.access_log"))
+        .where(text(f"resource = 'telemedicine_sessions' AND action = '{action}'"))
+    )
+    return total or 0
+
+
+async def _confirmed_appointment(session: AsyncSession, graph, *, start: dt.datetime) -> uuid.UUID:
+    appt = appointment(graph, start, minutes=20, status=AppointmentStatus.CONFIRMED)
+    session.add(appt)
+    await session.flush()
+    return appt.id
+
+
+async def _enable(session: AsyncSession, graph, appointment_id: uuid.UUID):
+    return await service.enable(
+        session,
+        clinic_id=graph.clinic_id,
+        appointment_id=appointment_id,
+        provider=_PROVIDER,
+        now=_START,
+    )
+
+
+def test_fake_provider_is_deterministic() -> None:
+    a = FakeVideoProvider().create_room(reference="appt-1")
+    b = FakeVideoProvider().create_room(reference="appt-1")
+    assert a == b
+    assert a.patient_url != a.doctor_url  # each side gets its own URL
+
+
+async def test_enable_requires_a_confirmed_appointment(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    appt = appointment(graph, _START, status=AppointmentStatus.SCHEDULED)
+    session.add(appt)
+    await session.flush()
+    with pytest.raises(service.NotConfirmed):
+        await _enable(session, graph, appt.id)
+
+
+async def test_enable_creates_a_session_with_two_tokens_and_a_time_box(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+
+    telemedicine = await _enable(session, graph, appointment_id)
+
+    assert telemedicine.status == TelemedicineStatus.SCHEDULED
+    assert telemedicine.patient_token and telemedicine.doctor_token
+    assert telemedicine.patient_token != telemedicine.doctor_token
+    # The link opens 15 minutes before the start and closes 30 after the 20-minute end.
+    assert telemedicine.valid_from == _START - dt.timedelta(minutes=15)
+    assert telemedicine.valid_until == _START + dt.timedelta(minutes=20 + 30)
+    assert await _count(session, "create") >= 1
+
+
+async def test_enable_is_idempotent_per_appointment(session: AsyncSession, staff_context) -> None:
+    graph = await create_graph(session)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    first = await _enable(session, graph, appointment_id)
+    second = await _enable(session, graph, appointment_id)
+    assert first.id == second.id
+
+
+async def test_both_sides_get_a_valid_time_boxed_link(session: AsyncSession, staff_context) -> None:
+    graph = await create_graph(session)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    telemedicine = await _enable(session, graph, appointment_id)
+    during = _START  # inside [start-15, end+30]
+
+    patient = await service.join(
+        session, clinic_id=graph.clinic_id, token=telemedicine.patient_token, now=during
+    )
+    assert patient.side == "patient"
+    assert patient.url == telemedicine.patient_url
+
+    doctor = await service.join(
+        session, clinic_id=graph.clinic_id, token=telemedicine.doctor_token, now=during
+    )
+    assert doctor.side == "doctor"
+    assert doctor.url == telemedicine.doctor_url
+
+    await session.refresh(telemedicine)
+    assert telemedicine.status == TelemedicineStatus.JOINED
+    assert telemedicine.patient_joined_at is not None
+    assert telemedicine.doctor_joined_at is not None
+    assert await _count(session, "disclose") >= 2  # one per side
+
+
+async def test_a_link_is_dead_before_and_after_the_window(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    telemedicine = await _enable(session, graph, appointment_id)
+
+    too_early = telemedicine.valid_from - dt.timedelta(minutes=1)
+    too_late = telemedicine.valid_until + dt.timedelta(minutes=1)
+    for moment in (too_early, too_late):
+        with pytest.raises(service.LinkExpired):
+            await service.join(
+                session, clinic_id=graph.clinic_id, token=telemedicine.patient_token, now=moment
+            )
+
+
+async def test_a_completed_sessions_link_is_dead(session: AsyncSession, staff_context) -> None:
+    graph = await create_graph(session)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    telemedicine = await _enable(session, graph, appointment_id)
+
+    await service.complete(session, clinic_id=graph.clinic_id, session_id=telemedicine.id)
+    assert await _count(session, "update") >= 1
+
+    with pytest.raises(service.LinkExpired):
+        await service.join(
+            session, clinic_id=graph.clinic_id, token=telemedicine.patient_token, now=_START
+        )
+
+
+async def test_an_unknown_token_is_not_found(session: AsyncSession, staff_context) -> None:
+    graph = await create_graph(session)
+    with pytest.raises(service.NotFound):
+        await service.join(session, clinic_id=graph.clinic_id, token="nope", now=_START)
+
+
+async def test_enable_join_and_complete_over_http(
+    session: AsyncSession, client, staff_context
+) -> None:
+    graph = await create_graph(session, hours=True)
+    now = dt.datetime.now(tz=BOGOTA)
+    appointment_id = await _confirmed_appointment(session, graph, start=now)
+    await session.commit()
+    scope_client(client, graph)
+
+    created = client.post("/telemedicine/sessions", json={"appointment_id": str(appointment_id)})
+    assert created.status_code == 201, created.text
+    body = created.json()
+    session_id = body["id"]
+    assert body["status"] == "scheduled"
+    patient_path = "/telemedicine/join/" + body["patient_link"].split("/telemedicine/join/", 1)[1]
+
+    assert client.get(f"/telemedicine/sessions/{session_id}").status_code == 200
+
+    # The patient's link is valid and time-boxed: following it now redirects to the room.
+    hop = client.get(patient_path, follow_redirects=False)
+    assert hop.status_code == 302, hop.text
+    assert "role=patient" in hop.headers["location"]
+
+    done = client.post(f"/telemedicine/sessions/{session_id}/complete")
+    assert done.status_code == 200
+    assert done.json()["status"] == "completed"
+
+    # Once completed, the same link is dead.
+    assert client.get(patient_path, follow_redirects=False).status_code == 410

@@ -35,6 +35,7 @@ import src.identity.models
 import src.registry.models
 import src.scheduling.models
 import src.surgical.models
+import src.telemedicine.models
 import src.wellness.models  # noqa: F401
 from src import bootstrap
 from src.core.config import Settings
