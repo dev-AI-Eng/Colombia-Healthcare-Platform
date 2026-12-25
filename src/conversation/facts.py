@@ -139,8 +139,15 @@ class VerifiedFacts:
     arrive_minutes_early: int | None = None
     #: A sentence the clinic wrote for its confirmations ("bring your exams").
     #: Clinic configuration, not patient or model text, and checked against the
-    #: medical-advice rules when it is loaded.
+    #: medical-advice rules when it is loaded. It may come from the clinic's
+    #: settings or, since M10, from a protocol in the knowledge base.
     clinic_note: str | None = None
+    #: The knowledge-base entry `clinic_note` was drawn from, when it was: M10's
+    #: traceability requirement, so a message stating protocol content can be
+    #: traced to exactly one entry. `None` when the note came from settings or
+    #: there is none. Never rendered and never a token -- an id, like a slot's
+    #: `doctor_id`, carried for provenance of the *decision*, not of the words.
+    clinic_note_id: uuid.UUID | None = None
     #: True when the offered dates are the last group the patient will be
     #: shown: after them comes the closing message, not a third group. Only
     #: which numbered options follow the dates depends on it; it states no

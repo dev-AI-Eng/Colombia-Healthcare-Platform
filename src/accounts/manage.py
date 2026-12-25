@@ -35,12 +35,15 @@ from src.accounts.service import AccountError, Invitation
 from src.audit.context import AccessAction, ActorKind, AuditContext, audit_context
 from src.audit.service import Access, record_access
 from src.channels.cloud import NUMBER_SETTING
+from src.conversation.validator import check_clinic_text
 from src.core.config import get_settings
 from src.core.crypto import blind_index
 from src.core.db import configure_event_loop_policy, dispose_engine, get_sessionmaker
 from src.core.logging import configure_logging
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
+from src.knowledge import repository as knowledge
+from src.knowledge.models import MAX_PROTOCOL_CHARS, ProtocolTopic
 from src.registry.models import Clinic, Location
 from src.scheduling.booking import DURATIONS
 from src.scheduling.models import COMMON_APPOINTMENT_TYPES, AppointmentType
@@ -119,6 +122,39 @@ async def add_appointment_type(
     session.add(AppointmentType(clinic_id=args.clinic, name=name, duration_minutes=args.minutes))
     await session.flush()
     print(f"{name}: {args.minutes} minutes")
+
+
+async def add_protocol(session: AsyncSession, args: argparse.Namespace, now: datetime) -> None:
+    """A clinic's confirmation protocol for the knowledge base (M10), until the admin dashboard
+    (M11) has a screen for it. The content is the clinic's own wording, added to its
+    confirmations; a clinic edits its own there once the screen exists."""
+    if await session.get(Clinic, args.clinic) is None:
+        raise AccountError(f"No clinic {args.clinic}.")
+    content = " ".join(args.content.split())
+    if not content:
+        raise AccountError("The protocol needs content.")
+    if len(content) > MAX_PROTOCOL_CHARS:
+        raise AccountError(f"The content is at most {MAX_PROTOCOL_CHARS} characters.")
+    # Refused here rather than stored and silently dropped at send time: medical advice or a
+    # clinical-preparation instruction never reaches a patient (rule 5), and the operator should
+    # learn that now, not wonder later why the protocol never shows.
+    refused = check_clinic_text(content)
+    if refused:
+        labels = ", ".join(dict.fromkeys(finding.detail for finding in refused))
+        raise AccountError(
+            f"That content would be dropped as {labels}: a protocol may not give medical advice "
+            "or a clinical-preparation instruction."
+        )
+    await apply_clinic_scope(session, ClinicScope(clinic_id=args.clinic))
+    title = " ".join(args.title.split()) if args.title else "Nota de confirmación"
+    protocol = await knowledge.set_protocol(
+        session,
+        clinic_id=args.clinic,
+        topic=ProtocolTopic.CONFIRMATION,
+        title=title,
+        content=content,
+    )
+    print(f"{ProtocolTopic.CONFIRMATION.value} protocol {protocol.id}: {content}")
 
 
 async def _invite(
@@ -287,6 +323,13 @@ def _parser() -> argparse.ArgumentParser:
     kind.add_argument("--name", required=True)
     kind.add_argument("--minutes", type=int, default=20, help="its usual length, 10 to 60")
 
+    protocol = commands.add_parser(
+        "add-protocol", help="a clinic's confirmation note in the knowledge base (M10)"
+    )
+    protocol.add_argument("--clinic", type=uuid.UUID, required=True)
+    protocol.add_argument("--content", required=True, help="the clinic's own wording, verbatim")
+    protocol.add_argument("--title", default="", help="a short label for staff")
+
     restore = commands.add_parser("restore-access", help="an administrator who lost access")
     restore.add_argument("--email", required=True)
     restore.add_argument(
@@ -308,6 +351,7 @@ async def _run(args: argparse.Namespace) -> None:
     actions: dict[str, Callable[..., Awaitable[Invitation | None]]] = {
         "create-clinic": create_clinic,
         "add-appointment-type": add_appointment_type,
+        "add-protocol": add_protocol,
         "connect-whatsapp": connect_whatsapp,
         "invite": invite,
         "restore-access": restore_access,

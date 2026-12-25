@@ -110,7 +110,9 @@ def test_the_registry_is_the_whole_reach() -> None:
     import somewhere. `move_to_offered_slot` is the fifth: it completes the
     reschedule a patient starts by picking one of the times `hold_slot` held,
     which Rev3's M3 exit criterion requires end to end. The sixth,
-    `withdraw_messaging_consent`, is the write behind a patient's opt-out."""
+    `withdraw_messaging_consent`, is the write behind a patient's opt-out. The
+    seventh, `lookup_protocol`, is M10's read into the clinic protocol knowledge
+    base -- an additional verified source, gated like every other fact."""
     assert set(tools.REGISTRY) == {
         "confirm_appointment",
         "cancel_appointment",
@@ -119,6 +121,7 @@ def test_the_registry_is_the_whole_reach() -> None:
         "move_to_offered_slot",
         "record_offer_round",
         "withdraw_messaging_consent",
+        "lookup_protocol",
     }
 
 
