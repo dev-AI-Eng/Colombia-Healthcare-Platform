@@ -25,13 +25,6 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateTable
 
-import src.audit.models
-import src.channels.models
-import src.identity.models
-import src.registry.models
-import src.scheduling.models
-import src.surgical.models
-import src.wellness.models  # noqa: F401
 from src import bootstrap
 from src.core.config import Settings
 from src.core.db import Base

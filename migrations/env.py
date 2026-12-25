@@ -17,14 +17,6 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 # Importing the model modules registers every table on Base.metadata.
-import src.audit.models
-import src.channels.models
-import src.identity.models
-import src.onboarding.models
-import src.registry.models
-import src.scheduling.models
-import src.surgical.models
-import src.wellness.models  # noqa: F401
 from src.core.config import get_settings
 from src.core.db import Base, configure_event_loop_policy
 

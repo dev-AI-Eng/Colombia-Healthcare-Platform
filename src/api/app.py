@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.api import health
+from src.api.documents import router as documents_router
 from src.api.middleware import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
@@ -34,7 +35,7 @@ MAX_REQUEST_BODY_BYTES = 1_000_000
 
 #: The exact paths that receive a file rather than a JSON body. Matched exactly,
 #: so the JSON sub-routes under `/onboarding/uploads/...` stay bounded.
-UPLOAD_PATHS = ("/onboarding/uploads", "/onboarding/upload")
+UPLOAD_PATHS = ("/onboarding/uploads", "/onboarding/upload", "/documents")
 
 #: Host headers the review surface answers to. A browser reaching loopback from
 #: another origin sends that origin's name, so the name is what rejects it.
@@ -123,6 +124,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(review_router)
     app.include_router(onboarding_router)
+    app.include_router(documents_router)
     app.include_router(surgical_router)
     app.include_router(wellness_router)
     app.include_router(whatsapp_router)

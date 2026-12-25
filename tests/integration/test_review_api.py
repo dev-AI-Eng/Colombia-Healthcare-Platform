@@ -22,8 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.models import AccessLogEntry
 from src.core.config import Settings
+from src.core.crypto import encrypt_bytes
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
+from src.documents.models import Document, DocumentKind, DocumentStatus
 from src.registry.models import Patient
 from src.scheduling.models import (
     AppointmentStatus,
@@ -53,7 +55,10 @@ PATIENT_DATA_ROUTES = re.compile(
     # so they are deliberately not matched -- only the waitlist and a surgery do.
     r"^(/review/(patients|appointments|consents|phone-bindings|escalations|reports)"
     r"|/surgical/(waitlist|surgeries)"
-    r"|/wellness/(checkins))"
+    r"|/wellness/(checkins)"
+    # Every documents GET serves a clinical record: the list, one document's
+    # metadata, its proposed matches, and the decrypted file download.
+    r"|/documents)"
 )
 
 
@@ -163,9 +168,24 @@ async def test_every_patient_data_route_records_an_audit_entry(
             status=WellnessStatus.SCHEDULED,
         )
     )
+    # A linked, OCR-read document so the list, detail, matches and download routes
+    # all return data. The OCR text carries the patient's own document number, so
+    # the matches route proposes them (DOCUMENT is this patient's cédula).
+    document = Document(
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        kind=DocumentKind.TYPED,
+        status=DocumentStatus.LINKED,
+        mime_type="image/png",
+        original_filename="historia.png",
+        content_encrypted=encrypt_bytes(b"scanned-page"),
+        ocr_text=f"Historia clinica. Documento: {DOCUMENT}",
+    )
+    session.add(document)
     await session.commit()
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
     surgery_id = surgery.id
+    document_id = document.id
     paths = [
         path
         for path, operations in client.get("/openapi.json").json()["paths"].items()
@@ -175,7 +195,10 @@ async def test_every_patient_data_route_records_an_audit_entry(
 
     for template in paths:
         path = template.format(
-            patient_id=graph.patient_id, appointment_id=appointment_id, surgery_id=surgery_id
+            patient_id=graph.patient_id,
+            appointment_id=appointment_id,
+            surgery_id=surgery_id,
+            document_id=document_id,
         )
         before = await _audit_count(session)
         response = client.get(path, params=REQUIRED_PARAMS.get(template, {}))

@@ -153,6 +153,11 @@ class Settings(BaseSettings):
     text_to_speech_base_url: str = ""
     text_to_speech_model: str = ""
     text_to_speech_voice: str = ""
+    #: The document OCR engine (M8). A vision model reached through the OpenAI-compatible
+    #: SDK; no key or model means OCR is unavailable and typed pages cannot be read.
+    document_ocr_api_key: SecretStr = SecretStr("")
+    document_ocr_base_url: str = ""
+    document_ocr_model: str = ""
 
     @property
     def mapping_llm_available(self) -> bool:
