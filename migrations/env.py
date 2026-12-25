@@ -24,6 +24,7 @@ import src.core.ops
 import src.documents.models
 import src.exports.models
 import src.identity.models
+import src.knowledge.models
 import src.onboarding.models
 import src.registry.models
 import src.scheduling.models

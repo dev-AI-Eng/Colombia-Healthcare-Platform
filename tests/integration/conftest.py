@@ -43,6 +43,8 @@ _TABLES = (
     "app.wellness_checkins",
     # Telemedicine (M9): references appointments and patients, so before both.
     "app.telemedicine_sessions",
+    # Clinic protocols (M10): reference only clinics, so any time before them.
+    "app.clinic_protocols",
     # Surgical (M6): children before the rows they reference.
     "app.surgery_approvals",
     "app.surgery_supplies",

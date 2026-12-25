@@ -32,9 +32,12 @@ from typing import Final
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.conversation.facts import FactsBuilder
+from src.conversation.validator import check_clinic_text
 from src.core.timezones import BOGOTA
 from src.identity import repository as identity
 from src.identity.models import ConsentPurpose
+from src.knowledge import repository as knowledge
+from src.knowledge.models import ProtocolTopic
 from src.scheduling import booking, offers
 from src.scheduling.availability import MAX_HORIZON_DAYS
 from src.scheduling.events import ACTOR_PATIENT, record_offer
@@ -395,6 +398,42 @@ async def withdraw_messaging_consent(
     return ToolResult(ok=True, facts=FactsBuilder(), detail="" if revoked else "none_live")
 
 
+async def lookup_protocol(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    topic: ProtocolTopic,
+) -> ToolResult:
+    """Draw on the clinic's protocol for a topic, as a verified source (M10).
+
+    The generator's reach into the knowledge base (ADR-02, extended): a protocol
+    is one more thing the *clinic* said, carried into a message as `clinic_note`
+    and gated exactly like every other verified fact. The topic is chosen by the
+    graph from the kind of message it is composing, never from the patient's
+    words (rule 3), which is why it is a closed `ProtocolTopic` and not a string.
+
+    Rule 5 covers what a clinic configures as much as what a model writes, so the
+    content is run through `check_clinic_text` here, once: a protocol carrying
+    medical advice or a clinical-preparation instruction is **dropped** rather
+    than sent, and the message goes out without it instead of every message for
+    the clinic being refused at the gate. `detail` then names the rules it broke,
+    for the graph to log; it is empty when the protocol is used.
+
+    On success the facts carry the content and the entry's id, so the message
+    that states the content traces to exactly one entry (M10's exit criterion).
+    """
+    protocol = await knowledge.protocol_for(session, clinic_id=clinic_id, topic=topic)
+    facts = FactsBuilder()
+    if protocol is None:
+        return ToolResult(ok=True, facts=facts, detail="none")
+    refused = check_clinic_text(protocol.content)
+    if refused:
+        labels = ",".join(dict.fromkeys(finding.detail for finding in refused))
+        return ToolResult(ok=True, facts=facts, detail=f"dropped:{labels}")
+    facts.set(clinic_note=protocol.content, clinic_note_id=protocol.id)
+    return ToolResult(ok=True, facts=facts)
+
+
 def _minutes(start: dt.datetime | None, end: dt.datetime | None) -> int:
     if start is None or end is None:
         return 0
@@ -412,6 +451,7 @@ REGISTRY: Final[dict[str, Callable[..., object]]] = {
     "move_to_offered_slot": move_to_offered_slot,
     "record_offer_round": record_offer_round,
     "withdraw_messaging_consent": withdraw_messaging_consent,
+    "lookup_protocol": lookup_protocol,
 }
 
 #: Statuses a confirm may act on. Checked by the graph before the tool runs, so

@@ -58,6 +58,7 @@ from src.identity.models import (
     EvidenceKind,
     PhoneBinding,
 )
+from src.knowledge.models import ClinicProtocol, ProtocolTopic
 from src.registry.models import Clinic, Doctor, DocumentType, Location, Patient
 from src.scheduling.availability import colombian_holidays
 from src.scheduling.models import (
@@ -271,6 +272,19 @@ async def seed_synthetic_data(
     # policies reject each insert, so the scope is bound before the first child
     # row and lasts for the rest of this transaction.
     await apply_clinic_scope(session, ClinicScope(clinic_id=clinic.id))
+
+    # The clinic's confirmation protocol (M10): clinic-authored wording the agent
+    # adds to its confirmations, drawn from the knowledge base and gated like any
+    # other verified fact. Benign on purpose -- a note, never medical advice --
+    # so the demo confirmation shows it instead of it being dropped.
+    session.add(
+        ClinicProtocol(
+            clinic_id=clinic.id,
+            topic=ProtocolTopic.CONFIRMATION,
+            title="Nota de confirmación",
+            content="Recuerde traer su documento de identidad el día de su cita.",
+        )
+    )
 
     location = Location(
         clinic_id=clinic.id, name="Sede Principal", address="Calle 100 # 15-20, Bogotá"

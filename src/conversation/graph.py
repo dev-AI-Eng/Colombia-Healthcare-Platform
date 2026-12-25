@@ -102,6 +102,7 @@ from src.core.logging import get_logger
 from src.core.ops import Signal, signal
 from src.core.timezones import BOGOTA
 from src.identity.models import Consent, ConsentPurpose, PhoneBinding
+from src.knowledge.models import ProtocolTopic
 from src.registry import repository as registry
 from src.scheduling import booking, offers
 from src.scheduling.events import CHANNEL_SIMULATOR
@@ -742,11 +743,45 @@ async def _location_facts(
 async def _clinic_facts(
     state: ConversationState, deps: Dependencies
 ) -> tuple[FactsBuilder, dict[str, Any]]:
-    """The clinic's details and settings, plus the patient's own first name."""
+    """The clinic's details and settings, plus the patient's own first name.
+
+    The clinic note (the sentence a confirmation ends with) comes from the
+    knowledge base when the clinic has authored a protocol for it (M10), and
+    from the clinic's settings otherwise. Drawing on the protocol is a verified
+    tool source (ADR-02, extended): `lookup_protocol` has already gated the
+    content and, when it used a protocol, named the entry, so the message that
+    states it traces to that entry.
+    """
     builder, config = await appointment_facts.clinic_facts(
         deps.session, clinic_id=state["clinic_id"]
     )
     builder.set(patient_given_name=state["patient"].given_name)
+
+    protocol = await tools.lookup_protocol(
+        deps.session, clinic_id=state["clinic_id"], topic=ProtocolTopic.CONFIRMATION
+    )
+    drawn = protocol.facts.build()
+    if drawn.clinic_note is not None:
+        # The protocol wins over the settings note: it is the clinic's structured
+        # store, and its id is what makes the message traceable to one entry.
+        builder.set(clinic_note=drawn.clinic_note, clinic_note_id=drawn.clinic_note_id)
+        log.info(
+            "protocol_referenced",
+            clinic_id=str(state["clinic_id"]),
+            protocol_id=str(drawn.clinic_note_id),
+            topic=ProtocolTopic.CONFIRMATION.value,
+        )
+    elif protocol.detail.startswith("dropped:"):
+        # Clinic-authored, but it carried medical advice or a preparation
+        # instruction, so it was dropped before rendering. The labels, never the
+        # text: the clinic owns the wording and the log is where it finds out why
+        # its protocol was not used (mirrors `clinic_note_dropped`).
+        log.warning(
+            "clinic_protocol_dropped",
+            clinic_id=str(state["clinic_id"]),
+            topic=ProtocolTopic.CONFIRMATION.value,
+            refused=protocol.detail.removeprefix("dropped:"),
+        )
     return builder, config
 
 

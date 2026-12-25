@@ -32,6 +32,7 @@ from src.conversation.generator import generate as model_generate
 from src.conversation.graph import (
     _STOP_REPLIES,
     CLINIC_PHONE_SETTING,
+    DEFAULT_CONFIRMATION_NOTE,
     Dependencies,
     build_graph,
 )
@@ -50,6 +51,7 @@ from src.identity.models import (
     EvidenceKind,
     PhoneBinding,
 )
+from src.knowledge.models import ClinicProtocol, ProtocolTopic
 from src.registry.models import Clinic, Doctor, DocumentType, Location, Patient
 from src.scheduling import booking, reminders
 from src.scheduling.models import (
@@ -235,6 +237,82 @@ async def test_a_patient_confirms_and_the_appointment_is_confirmed(
 
     await session.refresh(held)
     assert held.status is AppointmentStatus.CONFIRMED
+
+
+# ------------------------------------------- M10: clinic protocol knowledge base
+
+
+async def test_a_confirmation_states_the_clinic_protocol_and_traces_to_the_entry(
+    session: AsyncSession,
+) -> None:
+    """M10's exit criterion, end to end: a confirmation that states protocol
+    content passed the whole gate (it was sent, `stop` is None) and is traceable
+    to exactly one knowledge-base entry.
+
+    The protocol content is a verified fact (ADR-02, extended): the generator
+    never writes it, code renders it into the message, and it is gated like every
+    other fact -- here it reached the patient only because it resolved."""
+    graph = await _clinic_with_patient(session)
+    protocol = ClinicProtocol(
+        clinic_id=graph.clinic_id,
+        topic=ProtocolTopic.CONFIRMATION,
+        title="Nota de confirmación",
+        content="Recuerde traer su documento de identidad.",
+    )
+    session.add(protocol)
+    held = appointment(
+        graph,
+        at(3, 10, 30),
+        status=AppointmentStatus.HOLD,
+        expires_at=dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=15),
+    )
+    session.add(held)
+    await session.flush()
+
+    result = await _run(session, graph, "Si, confirmo")
+
+    assert result["stop"] is None, "the confirmation must be sent, gate included"
+    assert "documento de identidad" in result["outbound_text"], (
+        "the protocol content must reach the patient"
+    )
+    facts = result["verified_facts"]
+    assert facts.clinic_note == protocol.content
+    # Traceable to the specific entry: the exit criterion's second half.
+    assert facts.clinic_note_id == protocol.id
+
+
+async def test_a_protocol_with_medical_advice_never_reaches_the_patient(
+    session: AsyncSession,
+) -> None:
+    """Rule 5, through the knowledge base: a protocol carrying a dosage is dropped
+    before rendering, so the confirmation goes out with the clinic's default note
+    instead and is traceable to no entry. The content never reaches a patient."""
+    graph = await _clinic_with_patient(session)
+    session.add(
+        ClinicProtocol(
+            clinic_id=graph.clinic_id,
+            topic=ProtocolTopic.CONFIRMATION,
+            title="Mala",
+            content="Tome dos tabletas de ibuprofeno antes de venir.",
+        )
+    )
+    held = appointment(
+        graph,
+        at(3, 10, 30),
+        status=AppointmentStatus.HOLD,
+        expires_at=dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=15),
+    )
+    session.add(held)
+    await session.flush()
+
+    result = await _run(session, graph, "Si, confirmo")
+
+    assert result["stop"] is None
+    assert "ibuprofeno" not in result["outbound_text"]
+    assert "tabletas" not in result["outbound_text"]
+    facts = result["verified_facts"]
+    assert facts.clinic_note == DEFAULT_CONFIRMATION_NOTE, "the settings note is used instead"
+    assert facts.clinic_note_id is None, "a dropped protocol traces to no entry"
 
 
 async def test_a_patient_cancels_and_the_slot_is_freed(session: AsyncSession) -> None:
