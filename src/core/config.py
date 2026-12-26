@@ -85,8 +85,8 @@ class Settings(BaseSettings):
     # ADR-11 / ADR-15 gate. While false, only synthetic data may be processed.
     allow_real_patient_data: bool = False
 
-    # Where people open the dashboard. Only the operator command uses it, to print the
-    # activation link of a new account.
+    # Where people open the dashboard. The operator command prints the
+    # activation link of a new account with it, and telemedicine its join links.
     app_base_url: str = "http://localhost:3000"
 
     # Outside synthetic-data mode: the Host names the API answers to, comma separated

@@ -147,7 +147,8 @@ class UnhandledErrorMiddleware:
             _log.error(
                 "unhandled_exception",
                 request_id=request_id,
-                path=scope.get("path"),
+                # The route, not the address: a join link carries its key in the path.
+                path=getattr(scope.get("route"), "path", None) or scope.get("path"),
                 error_type=type(exc).__name__,
                 response_started=response_started,
                 exc_info=exc,

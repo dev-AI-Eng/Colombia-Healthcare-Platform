@@ -32,7 +32,8 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp \?.* "?"
+				# The token of a consultation link is a key too, and it is in the path.
+				request>uri regexp (/telemedicine/join/)[^?]*|\?.* "$1?"
 				request>headers>Referer delete
 				request>headers>Next-Url delete
 			}
@@ -52,9 +53,9 @@
 	}
 
 	handle {
-		# The spreadsheet of a clinic is the only large thing anybody sends.
-		@file path /import /import/*
-		@form not path /import /import/*
+		# A clinic's spreadsheet and a scanned document are the only large things anybody sends.
+		@file path /import /import/* /documents
+		@form not path /import /import/* /documents
 		request_body @file {
 			max_size 52MB
 		}

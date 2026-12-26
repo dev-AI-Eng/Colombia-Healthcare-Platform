@@ -45,6 +45,17 @@ def test_500_response_keeps_request_id_and_security_headers() -> None:
     assert response.headers["Cache-Control"] == "no-store"
 
 
+def test_a_failure_is_logged_by_its_route_and_not_by_the_key_in_its_address(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _client_with_failing_commit() as client:
+        client.get("/telemedicine/join/00000000-0000-4000-8000-000000000000/the-key")
+    log = capsys.readouterr().out
+    assert "unhandled_exception" in log
+    assert '/{token}"' in log
+    assert "the-key" not in log
+
+
 def test_openapi_document_is_not_served_outside_synthetic_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
