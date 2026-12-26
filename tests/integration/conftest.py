@@ -48,6 +48,7 @@ _TABLES = (
     # Surgical (M6): children before the rows they reference.
     "app.surgery_approvals",
     "app.surgery_supplies",
+    "app.surgery_doctors",
     "app.surgeries",
     "app.anesthesiologists",
     "app.operating_rooms",

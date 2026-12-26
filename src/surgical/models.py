@@ -4,8 +4,10 @@ ADR-12: surgical scheduling is its own bounded module that reuses the core
 scheduling primitives rather than being bolted onto outpatient appointments. The
 primitive it reuses is ADR-16's exclusion constraint. An outpatient appointment
 is exclusive per doctor; a surgery is exclusive per *resource* -- the room, the
-anaesthesiologist and the surgeon -- so this module carries three exclusion
-constraints with the same shape as `appointments`' one. The architecture is
+anaesthesiologist, the surgeon and the patient -- so this module carries an exclusion
+constraint for each, with the same shape as `appointments`' one. A constraint compares a
+column with itself, so one more, over `surgery_doctors`, is what stops a doctor being
+the surgeon in one room and the anaesthesiologist in another. The architecture is
 explicit that M6's conflicts must be "structurally impossible rather than
 validated in the interface", which is exactly what the database constraint buys
 and application validation does not.
@@ -195,6 +197,17 @@ class Surgery(Base):
             using="gist",
             where=text(f"during IS NOT NULL AND status IN {_ACTIVE_SQL}"),
         ),
+        ExcludeConstraint(
+            ("patient_id", "="),
+            ("during", "&&"),
+            name="no_overlapping_patient",
+            using="gist",
+            where=text(f"during IS NOT NULL AND status IN {_ACTIVE_SQL}"),
+        ),
+        # Two approvals by one person would not be two.
+        CheckConstraint(
+            "surgeon_id <> anesthesiologist_id", name="surgeon_is_not_anesthesiologist"
+        ),
         # A scheduled or confirmed surgery must hold all three resources and a
         # time; a requested one holds none. This keeps the two states honest and
         # lets the exclusion predicates trust that an active row has a `during`.
@@ -234,6 +247,39 @@ class Surgery(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SurgeryDoctor(Base):
+    """A doctor of an active surgery, in either role: what one exclusion constraint can compare.
+
+    Written only by the trigger `surgery_doctors_follow` (migration 0035). The runtime role
+    reads it and cannot write it.
+    """
+
+    __tablename__ = "surgery_doctors"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["clinic_id", "surgery_id"],
+            ["app.surgeries.clinic_id", "app.surgeries.id"],
+            name="fk_surgery_doctors_clinic_id_surgery_id_surgeries",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["clinic_id", "doctor_id"],
+            ["app.doctors.clinic_id", "app.doctors.id"],
+            name="fk_surgery_doctors_clinic_id_doctor_id_doctors",
+        ),
+        ExcludeConstraint(
+            ("doctor_id", "="), ("during", "&&"), name="no_overlapping_doctor", using="gist"
+        ),
+        Index("ix_surgery_doctors_clinic_id", "clinic_id"),
+        {"schema": "app"},
+    )
+
+    surgery_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    doctor_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("app.clinics.id"))
+    during: Mapped[Range[datetime]] = mapped_column(TSTZRANGE)
 
 
 class SurgeryApproval(Base):

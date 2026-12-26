@@ -2,7 +2,8 @@
 
 Every rule the milestone's definition of done names lives here or in the schema:
 
-* **Room and anaesthesiologist conflicts are structurally impossible.** That is
+* **Room, doctor and patient conflicts are structurally impossible**, and the surgeon is
+  never the anaesthesiologist of the same operation or of another at that hour. That is
   the schema's job, not this module's: `schedule` simply inserts, and a clash is
   the database raising `exclusion_violation` (23P01) or `deadlock_detected`
   (40P01), which becomes `ResourceTaken`. The check is the constraint, so no code
@@ -12,7 +13,7 @@ Every rule the milestone's definition of done names lives here or in the schema:
   refuses unless both the surgeon and the anaesthesiologist have signed, and
   unless every checklist line is checked.
 * **Night-shift surgeries are rejected unless they are emergencies.** `schedule`
-  checks the local start hour against the night window.
+  refuses a routine or urgent one that takes any part of 19:00 to 06:00.
 
 Automatic anaesthesiologist assignment picks, from the clinic's roster, one who
 is free for the requested span; the exclusion constraint is still the final
@@ -23,9 +24,9 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, time
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,18 +42,18 @@ from src.surgical.models import (
     OperatingRoom,
     Surgery,
     SurgeryApproval,
+    SurgeryDoctor,
     SurgeryPriority,
     SurgeryStatus,
     SurgerySupply,
 )
 
-#: The night shift, in Colombian local time. A surgery whose start falls at or
-#: after 19:00 or before 06:00 may only be scheduled when it is an emergency.
-NIGHT_START_HOUR = 19
-NIGHT_END_HOUR = 6
+#: The night shift, in Colombian local time: 19:00 to 06:00. A surgery that takes any part of
+#: it may only be scheduled when it is an emergency.
+DAY_START = time(6)
+DAY_END = time(19)
 
-#: SQLSTATEs that mean another transaction took the room, anaesthesiologist or
-#: surgeon first -- the same lost-race set `scheduling.booking` turns into an
+#: SQLSTATEs that mean the room, a doctor or the patient is already taken for that span -- the same lost-race set `scheduling.booking` turns into an
 #: outcome. 23P01 is the exclusion constraint; 40P01 is two inserts deadlocking.
 _LOST_RACE_SQLSTATES = frozenset({"23P01", "40P01"})
 
@@ -66,10 +67,12 @@ class SurgicalError(Exception):
 
 
 class ResourceTaken(SurgicalError):
-    """The room, the anaesthesiologist or the surgeon is busy for that span."""
+    """The room, the anaesthesiologist, the surgeon or the patient is busy for that span."""
 
     def __init__(self) -> None:
-        super().__init__("Ese quirófano, anestesiólogo o cirujano ya está ocupado en ese horario.")
+        super().__init__(
+            "Ese quirófano, anestesiólogo, cirujano o paciente ya está ocupado en ese horario."
+        )
 
 
 class NoAnesthesiologistAvailable(SurgicalError):
@@ -84,8 +87,8 @@ class NightShiftRestricted(SurgicalError):
 
     def __init__(self) -> None:
         super().__init__(
-            "Entre las 7:00 p. m. y las 6:00 a. m. solo puede empezar una emergencia. "
-            "Elija otro horario."
+            "Entre las 7:00 p. m. y las 6:00 a. m. solo se puede programar una emergencia. "
+            "Elija un horario que empiece y termine de día."
         )
 
 
@@ -124,10 +127,11 @@ class NameTaken(SurgicalError):
         super().__init__("Ya hay un quirófano con ese nombre.")
 
 
-def _is_night(start: datetime) -> bool:
-    """Whether a start time falls in the Colombian night shift."""
-    hour = start.astimezone(BOGOTA).hour
-    return hour >= NIGHT_START_HOUR or hour < NIGHT_END_HOUR
+def _touches_night(start: datetime, end: datetime) -> bool:
+    """Whether any part of the span falls in the night shift. Ending at 19:00 sharp does not."""
+    start, end = start.astimezone(BOGOTA), end.astimezone(BOGOTA)
+    by_day = start.date() == end.date() and start.time() >= DAY_START and end.time() <= DAY_END
+    return not by_day
 
 
 async def _require_doctor(
@@ -245,30 +249,25 @@ async def request_surgery(
 
 
 async def _free_anesthesiologist(
-    session: AsyncSession, *, clinic_id: uuid.UUID, during: Range[datetime]
+    session: AsyncSession, *, clinic_id: uuid.UUID, surgeon_id: uuid.UUID, during: Range[datetime]
 ) -> uuid.UUID | None:
-    """One rostered anaesthesiologist with no active surgery overlapping `during`.
+    """One rostered anaesthesiologist, not the surgeon, in no active surgery overlapping `during`
+    in either role.
 
     The exclusion constraint is still the authority at insert time; this only
     avoids picking someone obviously busy. Longest-idle first would need a last
     assigned time; roster order is enough for the milestone.
     """
-    clash = (
-        select(Surgery.id)
-        .where(
-            Surgery.clinic_id == clinic_id,
-            Surgery.anesthesiologist_id == Anesthesiologist.doctor_id,
-            Surgery.status.in_(ACTIVE_STATUSES),
-            Surgery.during.op("&&")(during),
-        )
-        .correlate(Anesthesiologist)
+    busy = select(SurgeryDoctor.doctor_id).where(
+        SurgeryDoctor.clinic_id == clinic_id, SurgeryDoctor.during.op("&&")(during)
     )
     statement = (
         select(Anesthesiologist.doctor_id)
         .where(
             Anesthesiologist.clinic_id == clinic_id,
             Anesthesiologist.active.is_(True),
-            ~exists(clash),
+            Anesthesiologist.doctor_id != surgeon_id,
+            Anesthesiologist.doctor_id.not_in(busy),
         )
         .order_by(Anesthesiologist.created_at, Anesthesiologist.doctor_id)
         .limit(1)
@@ -289,9 +288,9 @@ async def schedule(
     """Take a requested surgery off the waitlist into a room at a time.
 
     Assigns an anaesthesiologist automatically when one is not named. Rejects a
-    night-shift slot for a non-emergency. A room, anaesthesiologist or surgeon
-    already booked for an overlapping span raises `ResourceTaken` -- the database
-    refuses the overlap, this does not re-check it.
+    span that touches the night shift for a non-emergency. A room, doctor (in either role)
+    or patient already in surgery for an overlapping span raises `ResourceTaken` -- the
+    database refuses the overlap, this does not re-check it.
     """
     surgery = await session.scalar(
         select(Surgery)
@@ -305,7 +304,8 @@ async def schedule(
 
     if (
         during.lower is not None
-        and _is_night(during.lower)
+        and during.upper is not None
+        and _touches_night(during.lower, during.upper)
         and surgery.priority != SurgeryPriority.EMERGENCY
     ):
         raise NightShiftRestricted()
@@ -337,22 +337,23 @@ async def schedule(
         )
         if rostered is None:
             raise NotFound("Ese médico no está en el equipo de anestesiología.")
+        if anesthesiologist_id == surgery.surgeon_id:
+            raise NotSchedulable("El cirujano no puede ser también el anestesiólogo. Elija otro.")
     else:
         anesthesiologist_id = await _free_anesthesiologist(
-            session, clinic_id=clinic_id, during=during
+            session, clinic_id=clinic_id, surgeon_id=surgery.surgeon_id, during=during
         )
         if anesthesiologist_id is None:
             raise NoAnesthesiologistAvailable()
 
-    surgery.room_id = room_id
-    surgery.anesthesiologist_id = anesthesiologist_id
-    surgery.during = during
-    surgery.status = SurgeryStatus.SCHEDULED
-
-    # A SAVEPOINT so a lost race rolls back only this change, not the audit entry
-    # written next or anything the caller did before.
+    # A SAVEPOINT so a lost race rolls back only this change, not anything the caller did
+    # before. The change is made inside it: `begin_nested` flushes what is pending first.
     try:
         async with session.begin_nested():
+            surgery.room_id = room_id
+            surgery.anesthesiologist_id = anesthesiologist_id
+            surgery.during = during
+            surgery.status = SurgeryStatus.SCHEDULED
             await session.flush()
     except DBAPIError as error:
         state = getattr(error.orig, "sqlstate", None)

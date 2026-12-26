@@ -22,7 +22,7 @@ from src.documents import service as documents
 from src.documents.models import Document, DocumentKind
 from src.identity.models import Consent, ConsentPurpose, PhoneBinding
 from src.registry import repository as registry
-from src.registry.models import Patient, PatientDeletionReason
+from src.registry.models import Doctor, Patient, PatientDeletionReason
 from src.scheduling.models import Appointment, AppointmentStatus, Escalation, EscalationReason
 from src.surgical.models import OperatingRoom, Surgery, SurgeryPriority, SurgeryStatus
 from src.wellness.models import WellnessCheckin, WellnessStatus
@@ -210,14 +210,15 @@ async def test_time_still_reserved_refuses_it_and_changes_nothing(
         session.add(appointment(graph, at(5, 9)))
     else:
         room = OperatingRoom(clinic_id=graph.clinic_id, name="Quirófano 1")
-        session.add(room)
+        other = Doctor(clinic_id=graph.clinic_id, full_name="Ana Ruiz", specialty="Anestesiología")
+        session.add_all([room, other])
         await session.flush()
         session.add(
             _surgery(
                 graph,
                 status=SurgeryStatus.SCHEDULED,
                 room_id=room.id,
-                anesthesiologist_id=graph.doctor_id,
+                anesthesiologist_id=other.id,
                 during=Range(at(5, 9), at(5, 11), bounds="[)"),
             )
         )

@@ -6,7 +6,9 @@ removed:
 * a surgery cannot be confirmed without both approvals and a complete checklist;
 * room, anaesthesiologist and surgeon conflicts are refused by the database, not
   by application logic -- shown by a raw insert that bypasses the service;
-* a night-shift surgery is refused unless it is an emergency.
+* nobody is in two operations at once, whatever their role, and one person never signs both
+  approvals;
+* a surgery that takes any part of the night shift is refused unless it is an emergency.
 
 Plus automatic anaesthesiologist assignment and the priority-then-arrival
 waitlist order the architecture requires over a strict FIFO.
@@ -14,24 +16,27 @@ waitlist order the architecture requires over a strict FIFO.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import Range
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.models import AccessLogEntry
+from src.core.crypto import blind_index
 from src.core.timezones import BOGOTA
-from src.registry.models import Doctor
+from src.registry.models import Doctor, DocumentType, Patient
 from src.surgical import service
 from src.surgical.models import (
     Anesthesiologist,
     ApprovalRole,
     OperatingRoom,
     Surgery,
+    SurgeryDoctor,
     SurgeryPriority,
     SurgeryStatus,
 )
@@ -51,6 +56,20 @@ async def _surgeon(session: AsyncSession, graph, name: str) -> uuid.UUID:
     session.add(doctor)
     await session.flush()
     return doctor.id
+
+
+async def _patient(session: AsyncSession, graph, number: str = "52000111") -> uuid.UUID:
+    patient = Patient(
+        clinic_id=graph.clinic_id,
+        document_type=DocumentType.CC,
+        document_number=number,
+        document_number_bidx=blind_index(number),
+        given_names="Luis",
+        family_names="Rojas",
+    )
+    session.add(patient)
+    await session.flush()
+    return patient.id
 
 
 async def _anesthesiologist(session: AsyncSession, graph, name: str) -> uuid.UUID:
@@ -149,7 +168,7 @@ async def test_room_conflict_is_refused(session: AsyncSession, staff_context) ->
 async def test_room_conflict_is_structural(session: AsyncSession, staff_context) -> None:
     """A raw insert bypassing the service is still refused by the database.
 
-    This is the exit criterion's "not just UI validation": distinct surgeons and
+    This is the exit criterion's "not just UI validation": distinct surgeons, patients and
     anaesthesiologists isolate the room as the only shared resource, so only the
     room exclusion constraint can reject the second row.
     """
@@ -177,7 +196,7 @@ async def test_room_conflict_is_structural(session: AsyncSession, staff_context)
     session.add(
         Surgery(
             clinic_id=graph.clinic_id,
-            patient_id=graph.patient_id,
+            patient_id=await _patient(session, graph),
             surgeon_id=surgeon_two,
             specialty="Ortopedia",
             priority=SurgeryPriority.ROUTINE,
@@ -215,7 +234,7 @@ async def test_auto_assignment_picks_a_free_anesthesiologist(
     second = await service.request_surgery(
         session,
         clinic_id=graph.clinic_id,
-        patient_id=graph.patient_id,
+        patient_id=await _patient(session, graph),
         surgeon_id=surgeon_two,
         specialty="Ortopedia",
         priority=SurgeryPriority.ROUTINE,
@@ -288,6 +307,190 @@ async def test_night_shift_rejected_unless_emergency(session: AsyncSession, staf
         during=_span(5, 22),
     )
     assert scheduled.status == SurgeryStatus.SCHEDULED
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "allowed"),
+    [
+        (at(5, 6), at(5, 19), True),  # the whole day, to the minute
+        (at(5, 17), at(5, 19, 1), False),
+        (at(5, 5, 59), at(5, 8), False),
+        (at(5, 18), at(6, 7), False),  # starts and ends by day, with a night between
+        (at(5, 10), at(6, 12), False),
+    ],
+)
+async def test_a_routine_surgery_takes_no_part_of_the_night(
+    session: AsyncSession, staff_context, start: datetime, end: datetime, allowed: bool
+) -> None:
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    await _anesthesiologist(session, graph, "A1")
+    for priority in SurgeryPriority:
+        surgery = await _request(session, graph, priority=priority)
+        attempt = service.schedule(
+            session,
+            clinic_id=graph.clinic_id,
+            surgery_id=surgery.id,
+            room_id=room,
+            during=Range(start, end, bounds="[)"),
+        )
+        if allowed or priority == SurgeryPriority.EMERGENCY:
+            await attempt
+            await service.cancel(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
+        else:
+            with pytest.raises(service.NightShiftRestricted):
+                await attempt
+
+
+async def test_the_surgeon_is_never_their_own_anesthesiologist(
+    session: AsyncSession, staff_context
+) -> None:
+    """Named, picked automatically or written around the service."""
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    await service.set_anesthesiologist(
+        session, clinic_id=graph.clinic_id, doctor_id=graph.doctor_id, active=True
+    )
+    surgery = await _request(session, graph)
+    where = {"clinic_id": graph.clinic_id, "surgery_id": surgery.id, "room_id": room}
+    with pytest.raises(service.NotSchedulable, match="no puede ser también"):
+        await service.schedule(
+            session, **where, during=_span(5, 9), anesthesiologist_id=graph.doctor_id
+        )
+    with pytest.raises(service.NoAnesthesiologistAvailable):
+        await service.schedule(session, **where, during=_span(5, 9))
+
+    surgery.room_id, surgery.anesthesiologist_id = room, graph.doctor_id
+    surgery.during, surgery.status = _span(5, 9), SurgeryStatus.SCHEDULED
+    with pytest.raises(IntegrityError, match="surgeon_is_not_anesthesiologist"):
+        await session.flush()
+
+
+async def test_a_doctor_is_in_one_operation_at_a_time_whatever_the_role(
+    session: AsyncSession, staff_context
+) -> None:
+    """Surgeon in one room, anaesthesiologist in another: only `surgery_doctors` sees it."""
+    graph = await create_graph(session)
+    one, two = await _room(session, graph, "Q1"), await _room(session, graph, "Q2")
+    other_surgeon = await _surgeon(session, graph, "Dr. Dos")
+    anes = await _anesthesiologist(session, graph, "A1")
+    await service.set_anesthesiologist(
+        session, clinic_id=graph.clinic_id, doctor_id=graph.doctor_id, active=True
+    )
+    first = await _request(session, graph)
+    await service.schedule(
+        session,
+        clinic_id=graph.clinic_id,
+        surgery_id=first.id,
+        room_id=one,
+        during=_span(5, 9),
+        anesthesiologist_id=anes,
+    )
+    second = await service.request_surgery(
+        session,
+        clinic_id=graph.clinic_id,
+        patient_id=await _patient(session, graph),
+        surgeon_id=other_surgeon,
+        specialty="Ortopedia",
+        priority=SurgeryPriority.ROUTINE,
+    )
+    where = {"clinic_id": graph.clinic_id, "surgery_id": second.id, "room_id": two}
+    # Automatic assignment passes over whoever is operating, as well as whoever is assigned.
+    with pytest.raises(service.NoAnesthesiologistAvailable):
+        await service.schedule(session, **where, during=_span(5, 10))
+    with pytest.raises(service.ResourceTaken):
+        await service.schedule(
+            session, **where, during=_span(5, 10), anesthesiologist_id=graph.doctor_id
+        )
+    # Cancelling the first gives both of its doctors back.
+    await service.cancel(session, clinic_id=graph.clinic_id, surgery_id=first.id)
+    assert (await session.scalars(select(SurgeryDoctor))).all() == []
+    await service.schedule(
+        session, **where, during=_span(5, 10), anesthesiologist_id=graph.doctor_id
+    )
+
+
+async def test_a_patient_is_in_one_operation_at_a_time(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    other_surgeon = await _surgeon(session, graph, "Dr. Dos")
+    for name in ("A1", "A2"):
+        await _anesthesiologist(session, graph, name)
+    for surgeon, room, refused in ((graph.doctor_id, "Q1", False), (other_surgeon, "Q2", True)):
+        surgery = await service.request_surgery(
+            session,
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            surgeon_id=surgeon,
+            specialty="Ortopedia",
+            priority=SurgeryPriority.ROUTINE,
+        )
+        attempt = service.schedule(
+            session,
+            clinic_id=graph.clinic_id,
+            surgery_id=surgery.id,
+            room_id=await _room(session, graph, room),
+            during=_span(5, 9),
+        )
+        if refused:
+            with pytest.raises(service.ResourceTaken):
+                await attempt
+        else:
+            await attempt
+
+
+async def test_the_api_cannot_write_who_is_operating(session: AsyncSession, staff_context) -> None:
+    """The table the constraint reads is the trigger's: the runtime role only reads it."""
+    await create_graph(session)
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        await session.execute(text("DELETE FROM app.surgery_doctors"))
+
+
+async def test_two_requests_at_once_never_share_a_doctor(
+    session: AsyncSession, client, staff_context
+) -> None:
+    """The same doctor asked for as surgeon and as anaesthesiologist, over separate connections."""
+    graph = await create_graph(session)
+    other_surgeon = await _surgeon(session, graph, "Dr. Dos")
+    anes = await _anesthesiologist(session, graph, "A1")
+    await service.set_anesthesiologist(
+        session, clinic_id=graph.clinic_id, doctor_id=graph.doctor_id, active=True
+    )
+    bodies = []
+    for surgeon, chosen, name in (
+        (graph.doctor_id, anes, "Q1"),
+        (other_surgeon, graph.doctor_id, "Q2"),
+    ):
+        patient = graph.patient_id if name == "Q1" else await _patient(session, graph)
+        surgery = await service.request_surgery(
+            session,
+            clinic_id=graph.clinic_id,
+            patient_id=patient,
+            surgeon_id=surgeon,
+            specialty="Ortopedia",
+            priority=SurgeryPriority.ROUTINE,
+        )
+        bodies.append(
+            (
+                surgery.id,
+                {
+                    "room_id": str(await _room(session, graph, name)),
+                    "starts_at": at(5, 9).isoformat(),
+                    "ends_at": at(5, 11).isoformat(),
+                    "anesthesiologist_id": str(chosen),
+                },
+            )
+        )
+    await session.commit()
+    scope_client(client, graph)
+    answers = await asyncio.gather(
+        *(
+            asyncio.to_thread(client.post, f"/surgical/surgeries/{sid}/schedule", json=body)
+            for sid, body in bodies
+        )
+    )
+    assert sorted(answer.status_code for answer in answers) == [200, 409]
 
 
 async def test_waitlist_orders_by_priority_then_arrival(
