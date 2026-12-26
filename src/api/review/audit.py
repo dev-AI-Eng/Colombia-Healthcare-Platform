@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from src.accounts import service as accounts
 from src.api.dependencies import AdminDep, Day, PageDep, SessionDep, download
+from src.api.review.export_i18n import set_export_locale, t, tr
 from src.api.review.schemas import AuditEntryOut, ChainVerificationOut, Page, to_page
 from src.audit import service as audit
 from src.audit.context import DENIED, AccessAction, ActorKind
@@ -109,8 +110,11 @@ MOST_ROWS: Final = 50_000
 TOO_MANY: Final = (
     "Hay {total} registros y un archivo admite hasta {most}. Pida un rango de fechas más corto."
 )
+TOO_MANY_EN: Final = (
+    "There are {total} records and a file holds up to {most}. Ask for a shorter date range."
+)
 
-HEADINGS: Final[tuple[Cell, ...]] = (
+HEADINGS: Final[tuple[str, ...]] = (
     "Fecha y hora (Colombia)",
     "Acción",
     "Sobre qué",
@@ -160,6 +164,7 @@ RESOURCE_ES: Final = {
     "appointment_overrides": "Cita fuera del horario",
     "appointments": "Citas",
     "audit_log": "Bitácora de accesos",
+    "clinic_protocols": "Protocolos de la clínica",
     "clinic_settings": "Configuración de la clínica",
     "clinics": "Clínica",
     "consents": "Autorizaciones",
@@ -266,12 +271,12 @@ def _in_full(entry: AuditEntryOut) -> str | None:
         about = entry.resource == "data_exports" and entry.action != AccessAction.READ
     if not about:
         return None
-    return "Intento denegado" if entry.outcome == DENIED else "Sí"
+    return tr("Intento denegado", "Denied attempt") if entry.outcome == DENIED else tr("Sí", "Yes")
 
 
 def _stands_out(row: Sequence[Cell]) -> bool:
-    # The cover is narrower, and the heading of that column is not a value of it.
-    return row is not HEADINGS and len(row) == len(HEADINGS) and row[_IN_FULL] is not None
+    # The cover is narrower; the header row is excluded by identity where this is used.
+    return len(row) == len(HEADINGS) and row[_IN_FULL] is not None
 
 
 def _detail(entry: AuditEntryOut, words: Mapping[str, str]) -> str:
@@ -279,25 +284,25 @@ def _detail(entry: AuditEntryOut, words: Mapping[str, str]) -> str:
 
     def say(value: object) -> str:
         if isinstance(value, bool):
-            return "sí" if value else "no"
-        return ", ".join(words.get(word, word) for word in str(value).split(", "))
+            return tr("sí", "yes") if value else "no"
+        return ", ".join(t(words.get(word, word)) or word for word in str(value).split(", "))
 
     said = [
-        f"{DETAIL_ES.get(key, key)}: {say(value)}"
+        f"{t(DETAIL_ES.get(key, key))}: {say(value)}"
         for key, value in (entry.detail or {}).items()
         if value is not None
     ]
     if entry.processor:
-        said.append(f"enviado a: {entry.processor} ({entry.processor_model})")
+        said.append(f"{tr('enviado a', 'sent to')}: {entry.processor} ({entry.processor_model})")
     if entry.fields_disclosed:
-        said.append(f"datos: {say(', '.join(entry.fields_disclosed))}")
+        said.append(f"{tr('datos', 'data')}: {say(', '.join(entry.fields_disclosed))}")
     return "; ".join(said)
 
 
 def _report(view: str) -> str:
     """`summary`, or `summary.xlsx` when it left as a file."""
     name, _, file = view.partition(".")
-    return REPORT_ES.get(name, name) + (f" ({file.upper()})" if file else "")
+    return (t(REPORT_ES.get(name, name)) or name) + (f" ({file.upper()})" if file else "")
 
 
 def _row(entry: AuditEntryOut, words: Mapping[str, str]) -> tuple[Cell, ...]:
@@ -305,12 +310,13 @@ def _row(entry: AuditEntryOut, words: Mapping[str, str]) -> tuple[Cell, ...]:
     patient = entry.patient_name and f"{entry.patient_name} ({entry.patient_document_masked})"
     return (
         f"{entry.occurred_at.astimezone(BOGOTA):%Y-%m-%d %H:%M:%S}",
-        ACTION_ES[AccessAction(entry.action)],
-        RESOURCE_ES.get(resource, resource) + (f": {_report(view)}" if view else ""),
-        entry.actor_name or ACTOR_ES.get(entry.actor_id or "", entry.actor_id),
-        ACTOR_KIND_ES[ActorKind(entry.actor_kind)],
+        t(ACTION_ES[AccessAction(entry.action)]),
+        (t(RESOURCE_ES.get(resource, resource)) or resource)
+        + (f": {_report(view)}" if view else ""),
+        entry.actor_name or t(ACTOR_ES.get(entry.actor_id or "", entry.actor_id)),
+        t(ACTOR_KIND_ES[ActorKind(entry.actor_kind)]),
         patient or (str(entry.patient_id) if entry.patient_id else None),
-        "Denegada" if entry.outcome == DENIED else "Realizada",
+        tr("Denegada", "Denied") if entry.outcome == DENIED else tr("Realizada", "Completed"),
         _in_full(entry),
         _detail(entry, words),
         entry.id,
@@ -328,28 +334,35 @@ async def _cover(
     clinic = await registry.get_clinic(session, admin.clinic_id)
     chosen: list[tuple[str, Cell]] = []
     if filters.occurred_from:
-        chosen.append(("Desde", f"{filters.occurred_from:%Y-%m-%d}"))
+        chosen.append((tr("Desde", "From"), f"{filters.occurred_from:%Y-%m-%d}"))
     if filters.occurred_before:
-        chosen.append(("Hasta", f"{filters.occurred_before - timedelta(days=1):%Y-%m-%d}"))
+        chosen.append(
+            (tr("Hasta", "To"), f"{filters.occurred_before - timedelta(days=1):%Y-%m-%d}")
+        )
     if filters.action:
-        chosen.append(("Acción", ACTION_ES[AccessAction(filters.action)]))
+        chosen.append((tr("Acción", "Action"), t(ACTION_ES[AccessAction(filters.action)])))
     if filters.actor_kind:
-        chosen.append(("Tipo de actor", ACTOR_KIND_ES[ActorKind(filters.actor_kind)]))
+        chosen.append(
+            (tr("Tipo de actor", "Actor type"), t(ACTOR_KIND_ES[ActorKind(filters.actor_kind)]))
+        )
     if filters.actor_id:
-        chosen.append(("Cuenta", who.get(filters.actor_id, filters.actor_id)))
+        chosen.append((tr("Cuenta", "Account"), who.get(filters.actor_id, filters.actor_id)))
     if filters.patient_id:
-        chosen.append(("Paciente", str(filters.patient_id)))
+        chosen.append((tr("Paciente", "Patient"), str(filters.patient_id)))
     if filters.resource:
-        chosen.append(("Sobre qué", RESOURCE_ES.get(filters.resource, filters.resource)))
+        chosen.append(
+            (tr("Sobre qué", "On what"), t(RESOURCE_ES.get(filters.resource, filters.resource)))
+        )
+    none_chosen: list[tuple[str, Cell]] = [(tr("ninguno", "none"), None)]
     return [
-        ("Bitácora de accesos", None),
-        ("Clínica", clinic.name if clinic else None),
-        *((f"Filtro: {name}", value) for name, value in chosen or [("ninguno", None)]),
-        ("Generado por", admin.full_name),
-        ("Generado el", f"{datetime.now(BOGOTA):%Y-%m-%d %H:%M}"),
-        ("Registros", extent.total),
-        ("Último registro de la cadena", extent.head_id),
-        ("Huella de ese registro", extent.head_hash.hex()),
+        (tr("Bitácora de accesos", "Access log"), None),
+        (tr("Clínica", "Clinic"), clinic.name if clinic else None),
+        *((f"{tr('Filtro', 'Filter')}: {name}", value) for name, value in chosen or none_chosen),
+        (tr("Generado por", "Generated by"), admin.full_name),
+        (tr("Generado el", "Generated on"), f"{datetime.now(BOGOTA):%Y-%m-%d %H:%M}"),
+        (tr("Registros", "Records"), extent.total),
+        (tr("Último registro de la cadena", "Last record in the chain"), extent.head_id),
+        (tr("Huella de ese registro", "Fingerprint of that record"), extent.head_hash.hex()),
     ]
 
 
@@ -364,16 +377,19 @@ async def export_audit_log(
     admin: AdminDep,
     filters: EntryFilterDep,
     file_format: Annotated[Literal["xlsx", "csv"], Query(alias="format")] = "xlsx",
+    locale: Annotated[Literal["es", "en"], Query()] = "es",
 ) -> Response:
+    set_export_locale(locale)
     extent = await audit.extent(session, filters)
     if extent.total > MOST_ROWS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            TOO_MANY.format(total=extent.total, most=MOST_ROWS),
+            tr(TOO_MANY, TOO_MANY_EN).format(total=extent.total, most=MOST_ROWS),
         )
     who = await accounts.names(session, clinic_id=admin.clinic_id)
     words = {**WORDS_ES, **who}
-    rows: list[tuple[Cell, ...]] = [HEADINGS]
+    head = tuple(t(cell) for cell in HEADINGS)
+    rows: list[tuple[Cell, ...]] = [head]
     patients: dict[uuid.UUID, Patient] = {}
     async for entries in audit.entries_up_to(session, filters, head_id=extent.head_id):
         described = await _describe(
@@ -393,8 +409,9 @@ async def export_audit_log(
     if file_format == "csv":
         content = to_csv([*cover, (), *rows])
     else:
+        sheets = {tr("Portada", "Cover"): cover, tr("Registros", "Records"): rows}
         content = await asyncio.to_thread(
-            to_xlsx, {"Portada": cover, "Registros": rows}, marked=_stands_out
+            to_xlsx, sheets, marked=lambda row: row is not head and _stands_out(row)
         )
     return download(content, name=f"bitacora_{datetime.now(BOGOTA):%Y-%m-%d}.{file_format}")
 

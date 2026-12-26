@@ -141,6 +141,33 @@ async def test_the_summary_as_excel_and_pdf_prints_every_formula(
         assert formula in " ".join(text.split())
 
 
+async def test_the_summary_in_english_has_no_spanish_labels(
+    session: AsyncSession, client: TestClient
+) -> None:
+    """locale=en, which the dashboard sends in English mode, prints the file in English.
+
+    The data cells (names, documents, codes) are language-neutral and untouched; only
+    the fixed chrome -- sheet names, headers, figures, formulas -- turns English.
+    """
+    await _hostile_clinic(session, client)
+    excel = client.get(
+        "/review/reports/summary/export", params={**_range(), "format": "xlsx", "locale": "en"}
+    )
+    assert excel.status_code == 200, excel.text
+    book = openpyxl.load_workbook(io.BytesIO(excel.content))
+    assert book.sheetnames == ["Summary", "Doctors", "Punctuality"]
+    summary = [cell.value for row in book["Summary"].iter_rows() for cell in row]
+    assert "Cancelled" in summary and "Canceladas" not in summary
+    assert "Indicator" in summary and "Indicador" not in summary
+    assert "cancelled ÷ total scheduled × 100" in summary  # noqa: RUF001
+
+    pdf = client.get(
+        "/review/reports/summary/export", params={**_range(), "format": "pdf", "locale": "en"}
+    )
+    text = " ".join(page.extract_text() for page in pypdf.PdfReader(io.BytesIO(pdf.content)).pages)
+    assert "Appointment summary" in text and "Resumen de citas" not in text
+
+
 @pytest.mark.parametrize(
     ("path", "fmt"),
     [

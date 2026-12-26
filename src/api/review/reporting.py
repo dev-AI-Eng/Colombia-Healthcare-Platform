@@ -32,6 +32,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, model_validator
 
 from src.api.dependencies import ClinicScopeDep, Day, SessionDep, download
+from src.api.review.export_i18n import set_export_locale, t, tr
 from src.api.review.live import TOPIC_APPOINTMENTS, notify
 from src.api.review.masking import mask_email, mask_tail
 from src.api.review.schemas import Page, to_page
@@ -668,16 +669,18 @@ _SIDE_ES: dict[str, str] = {
 
 class SummaryExportIn(RangeIn):
     format: Literal["xlsx", "pdf"] = "xlsx"
+    locale: Literal["es", "en"] = "es"
 
 
 class DetailExportIn(RangeIn):
     figure: Figure = "scheduled"
     format: Literal["xlsx", "csv"] = "xlsx"
+    locale: Literal["es", "en"] = "es"
 
 
 def _head(*labels: str) -> list[tabular.Cell]:
     """A header row, typed as a row of cells so it concatenates with data rows."""
-    return list(labels)
+    return [t(label) for label in labels]
 
 
 def _local(moment: dt.datetime | None) -> str | None:
@@ -686,17 +689,19 @@ def _local(moment: dt.datetime | None) -> str | None:
 
 def _filters_line(filters: RangeIn) -> str:
     narrowed = [
-        f"{label}: {value}"
-        for label, value in (
-            ("médico", filters.doctor_id),
-            ("sede", filters.location_id),
-            ("especialidad", filters.specialty),
+        f"{tr(label, english)}: {value}"
+        for label, english, value in (
+            ("médico", "doctor", filters.doctor_id),
+            ("sede", "location", filters.location_id),
+            ("especialidad", "specialty", filters.specialty),
         )
         if value is not None
     ]
-    return f"Del {filters.start_date} al {filters.end_date}" + (
-        f" ({', '.join(narrowed)})" if narrowed else ""
+    span = tr(
+        f"Del {filters.start_date} al {filters.end_date}",
+        f"From {filters.start_date} to {filters.end_date}",
     )
+    return span + (f" ({', '.join(narrowed)})" if narrowed else "")
 
 
 @admin_router.get(
@@ -710,6 +715,7 @@ async def export_summary(
     filters: Annotated[SummaryExportIn, Query()],
 ) -> Response:
     """The summary panel as a file, with every formula printed beside its figure."""
+    set_export_locale(filters.locale)
     await _audit_report(
         session, clinic_id=scope.clinic_id, view=f"summary.{filters.format}", filters=filters
     )
@@ -720,10 +726,10 @@ async def export_summary(
 
     funnel = dataclasses.asdict(report.funnel)
     counts: list[list[tabular.Cell]] = [_head("Cifra", "Cantidad")] + [
-        [_FIGURE_ES[key], funnel[key]] for key in _FIGURE_ES
+        [t(_FIGURE_ES[key]), funnel[key]] for key in _FIGURE_ES
     ]
     rates: list[list[tabular.Cell]] = [_head("Indicador", "Valor", "Fórmula")] + [
-        [_PCT_ES[key], value, FORMULAS[key]] for key, value in report.percentages.items()
+        [t(_PCT_ES[key]), value, t(FORMULAS[key])] for key, value in report.percentages.items()
     ]
     cancellations: list[list[tabular.Cell]] = [_head("Motivo", "Quién", "Cantidad")] + [
         [c.reason, c.actor, c.count] for c in report.cancellations
@@ -774,14 +780,15 @@ async def export_summary(
     stem = f"resumen_{filters.start_date}_{filters.end_date}"
 
     if filters.format == "xlsx":
-        header: list[list[tabular.Cell]] = [["Resumen de citas"], [_filters_line(filters)], []]
+        title = tr("Resumen de citas", "Appointment summary")
+        header: list[list[tabular.Cell]] = [[title], [_filters_line(filters)], []]
         content = tabular.to_xlsx(
             {
-                "Resumen": header + counts + [[]] + rates + [[]] + cancellations,
-                "Médicos": doctor_rows
+                tr("Resumen", "Summary"): header + counts + [[]] + rates + [[]] + cancellations,
+                tr("Médicos", "Doctors"): doctor_rows
                 + [[]]
-                + [[key, text] for key, text in reporting.DOCTOR_FORMULAS.items()],
-                "Puntualidad": punctuality_rows,
+                + [[key, t(text)] for key, text in reporting.DOCTOR_FORMULAS.items()],
+                tr("Puntualidad", "Punctuality"): punctuality_rows,
             }
         )
         return download(content, name=f"{stem}.xlsx")
@@ -794,12 +801,16 @@ async def export_summary(
         ]
         return [*printed, ("", False)]
 
-    lines = [("Resumen de citas", True), (_filters_line(filters), False), ("", False)]
-    lines += table("Embudo", counts) + table("Indicadores", rates)
-    lines += table("Cancelaciones por motivo", cancellations)
-    lines += table("Médicos", doctor_rows)
-    lines += [(f"{key}: {text}", False) for key, text in reporting.DOCTOR_FORMULAS.items()]
-    lines += [("", False), *table("Puntualidad", punctuality_rows)]
+    lines = [
+        (tr("Resumen de citas", "Appointment summary"), True),
+        (_filters_line(filters), False),
+        ("", False),
+    ]
+    lines += table(tr("Embudo", "Funnel"), counts) + table(tr("Indicadores", "Indicators"), rates)
+    lines += table(tr("Cancelaciones por motivo", "Cancellations by reason"), cancellations)
+    lines += table(tr("Médicos", "Doctors"), doctor_rows)
+    lines += [(f"{key}: {t(text)}", False) for key, text in reporting.DOCTOR_FORMULAS.items()]
+    lines += [("", False), *table(tr("Puntualidad", "Punctuality"), punctuality_rows)]
     return download(tabular.to_pdf(lines), name=f"{stem}.pdf")
 
 
@@ -814,6 +825,7 @@ async def export_detail(
     filters: Annotated[DetailExportIn, Query()],
 ) -> Response:
     """Every row behind a figure, masked as the screen is, with text cells neutralised."""
+    set_export_locale(filters.locale)
     await _audit_report(
         session,
         clinic_id=scope.clinic_id,
@@ -855,15 +867,16 @@ async def export_detail(
                 out.document_number_masked,
                 out.phone_masked,
                 out.email_masked,
-                _FIGURE_ES.get(out.event or "", out.event),
+                t(_FIGURE_ES.get(out.event or "", out.event)),
                 _local(out.occurred_at),
                 out.actor,
                 out.channel,
                 out.reason,
-                _SIDE_ES.get(out.cancelled_by or "", out.cancelled_by),
+                t(_SIDE_ES.get(out.cancelled_by or "", out.cancelled_by)),
             ]
         )
     stem = f"citas_{filters.figure}_{filters.start_date}_{filters.end_date}"
     if filters.format == "csv":
         return download(tabular.to_csv(table), name=f"{stem}.csv")
-    return download(tabular.to_xlsx({_FIGURE_ES[filters.figure]: table}), name=f"{stem}.xlsx")
+    sheet = t(_FIGURE_ES[filters.figure]) or _FIGURE_ES[filters.figure]
+    return download(tabular.to_xlsx({sheet: table}), name=f"{stem}.xlsx")

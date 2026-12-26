@@ -188,6 +188,25 @@ async def test_too_many_entries_is_a_refusal_and_not_a_part(
     assert "más corto" in refused.json()["detail"]
 
 
+async def test_the_file_in_english_has_no_spanish_labels(busy: tuple[TestClient, Graph]) -> None:
+    """locale=en, which the dashboard sends in English mode, labels the file in English.
+
+    Only the fixed chrome (headings, actions, resources, cover) turns English; the data
+    cells are untouched. A Spanish action word in the file would mean a leak.
+    """
+    client, _ = busy
+    content = client.get(FILE, params={"locale": "en"}).content
+    book = openpyxl.load_workbook(io.BytesIO(content))
+    assert book.sheetnames == ["Cover", "Records"]
+    heading = next(book["Records"].iter_rows(values_only=True))
+    assert heading[1] == "Action" and "Acción" not in heading
+    cells = {cell for row in book["Records"].iter_rows(values_only=True) for cell in row}
+    assert cells & {"Consulta", "Creación", "Cambio", "Revelación"} == set()
+    assert cells & {"Read", "Creation", "Change", "Disclosure", "Sign-in"}
+    cover = dict(book["Cover"].iter_rows(values_only=True))
+    assert "Access log" in cover and "Bitácora de accesos" not in cover
+
+
 def test_every_word_of_the_log_has_a_spanish_name() -> None:
     """Read out of the source, so a new resource without one fails here."""
     root = Path(next(iter(src.__path__)))
