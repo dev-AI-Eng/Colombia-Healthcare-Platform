@@ -35,7 +35,6 @@ from src.conversation.facts import FactsBuilder
 from src.conversation.validator import check_clinic_text
 from src.core.timezones import BOGOTA
 from src.identity import repository as identity
-from src.identity.models import ConsentPurpose
 from src.knowledge import repository as knowledge
 from src.knowledge.models import ProtocolTopic
 from src.scheduling import booking, offers
@@ -381,19 +380,15 @@ async def withdraw_messaging_consent(
     patient_id: uuid.UUID,
     now: dt.datetime,
 ) -> ToolResult:
-    """Revoke the patient's consent to appointment messages (ADR-19).
+    """Revoke the patient's consent to the clinic's messages (ADR-19).
 
-    The purpose is fixed here rather than passed in: the only consent a
-    patient can withdraw from inside this conversation is the one that lets
-    the conversation reach them. Nothing to revoke is still `ok` -- the
+    The purposes are fixed (`identity.withdraw_messaging`) rather than passed in: the only
+    consent a patient can withdraw from inside this conversation is the one that lets
+    the clinic write to them. Nothing to revoke is still `ok` -- the
     patient's request is satisfied either way.
     """
-    revoked = await identity.withdraw_consents(
-        session,
-        clinic_id=clinic_id,
-        patient_id=patient_id,
-        purpose=ConsentPurpose.APPOINTMENT_MESSAGING,
-        now=now,
+    revoked = await identity.withdraw_messaging(
+        session, clinic_id=clinic_id, patient_id=patient_id, now=now
     )
     return ToolResult(ok=True, facts=FactsBuilder(), detail="" if revoked else "none_live")
 

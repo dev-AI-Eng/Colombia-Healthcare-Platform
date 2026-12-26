@@ -45,6 +45,8 @@ from src.channels.cloud import NUMBER_SETTING, WhatsAppCloudProvider
 from src.channels.provider import Provider
 from src.channels.whatsapp import Inbound, InboundKind, parse, verify_signature
 from src.conversation import runner, spoken, voice
+from src.conversation.classify import answers_appointment, classify_intent, names_appointment
+from src.conversation.state import Intent, Stop
 from src.core.config import Settings
 from src.core.crypto import blind_index
 from src.core.db import get_sessionmaker
@@ -54,6 +56,7 @@ from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.registry.models import Clinic
 from src.scheduling.events import CHANNEL_WHATSAPP
 from src.wellness import inbound as wellness_inbound
+from src.wellness import service as wellness_service
 
 router = APIRouter(prefix="/webhooks/whatsapp", tags=["webhooks"])
 log = get_logger(__name__)
@@ -240,6 +243,11 @@ async def _run(
                 clinic_id=clinic_id,
                 sender_bidx=blind_index(inbound.sender_phone),
                 text=text,
+                reading=wellness_inbound.Reading(
+                    answers_appointment=answers_appointment(text),
+                    names_appointment=names_appointment(text),
+                    opts_out=classify_intent(text) is Intent.OPT_OUT,
+                ),
                 now=now,
             )
             if wellness is not None:
@@ -264,6 +272,12 @@ async def _run(
                 channel=CHANNEL_WHATSAPP,
             )
             patient_id = final["patient"].patient_id
+            if final.get("stop") is Stop.OPTED_OUT and patient_id is not None:
+                # Their consent is gone, so no check-in would leave; nor should it stay on the
+                # calendar, waiting for a new one.
+                await wellness_service.cancel_for_patient(
+                    session, clinic_id=clinic_id, patient_id=patient_id
+                )
             if transcribed and engines.transcriber is not None:
                 await _disclose(
                     session,
@@ -342,9 +356,9 @@ async def receive(request: Request, settings: SettingsDep) -> dict[str, str]:
             # A wellness reply: the case is in the staff queue; send only the fixed
             # acknowledgment template, never generated free text (M7 exit criterion).
             notify(clinic_id, TOPIC_ESCALATIONS)
-            if provider is not None:
+            if provider is not None and handled.wellness.acknowledge:
                 try:
-                    await asyncio.to_thread(
+                    await dispatch.deliver(
                         dispatch.send_template,
                         provider,
                         to=message.sender_phone,

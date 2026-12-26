@@ -403,6 +403,32 @@ def offer_option(inbound: str, shown: int, *, last: bool = False) -> OfferOption
     return options[position - 1] if 1 <= position <= len(options) else None
 
 
+#: Words that are about an appointment whatever was said before them. "Perfecto", "no" and "otro
+#: día" are not here: on their own they may answer a question about how somebody feels.
+_NAMES_APPOINTMENT: Final[tuple[str, ...]] = (
+    r"\bcitas?\b",
+    r"\bconfirm\w*\b",
+    r"\bcancel\w*\b",
+    r"\breprogram\w*\b",
+    r"\basist(o|ir|ire)\b",
+)
+
+
+def answers_appointment(inbound: str) -> bool:
+    """Whether this could answer a message about an appointment that has just been sent."""
+    return (
+        classify_intent(inbound) in {Intent.CONFIRM, Intent.CANCEL, Intent.RESCHEDULE}
+        or declines_offer(inbound)
+        or _option_number(inbound) is not None
+    )
+
+
+def names_appointment(inbound: str) -> bool:
+    """Whether this is about an appointment even when nothing was asked: it says so, or it is
+    one of the numbers that only an appointment message carries."""
+    return _matches(normalise(inbound), _NAMES_APPOINTMENT) or _option_number(inbound) is not None
+
+
 #: What makes a reply containing a number something other than a choice: a
 #: negation (the patient may be refusing that very date), a minus sign, a
 #: clock time, a quantity of time, or a date.

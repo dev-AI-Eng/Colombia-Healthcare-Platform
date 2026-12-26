@@ -29,7 +29,7 @@ from src.conversation.voice import Transcript
 from src.core.config import get_settings
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
-from src.identity.models import BindingRelationship, PhoneBinding
+from src.identity.models import BindingRelationship, Consent, ConsentPurpose, PhoneBinding
 from src.registry.models import Clinic
 from src.scheduling.models import (
     Appointment,
@@ -40,7 +40,7 @@ from src.scheduling.models import (
 )
 from src.wellness.models import WellnessCheckin, WellnessStatus
 from src.wellness.templates import ACK_TEMPLATE
-from tests.integration.factories import PHONE, Graph, appointment, at, create_graph
+from tests.integration.factories import PHONE, Graph, appointment, at, create_graph, grant
 
 SECRET = "test-app-secret"
 VERIFY = "test-verify-token"
@@ -237,6 +237,7 @@ async def test_a_wellness_reply_is_queued_and_only_acknowledged(
     client, graph, provider = wired
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
     sent_at = dt.datetime.now(tz=dt.UTC) - dt.timedelta(hours=1)
+    await grant(session, graph, ConsentPurpose.WELLNESS_CHECKINS)
     session.add(
         WellnessCheckin(
             clinic_id=graph.clinic_id,
@@ -249,6 +250,7 @@ async def test_a_wellness_reply_is_queued_and_only_acknowledged(
     await session.commit()
 
     assert _post(client, _text("wamid.w1", "Me he sentido bien, gracias")).status_code == 200
+    assert _post(client, _text("wamid.w2", "Aunque ayer me dolió la cabeza")).status_code == 200
 
     # Only the acknowledgment template went out, never free text.
     assert [o.kind for o in provider.sent] == [OutboundKind.TEMPLATE]
@@ -257,10 +259,36 @@ async def test_a_wellness_reply_is_queued_and_only_acknowledged(
 
     await session.rollback()
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
-    reasons = (await session.scalars(select(Escalation.reason))).all()
-    assert EscalationReason.WELLNESS_REPLY in reasons
+    [case] = (await session.scalars(select(Escalation))).all()
+    assert case.reason is EscalationReason.WELLNESS_REPLY
+    assert "bien, gracias" in (case.patient_reply or "")
+    assert "dolió la cabeza" in (case.patient_reply or "")
     status_ = await session.scalar(select(WellnessCheckin.status))
     assert status_ is WellnessStatus.REPLIED
+
+
+async def test_opting_out_of_messages_also_ends_the_check_ins(
+    wired: tuple[TestClient, Graph, FakeProvider], session: AsyncSession
+) -> None:
+    """With no check-in sent, the conversation answers the opt-out. It covers both kinds."""
+    client, graph, provider = wired
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    await grant(session, graph, ConsentPurpose.WELLNESS_CHECKINS)
+    session.add(
+        WellnessCheckin(
+            clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(9, 9)
+        )
+    )
+    await session.commit()
+
+    assert _post(client, _text("wamid.o1", "No quiero más mensajes")).status_code == 200
+
+    assert (provider.sent[0].body or "").startswith("Hemos registrado que no desea recibir")
+    await session.rollback()
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    live = await session.scalars(select(Consent.purpose).where(Consent.revoked_at.is_(None)))
+    assert live.all() == []
+    assert await session.scalar(select(WellnessCheckin.status)) is WellnessStatus.CANCELLED
 
 
 async def test_a_redelivered_message_is_handled_once(

@@ -166,6 +166,20 @@ async def record_consent(
     return consent
 
 
+async def withdraw_messaging(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID, now: dt.datetime
+) -> bool:
+    """The patient asked for no more messages: of appointments or of wellness check-ins, because
+    "no quiero más mensajes" does not tell one from the other. Whether there was any to revoke."""
+    revoked = [
+        await withdraw_consents(
+            session, clinic_id=clinic_id, patient_id=patient_id, purpose=purpose, now=now
+        )
+        for purpose in (ConsentPurpose.APPOINTMENT_MESSAGING, ConsentPurpose.WELLNESS_CHECKINS)
+    ]
+    return any(revoked)
+
+
 async def withdraw_consents(
     session: AsyncSession,
     *,

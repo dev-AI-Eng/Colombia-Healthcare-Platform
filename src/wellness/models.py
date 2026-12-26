@@ -33,8 +33,8 @@ class WellnessStatus(StrEnum):
     """Where a check-in is in its life.
 
     `scheduled` is waiting for its time and the patient's live consent; `sent`
-    has gone out as the approved template and is within its reply window;
-    `replied` means the patient answered and a staff escalation was raised;
+    has gone out as the approved template; `replied` means the patient answered
+    (`replied_at` is their latest reply) and staff have a case for it;
     `cancelled` is a staff withdrawal before sending.
     """
 
