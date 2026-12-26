@@ -23,6 +23,7 @@ from src.api.review import (
     identity,
     live,
     patients,
+    protocols,
     reference,
     reporting,
     scheduling,
@@ -38,6 +39,7 @@ for admin_router in (
     audit.router,
     clinic_settings.router,
     data_exports.router,
+    protocols.router,
     reporting.admin_router,
     users.router,
 ):

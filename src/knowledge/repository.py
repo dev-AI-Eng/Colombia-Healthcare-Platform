@@ -20,6 +20,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.knowledge.models import ClinicProtocol, ProtocolTopic
 
 
+async def list_protocols(session: AsyncSession, *, clinic_id: uuid.UUID) -> list[ClinicProtocol]:
+    """Every protocol the clinic has, active or not, newest topic first.
+
+    For the administrator's screen, which shows the retired ones too so turning
+    one off is visibly not a delete. The conversation uses `protocol_for`, which
+    returns only the active one.
+    """
+    return list(
+        await session.scalars(
+            select(ClinicProtocol)
+            .where(ClinicProtocol.clinic_id == clinic_id)
+            .order_by(ClinicProtocol.topic, ClinicProtocol.created_at)
+        )
+    )
+
+
 async def protocol_for(
     session: AsyncSession, *, clinic_id: uuid.UUID, topic: ProtocolTopic
 ) -> ClinicProtocol | None:
@@ -47,12 +63,14 @@ async def set_protocol(
     topic: ProtocolTopic,
     title: str,
     content: str,
+    active: bool = True,
 ) -> ClinicProtocol:
-    """Create or replace the clinic's protocol for a topic, and make it active.
+    """Create or replace the clinic's protocol for a topic.
 
     Upsert on `(clinic, topic)` so re-running it updates the wording rather than
-    violating the unique constraint. Used by the operator command and the
-    synthetic seeder; a clinic edits its own through the admin dashboard (M11).
+    violating the unique constraint. `active` defaults to on, which is what the
+    operator command and the synthetic seeder want; the admin dashboard (M11)
+    passes it so a clinic can retire a protocol without deleting it.
     """
     existing = (
         await session.execute(
@@ -64,10 +82,10 @@ async def set_protocol(
     if existing is not None:
         existing.title = title
         existing.content = content
-        existing.active = True
+        existing.active = active
         return existing
     protocol = ClinicProtocol(
-        clinic_id=clinic_id, topic=topic, title=title, content=content, active=True
+        clinic_id=clinic_id, topic=topic, title=title, content=content, active=active
     )
     session.add(protocol)
     await session.flush()

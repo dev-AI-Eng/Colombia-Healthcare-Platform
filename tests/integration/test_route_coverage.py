@@ -151,6 +151,17 @@ ROUTES: dict[str, Route] = {
     "GET /review/doctors/{doctor_id}": Route(Who.STAFF, note="a doctor's hours"),
     "GET /review/availability/slots": Route(Who.STAFF, note="free times"),
     "GET /review/live": Route(Who.STAFF, note="that something changed, never what"),
+    "GET /review/protocols": Route(Who.ADMIN, note="the clinic's own protocol wording"),
+    "PUT /review/protocols/{topic}": Route(
+        Who.ADMIN,
+        "the clinic's own configuration",
+        ("update clinic_protocols",),
+        body=lambda _: {
+            "title": "Nota de confirmación",
+            "content": "Recuerde traer su documento de identidad.",
+            "active": True,
+        },
+    ),
     "GET /review/settings": Route(Who.ADMIN, note="the clinic's own phone, addresses and switches"),
     "PUT /review/settings": Route(
         Who.ADMIN,
@@ -660,6 +671,7 @@ async def world(session: AsyncSession, client: TestClient) -> World:
         "hold_id": hold.id,
         "late_id": late.id,
         "user_id": graph.staff.id,
+        "topic": "confirmation",
     }
     return World(graph=graph, client=client, ids={k: str(v) for k, v in ids.items()})
 
