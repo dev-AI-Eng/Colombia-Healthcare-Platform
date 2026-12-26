@@ -13,8 +13,8 @@ exactly as the voice path audits a transcription.
 The accuracy exit criterion (a threshold on a representative sample of printed
 clinic records) is not something this module can assert: it needs the client's
 chosen provider, an agreed threshold, and real records, which rule 7 keeps out
-until the compliance gate is signed. What this module guarantees is the pipeline
-around the engine, not the engine's score.
+until the compliance gate is signed. `src.documents.evaluate_ocr` measures any
+engine against such a sample.
 """
 
 from __future__ import annotations
