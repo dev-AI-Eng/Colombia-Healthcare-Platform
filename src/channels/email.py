@@ -45,7 +45,12 @@ class SmtpSender:
                 server.starttls(context=ssl.create_default_context())
             if self._username:
                 server.login(self._username, self._password)
-            server.send_message(message)
+            try:
+                server.send_message(message)
+            except smtplib.SMTPRecipientsRefused as error:
+                # Its text is the patient's address, and the caller logs what fails.
+                codes = sorted({code for code, _ in error.recipients.values()})
+                raise ConnectionError(f"the mail server refused the address: {codes}") from None
         return message_id
 
 

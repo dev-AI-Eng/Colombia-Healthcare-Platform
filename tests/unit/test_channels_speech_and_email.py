@@ -148,6 +148,22 @@ def test_an_email_is_sent_over_a_certificate_checked_connection(smtp: type[FakeS
     assert message.get_content().strip() == "Le recordamos su cita."
 
 
+def test_a_refused_address_is_not_in_the_error(
+    smtp: type[FakeSmtp], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The callers log the whole error, and smtplib's own quotes the address."""
+
+    def refuse(self: FakeSmtp, message: EmailMessage) -> None:
+        raise smtplib.SMTPRecipientsRefused({"ana@example.com": (550, b"no such ana@example.com")})
+
+    monkeypatch.setattr(smtp, "send_message", refuse)
+    sender = email.SmtpSender(host="smtp.example", port=587, sender="citas@clinica.example")
+    with pytest.raises(ConnectionError, match="550") as caught:
+        sender.send_text(to="ana@example.com", text="Hola")
+    assert "ana@" not in str(caught.value)
+    assert caught.value.__suppress_context__  # nor in the traceback that is logged with it
+
+
 def test_no_email_sender_without_a_host_and_a_from_address() -> None:
     assert email.from_settings(Settings(smtp_host="smtp.example")) is None
     assert email.from_settings(Settings(smtp_from="citas@clinica.example")) is None
