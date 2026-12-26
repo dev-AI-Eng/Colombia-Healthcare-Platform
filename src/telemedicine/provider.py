@@ -1,26 +1,28 @@
-"""The video provider: a protocol, and a deterministic fake that is the default.
+"""Who hosts the video room: a protocol, a Jitsi Meet server, and a placeholder for development.
 
-The plan defers the video provider to this milestone's technical spike, so the
-provider is pluggable behind `VideoProvider` exactly as the OCR engine and the
-speech engines are behind theirs. There is no real default: a commercial room
-provider needs the client's chosen vendor and credentials. Until one is wired
-up, `FakeVideoProvider` mints deterministic placeholder URLs so the rest of the
-feature -- the session lifecycle and the time-boxed join links, which are ours,
-not the provider's -- works and is testable without any patient data leaving the
-machine.
+The plan leaves the vendor to the client (M9's technical spike). `JitsiProvider` needs no
+account and no library: on a Jitsi Meet server a room is its address, so an unguessable name is
+a room. Point `TELEMEDICINE_BASE_URL` at a server the clinic runs or contracts, with "secure
+domain" on so that only the doctor opens a room; a public one would put the consultation on a
+third party's computers. Another vendor implements the same protocol: the session service only
+needs a `Room` back, and our own join route holds the time box whoever hosts it.
 
-Swapping in a real provider is a `provider_from` change, not a rewrite: the
-session service only needs a `Room` back, and our own join route holds the time
-box regardless of which provider minted the room.
+The placeholder exists only on a developer's machine and in CI. Elsewhere no provider means no
+session, and staff are told so, rather than a link that opens nothing.
 """
 
 from __future__ import annotations
 
 import hashlib
+import secrets
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Final, Protocol
 
 from src.core.config import Settings
+
+#: The placeholder's name, stored with its sessions: the screen warns about them and the
+#: worker never e-mails them.
+FAKE: Final = "fake"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +44,27 @@ class VideoProvider(Protocol):
         ...
 
 
+class JitsiProvider:
+    """A room on a Jitsi Meet server: `https://server/room-name`, the same for both sides."""
+
+    name = "jitsi"
+
+    def __init__(self, base_url: str) -> None:
+        self._base = base_url.rstrip("/")
+
+    def create_room(self, *, reference: str) -> Room:
+        # Whoever knows the name can knock, so it is random and says nothing of the
+        # appointment. The id beside the encrypted address is only a fingerprint of it.
+        room = f"consulta-{secrets.token_hex(20)}"
+        url = f"{self._base}/{room}"
+        return Room(hashlib.sha256(room.encode()).hexdigest()[:16], url, url)
+
+
 @dataclass
 class FakeVideoProvider:
     """Deterministic placeholder rooms for development and tests (no real vendor)."""
 
-    name: str = "fake"
+    name: str = FAKE
     base: str = "https://video.example"
     #: The references it was asked to mint rooms for.
     seen: list[str] = field(default_factory=list)
@@ -61,10 +79,8 @@ class FakeVideoProvider:
         )
 
 
-def provider_from(settings: Settings) -> VideoProvider:
-    """The configured provider, or the fake when the spike's vendor is not wired up yet."""
-    # A real provider adapter is added here when the client picks the vendor; its
-    # credentials come from settings, like every other provider. Until then the
-    # fake keeps the lifecycle and the join links working end to end.
-    _ = settings.telemedicine_provider
-    return FakeVideoProvider()
+def provider_from(settings: Settings) -> VideoProvider | None:
+    """The configured provider; without one, the placeholder in development and None elsewhere."""
+    if settings.telemedicine_provider == "jitsi":
+        return JitsiProvider(settings.telemedicine_base_url)
+    return FakeVideoProvider() if settings.synthetic_data_mode else None

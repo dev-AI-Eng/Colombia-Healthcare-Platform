@@ -96,6 +96,10 @@ services:
       TEXT_TO_SPEECH_BASE_URL: ${TEXT_TO_SPEECH_BASE_URL:-}
       TEXT_TO_SPEECH_MODEL: ${TEXT_TO_SPEECH_MODEL:-}
       TEXT_TO_SPEECH_VOICE: ${TEXT_TO_SPEECH_VOICE:-}
+      DOCUMENT_OCR_BASE_URL: ${DOCUMENT_OCR_BASE_URL:-}
+      DOCUMENT_OCR_MODEL: ${DOCUMENT_OCR_MODEL:-}
+      TELEMEDICINE_PROVIDER: ${TELEMEDICINE_PROVIDER:-}
+      TELEMEDICINE_BASE_URL: ${TELEMEDICINE_BASE_URL:-}
     volumes:
       - { type: volume, source: files, target: /run/secrets, read_only: true, volume: { subpath: secrets/api } }
       - { type: volume, source: files, target: /certs, read_only: true, volume: { subpath: certs/api } }

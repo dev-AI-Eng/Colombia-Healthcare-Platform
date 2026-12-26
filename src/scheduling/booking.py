@@ -30,6 +30,7 @@ and the one that keeps a redelivered webhook from creating a second booking.
 from __future__ import annotations
 
 import datetime as dt
+import secrets
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
@@ -61,6 +62,7 @@ from src.scheduling.models import (
     AvailabilityRule,
     CancelledBy,
 )
+from src.telemedicine.models import TelemedicineSession, TelemedicineStatus, link_window
 
 #: The SQLSTATEs that mean "another transaction took this time".
 #:
@@ -806,6 +808,44 @@ async def release_offers(
     return released
 
 
+async def _move_video_session(
+    session: AsyncSession, *, original: Appointment, replacement: Appointment
+) -> None:
+    """Take the video session of a moved appointment to the new one.
+
+    The patient keeps the link they have, and it opens at the new hour. Both are unsent again,
+    so the new date is e-mailed. Another doctor gets another link: the first one's stops here.
+    """
+    video = await session.scalar(
+        select(TelemedicineSession)
+        .where(
+            TelemedicineSession.appointment_id == original.id,
+            TelemedicineSession.status != TelemedicineStatus.COMPLETED,
+        )
+        .with_for_update()
+    )
+    if video is None:
+        return
+    video.appointment_id = replacement.id
+    video.valid_from, video.valid_until = link_window(replacement.during)
+    video.status = TelemedicineStatus.SCHEDULED
+    video.patient_joined_at = video.doctor_joined_at = None
+    video.patient_link_sent_at = video.doctor_link_sent_at = None
+    if replacement.doctor_id != original.doctor_id:
+        video.doctor_token = secrets.token_urlsafe(32)
+    await session.flush()
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(
+            resource="telemedicine_sessions",
+            resource_id=str(video.id),
+            patient_id=video.patient_id,
+            detail={"changed": "appointment"},
+        ),
+    )
+
+
 async def move_into_hold(
     session: AsyncSession,
     *,
@@ -896,6 +936,7 @@ async def move_into_hold(
             AccessAction.UPDATE,
             Access(resource="appointments", resource_id=str(row.id), patient_id=row.patient_id),
         )
+    await _move_video_session(session, original=original, replacement=held)
     await release_offers(session, clinic_id=clinic_id, appointment_id=original.id, keep=held.id)
     return BookingResult(Outcome.BOOKED, held)
 
@@ -1147,6 +1188,7 @@ async def reschedule(
             patient_id=original.patient_id,
         ),
     )
+    await _move_video_session(session, original=original, replacement=result.appointment)
     if override_reason is not None:
         await _record_override(session, result.appointment)
     return result

@@ -119,7 +119,7 @@ def step_hours(config: dict[str, Any]) -> dt.timedelta:
     return dt.timedelta(hours=DEFAULT_HOURS)
 
 
-async def _consents(
+async def live_consents(
     session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
 ) -> set[tuple[ConsentPurpose, ConsentChannel]]:
     rows = (
@@ -134,7 +134,7 @@ async def _consents(
     return {(purpose, channel) for purpose, channel in rows}
 
 
-def _allows(
+def allows(
     consents: set[tuple[ConsentPurpose, ConsentChannel]],
     purpose: ConsentPurpose,
     channel: ConsentChannel,
@@ -142,7 +142,7 @@ def _allows(
     return (purpose, channel) in consents or (purpose, ConsentChannel.ANY) in consents
 
 
-async def _facts(
+async def appointment_message_facts(
     session: AsyncSession, *, clinic_id: uuid.UUID, appointment: Appointment, patient: Patient
 ) -> VerifiedFacts:
     builder, _ = await appointment_facts.clinic_facts(session, clinic_id=clinic_id)
@@ -157,7 +157,7 @@ async def _facts(
     return builder.build()
 
 
-def _approved(template: str, facts: VerifiedFacts, kind: MessageKind) -> str | None:
+def approved_text(template: str, facts: VerifiedFacts, kind: MessageKind) -> str | None:
     """The rendered text if every fact is there and the gate approves it, else None."""
     try:
         text = T.render(template, facts)
@@ -194,10 +194,10 @@ async def _fallback(
     for channel, sender, address in options:
         if sender is None or not address:
             continue
-        if not _allows(consents, ConsentPurpose.APPOINTMENT_MESSAGING, channel):
+        if not allows(consents, ConsentPurpose.APPOINTMENT_MESSAGING, channel):
             continue
         template = T.SMS_REMINDER if channel is ConsentChannel.SMS else T.EMAIL_REMINDER
-        text = _approved(template, facts, MessageKind.REMINDER)
+        text = approved_text(template, facts, MessageKind.REMINDER)
         if text is None:
             continue
         try:
@@ -280,9 +280,9 @@ async def _emergency_notice(
     """The notice to the emergency contact. True sent, None not applicable, False failed."""
     if senders.whatsapp is None or not patient.secondary_contact_phone:
         return None
-    if not _allows(consents, ConsentPurpose.EMERGENCY_CONTACT, ConsentChannel.WHATSAPP):
+    if not allows(consents, ConsentPurpose.EMERGENCY_CONTACT, ConsentChannel.WHATSAPP):
         return None
-    if _approved(T.EMERGENCY_CONTACT_NOTICE, facts, MessageKind.FALLBACK) is None:
+    if approved_text(T.EMERGENCY_CONTACT_NOTICE, facts, MessageKind.FALLBACK) is None:
         return None
     # Reading the contact's number, and handing it to the provider, is a disclosure (rule 8).
     await record_access(
@@ -431,8 +431,10 @@ async def climb(
         patient = await session.get(Patient, appointment.patient_id)
         if patient is None or patient.deleted_at is not None:
             continue
-        consents = await _consents(session, clinic_id=clinic_id, patient_id=patient.id)
-        facts = await _facts(session, clinic_id=clinic_id, appointment=appointment, patient=patient)
+        consents = await live_consents(session, clinic_id=clinic_id, patient_id=patient.id)
+        facts = await appointment_message_facts(
+            session, clinic_id=clinic_id, appointment=appointment, patient=patient
+        )
 
         if appointment.fallback_sent_at is None:
             fallback = await _fallback(

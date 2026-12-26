@@ -154,6 +154,24 @@ EMAIL_REMINDER: Final = (
     "al {clinic_phone}.\n\n" + _THANKS
 )
 
+#: The links of a video consultation (M9). The doctor's names no patient: it travels by e-mail,
+#: and the appointment is in the diary.
+EMAIL_VIDEO_SUBJECT: Final = "Enlace para la consulta por video en {clinic}"
+_VIDEO_LINK = (
+    "Para entrar, abra este enlace a la hora de la cita:\n\n{video_link}\n\n"
+    "El enlace es personal, por favor no lo comparta. Funciona desde un rato antes de la hora.\n\n"
+)
+EMAIL_VIDEO_PATIENT: Final = (
+    "Señor(a) {name},\n\n"
+    "Su consulta por video en {clinic} es el {date} a las {time}.\n\n"
+    + _VIDEO_LINK
+    + "Si no puede asistir o tiene alguna duda, llámenos al {clinic_phone}.\n\n"
+    + _THANKS
+)
+EMAIL_VIDEO_DOCTOR: Final = (
+    "Tiene una consulta por video en {clinic} el {date} a las {time}.\n\n" + _VIDEO_LINK
+).rstrip()
+
 #: The emergency-contact notice (M4). Nothing about the patient, the appointment or their
 #: health: only who is writing and a number to call. Sent only where the patient's
 #: authorization covers it.
@@ -244,6 +262,8 @@ KINDS: Final[dict[str, MessageKind]] = {
     REMINDER: MessageKind.REMINDER,
     SMS_REMINDER: MessageKind.REMINDER,
     EMAIL_REMINDER: MessageKind.REMINDER,
+    EMAIL_VIDEO_PATIENT: MessageKind.VIDEO_LINK,
+    EMAIL_VIDEO_DOCTOR: MessageKind.VIDEO_LINK,
     OFFER_INTRO: MessageKind.SLOT_OFFER,
 }
 
@@ -273,6 +293,7 @@ def _values(facts: VerifiedFacts) -> dict[str, str]:
         "clinic": facts.clinic_name or MISSING,
         "clinic_phone": facts.clinic_phone or MISSING,
         "name": facts.patient_given_name or MISSING,
+        "video_link": facts.video_link or MISSING,
         "arrive": (
             str(facts.arrive_minutes_early) if facts.arrive_minutes_early is not None else MISSING
         ),

@@ -148,6 +148,10 @@ class VerifiedFacts:
     #: there is none. Never rendered and never a token -- an id, like a slot's
     #: `doctor_id`, carried for provenance of the *decision*, not of the words.
     clinic_note_id: uuid.UUID | None = None
+    #: The recipient's own join link for a video consultation (M9), set only by the worker that
+    #: e-mails it. The one address a message may contain, and only whole: the validator takes
+    #: this exact text out before it reads the draft, so any other link is still refused.
+    video_link: str | None = None
     #: True when the offered dates are the last group the patient will be
     #: shown: after them comes the closing message, not a third group. Only
     #: which numbered options follow the dates depends on it; it states no

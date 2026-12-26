@@ -50,6 +50,7 @@ SECRETS: dict[str, tuple[int, tuple[str, ...], tuple[str, ...]]] = {
             "whatsapp_access_token",
             "speech_to_text_api_key",
             "text_to_speech_api_key",
+            "document_ocr_api_key",
         ),
     ),
     "worker": (APP, _SETTINGS, ("whatsapp_access_token", "smtp_password")),

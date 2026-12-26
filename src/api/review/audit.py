@@ -157,6 +157,7 @@ ACTOR_ES: Final = {
     "seeder": "Datos de prueba",
     "sweeper": "Tareas automáticas",
     "wellness_dispatcher": "Envío de chequeos de bienestar",
+    "video_link_sender": "Envío de enlaces de video",
     "whatsapp_agent": "Agente de WhatsApp",
 }
 RESOURCE_ES: Final = {
@@ -242,12 +243,15 @@ WORDS_ES: Final = {
     "suppression_request": "solicitud de supresión del paciente",
     "uploaded_by_mistake": "subido por error",
     # What was shown, searched or changed
+    "appointment": "cita",
     "arrive_minutes_early": "minutos de anticipación",
     "audio": "audio",
     "authored_text": "texto redactado",
     "birth_date": "fecha de nacimiento",
     "document_number": "documento",
     "document_type": "tipo de documento",
+    "doctor_email": "correo del médico",
+    "doctor_link": "enlace del médico",
     "email": "correo",
     "eps": "EPS",
     "export_second_approver": "segunda aprobación de exportaciones",
@@ -258,6 +262,8 @@ WORDS_ES: Final = {
     "municipality_divipola": "municipio",
     "name": "nombre",
     "neighborhood": "barrio",
+    "patient_email": "correo del paciente",
+    "patient_link": "enlace del paciente",
     "phone": "teléfono",
     "phone_e164": "teléfono",
     "reply": "respuesta",

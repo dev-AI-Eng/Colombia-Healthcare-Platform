@@ -3,8 +3,8 @@
 Two routers, both mounted at /telemedicine:
 
 * `router` -- administrator-only (`require_admin`): 401 without a session, 403
-  for other staff. Staff enable a session on a confirmed appointment, read the
-  join links to send through the clinic's channels, and close the session. Every
+  for other staff. Staff enable a session on a confirmed appointment, see when the
+  worker e-mailed each link, copy the ones to hand over, and close the session. Every
   read and write is audited against the patient.
 * `public_router` -- the token-gated join link itself. It carries no session:
   the unguessable token is the authority, the clinic id scopes the lookup, and
@@ -49,6 +49,7 @@ _STATUS = {
     service.AppointmentNotFound: status.HTTP_404_NOT_FOUND,
     service.NotConfirmed: status.HTTP_409_CONFLICT,
     service.ConsentMissing: status.HTTP_409_CONFLICT,
+    service.ProviderMissing: status.HTTP_409_CONFLICT,
     service.LinkExpired: status.HTTP_410_GONE,
 }
 
@@ -59,7 +60,7 @@ def _raise(error: service.TelemedicineError) -> NoReturn:
     )
 
 
-def _provider(request: Request, settings: Settings) -> VideoProvider:
+def _provider(request: Request, settings: Settings) -> VideoProvider | None:
     """The provider to mint rooms with: one installed on the app (tests), else the configured one."""
     installed: VideoProvider | None = getattr(request.app.state, "video_provider", None)
     return installed if installed is not None else provider_from(settings)
@@ -81,7 +82,10 @@ class SessionOut(BaseModel):
     patient_joined_at: datetime | None
     doctor_joined_at: datetime | None
     created_at: datetime
-    #: The time-boxed join links staff send through the clinic's existing channels.
+    #: When each link was e-mailed. Null: staff hand it over.
+    patient_link_sent_at: datetime | None
+    doctor_link_sent_at: datetime | None
+    #: The time-boxed join links.
     patient_link: str
     doctor_link: str
 
@@ -102,6 +106,8 @@ def _out(
         patient_joined_at=telemedicine.patient_joined_at,
         doctor_joined_at=telemedicine.doctor_joined_at,
         created_at=telemedicine.created_at,
+        patient_link_sent_at=telemedicine.patient_link_sent_at,
+        doctor_link_sent_at=telemedicine.doctor_link_sent_at,
         patient_link=service.join_link(base, telemedicine.clinic_id, telemedicine.patient_token),
         doctor_link=service.join_link(base, telemedicine.clinic_id, telemedicine.doctor_token),
     )

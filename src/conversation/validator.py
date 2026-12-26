@@ -53,6 +53,7 @@ class MessageKind(StrEnum):
     CONFIRMATION = "confirmation"
     CANCELLATION = "cancellation"
     SLOT_OFFER = "slot_offer"
+    VIDEO_LINK = "video_link"
     REMINDER = "reminder"
     #: "A staff member will contact you" — carries no appointment facts, so
     #: stage 3 requires nothing of it.
@@ -66,6 +67,7 @@ REQUIRED: Final[dict[MessageKind, tuple[str, ...]]] = {
     MessageKind.CONFIRMATION: ("appointment_starts_at", "doctor_name"),
     MessageKind.REMINDER: ("appointment_starts_at",),
     MessageKind.SLOT_OFFER: ("offered_slots",),
+    MessageKind.VIDEO_LINK: ("appointment_starts_at", "video_link"),
     MessageKind.CANCELLATION: (),
     MessageKind.FALLBACK: (),
 }
@@ -480,7 +482,9 @@ def check_omission(draft: str, facts: VerifiedFacts, kind: MessageKind) -> list[
             # cannot be complete without it.
             findings.append(Finding(Reason.MISSING_REQUIRED_FACT, name, "not in verified_facts"))
             continue
-        if not _mentions(name, facts, present):
+        # Whole and as it is: part of a link, or one in capitals, opens nothing.
+        stated = value in draft if name == "video_link" else _mentions(name, facts, present)
+        if not stated:
             findings.append(Finding(Reason.MISSING_REQUIRED_FACT, name, "absent from draft"))
     return findings
 
@@ -527,9 +531,10 @@ def validate(draft: str, facts: VerifiedFacts, kind: MessageKind) -> Verdict:
     # be harmless -- but then the first-stage-wins rule would live in the
     # return statement rather than in the control flow, and the next person to
     # add a stage with a cost would not notice.
-    if findings := check_provenance(draft, facts):
+    wording = draft.replace(facts.video_link, " ") if facts.video_link else draft
+    if findings := check_provenance(wording, facts):
         return Verdict(approved=False, findings=tuple(findings))
-    if findings := check_forbidden(draft, facts):
+    if findings := check_forbidden(wording, facts):
         return Verdict(approved=False, findings=tuple(findings))
     if findings := check_omission(draft, facts, kind):
         return Verdict(approved=False, findings=tuple(findings))

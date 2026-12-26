@@ -127,7 +127,7 @@ deploy/deploy.sh compose exec api python -m src.audit.check --anchors /tmp/ancho
 | `PHI_ENCRYPTION_KEY`, `PHI_BLIND_INDEX_KEY` | API, worker | **Never change them alone.** What is already stored could not be read or found. There is no re-encryption command |
 | `AUDIT_CHAIN_KEY` | API, worker | The same: the entries already written would stop matching |
 | `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN` | API; the last one also the worker | `deploy.sh secrets` |
-| `OPENAI_API_KEY`, `GROQ_API_KEY`, `SPEECH_TO_TEXT_API_KEY`, `TEXT_TO_SPEECH_API_KEY` | API | `deploy.sh secrets`. All optional |
+| `OPENAI_API_KEY`, `GROQ_API_KEY`, `SPEECH_TO_TEXT_API_KEY`, `TEXT_TO_SPEECH_API_KEY`, `DOCUMENT_OCR_API_KEY` | API | `deploy.sh secrets`. All optional |
 | `SMTP_PASSWORD` | Worker | `deploy.sh secrets` |
 | `RCLONE_CONFIG` | Backup | `deploy.sh secrets`. The whole rclone file, with a destination for each bucket |
 
@@ -156,6 +156,13 @@ Things an administrator should know:
 - An administrator can turn on the rule of the second approver and only the operator can turn it off, after confirming it with another administrator of the clinic. The approver's access has to be at least three days older than the request, so a new or reset account cannot approve at once.
 - `/review/audit-log/verify` checks the chain of the whole platform, because the chain is one. It says whether it is intact and nothing about other clinics.
 
+## Video consultations and scanned pages
+
+Both are off until configured in `settings.env`, then `deploy.sh api COMMIT` again.
+
+- **Video.** `TELEMEDICINE_PROVIDER=jitsi` and `TELEMEDICINE_BASE_URL=https://…`, the address of a Jitsi Meet server the clinic runs or contracts under a data-processing agreement, never a public one. Turn on its [secure domain](https://jitsi.github.io/handbook/docs/devops-guide/secure-domain/), with an account for each doctor: only they open a room, and the patient waits. The links go by e-mail with the `SMTP_*` settings; without them staff copy each link from Teleconsulta.
+- **Scanned pages.** `DOCUMENT_OCR_MODEL`, `DOCUMENT_OCR_BASE_URL` and the secret `DOCUMENT_OCR_API_KEY`. Measure the model before choosing it, with pages that are nobody's record: `python -m src.documents.evaluate_ocr FOLDER --threshold 95`.
+
 ## Alertas
 
 The monitor runs every 5 minutes, writes to `ALERT_EMAIL_TO` when something starts failing, once a day while it lasts, and when it is over. `deploy.sh compose exec worker python -m src.workers.monitor` runs it now.
@@ -165,7 +172,7 @@ The monitor runs every 5 minutes, writes to `ALERT_EMAIL_TO` when something star
 | Las tareas automáticas están atrasadas o fallan | Recordatorios y limpieza no corren a tiempo | `compose logs --tail 200 worker`. Si está detenido: `compose up -d worker`. Un recordatorio atrasado sale en la siguiente vuelta |
 | El evaluador rechaza demasiados mensajes | Más del 30 % de los borradores no pasó la revisión, o el proveedor no responde | Los pacientes reciben el texto aprobado y el caso pasa al personal, así que nada inseguro salió. Revise la clave y el estado del proveedor, y si `EVALUATOR_MODEL` sigue existiendo |
 | Las notas de voz no se están entendiendo | Más de la mitad de las notas de un día no se pudo usar | Se pide a los pacientes que escriban. Revise el proveedor de voz |
-| Hay mensajes que no salen | WhatsApp o el correo rechazó tres o más en una hora | `compose logs worker api`, eventos `reminder.send_failed`, `whatsapp.reply_failed` y `no_response.fallback_failed`. Revise el token de Meta, el límite diario del número y las plantillas |
+| Hay mensajes que no salen | WhatsApp o el correo rechazó tres o más en una hora | `compose logs worker api`, eventos `reminder.send_failed`, `whatsapp.reply_failed`, `video_link.send_failed` y `no_response.fallback_failed`. Revise el token de Meta, el límite diario del número y las plantillas |
 | El sistema está fallando | Cinco o más errores inesperados en una hora | `compose logs --tail 500 api`, evento `unhandled_exception`; cada uno trae el id de la solicitud. Si empezó con una versión nueva: `deploy.sh rollback api` |
 | La copia de seguridad no está al día | No hubo copia en 3 horas, falló o no salió del servidor | `compose logs --tail 50 backup` y luego `compose run --rm backup backup.sh once`. Suele ser la clave del almacenamiento o el disco |
 | El disco se está llenando | Más del 85 % | `docker system df`. Las versiones viejas se borran con `docker image prune -a`, que no toca los datos |

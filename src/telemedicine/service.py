@@ -13,12 +13,11 @@ The join link itself is ours -- our tokenised endpoint -- so the time box is
 enforced by our code regardless of which provider minted the room. The provider
 (the client's spike pick) only supplies the destination URL.
 
-Automated patient delivery of the link over WhatsApp is a client-side
-dependency, not built here: a proactive message outside the 24-hour window must
-be a Meta-approved template (a deploy dependency, CLAUDE.md 9a), and whether the
-link may be sent by WhatsApp at all is a legal question for the client's counsel
-(Resolucion 1644 de 2026, Art. 24.5). Until both are answered, staff read the
-links from the API and send them through the clinic's existing channels.
+The link follows the appointment. Cancelling it closes both links, and moving it moves the
+session with it (`scheduling.booking`), so the same link opens at the new hour.
+
+`src.workers.video_links` e-mails the links. Nothing is sent by WhatsApp, for the reasons
+given there; staff can also copy each link from the screen.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from __future__ import annotations
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,14 +36,11 @@ from src.identity.models import ConsentPurpose
 from src.identity.repository import has_live_consent
 from src.registry.repository import not_deleted
 from src.scheduling.models import Appointment, AppointmentStatus
-from src.telemedicine.models import TelemedicineSession, TelemedicineStatus
+from src.telemedicine.models import TelemedicineSession, TelemedicineStatus, link_window
 from src.telemedicine.provider import VideoProvider
 
-#: The time box around the appointment: the link opens this long before the start
-#: and closes this long after the end. ponytail: constants; move to clinic
-#: settings if clinics need their own grace windows.
-_LEAD = timedelta(minutes=15)
-_GRACE = timedelta(minutes=30)
+#: The appointment is not going to happen under this session any more.
+_OVER = (AppointmentStatus.CANCELLED, AppointmentStatus.RESCHEDULED)
 
 
 class TelemedicineError(Exception):
@@ -75,6 +71,13 @@ class ConsentMissing(TelemedicineError):
         super().__init__(
             "El paciente no tiene una autorización vigente para telemedicina. "
             "Regístrela en su ficha."
+        )
+
+
+class ProviderMissing(TelemedicineError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Aún no hay un proveedor de video conectado. Lo conecta quien administra el sistema."
         )
 
 
@@ -112,7 +115,7 @@ async def enable(
     *,
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
-    provider: VideoProvider,
+    provider: VideoProvider | None,
     now: datetime,
 ) -> TelemedicineSession:
     """Create a telemedicine session for a confirmed appointment (idempotent per appointment)."""
@@ -138,11 +141,10 @@ async def enable(
         return existing
     if appointment.status != AppointmentStatus.CONFIRMED:
         raise NotConfirmed()
+    if provider is None:
+        raise ProviderMissing()
 
-    # The `during_bounded` CHECK on appointments guarantees both bounds are finite,
-    # so the subtraction/addition below is always on real datetimes.
-    start, end = appointment.during.lower, appointment.during.upper
-
+    valid_from, valid_until = link_window(appointment.during)
     room = provider.create_room(reference=str(appointment_id))
     telemedicine = TelemedicineSession(
         clinic_id=clinic_id,
@@ -155,8 +157,8 @@ async def enable(
         doctor_url=room.doctor_url,
         patient_token=_token(),
         doctor_token=_token(),
-        valid_from=start - _LEAD,  # type: ignore[operator]
-        valid_until=end + _GRACE,  # type: ignore[operator]
+        valid_from=valid_from,
+        valid_until=valid_until,
     )
     session.add(telemedicine)
     await session.flush()
@@ -210,6 +212,9 @@ async def join(session: AsyncSession, *, clinic_id: uuid.UUID, token: str, now: 
         or now > telemedicine.valid_until
     ):
         raise LinkExpired()
+    appointment = await session.get_one(Appointment, telemedicine.appointment_id)
+    if appointment.status in _OVER:
+        raise LinkExpired()
     # Withdrawing the authorization closes the link for both sides. The answer is the same as
     # for an expired one: the link is public, and why it closed is the patient's affair.
     if not await _authorized(session, clinic_id=clinic_id, patient_id=telemedicine.patient_id):
@@ -259,5 +264,5 @@ async def complete(
 
 
 def join_link(base_url: str, clinic_id: uuid.UUID, token: str) -> str:
-    """The tokenised, time-boxed join link staff send through the clinic's channels."""
+    """The tokenised, time-boxed join link that is e-mailed, or that staff hand over."""
     return f"{base_url.rstrip('/')}/telemedicine/join/{clinic_id}/{token}"

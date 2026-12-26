@@ -193,11 +193,9 @@ class Settings(BaseSettings):
     document_ocr_base_url: str = ""
     document_ocr_model: str = ""
 
-    #: The telemedicine video provider (M9). Deferred to the milestone's technical spike;
-    #: until the client's vendor is wired up, a deterministic fake mints placeholder rooms
-    #: and the time-boxed join links (ours, not the provider's) work end to end.
-    telemedicine_provider: str = ""
-    telemedicine_api_key: SecretStr = SecretStr("")
+    #: Who hosts the video consultations (M9): a Jitsi Meet server and its https address.
+    #: Empty: placeholder rooms on a developer's machine, and no sessions anywhere else.
+    telemedicine_provider: Literal["", "jitsi"] = ""
     telemedicine_base_url: str = ""
 
     @property
@@ -310,6 +308,12 @@ class Settings(BaseSettings):
             database=self.postgres_db,
             query=self._ssl,
         )
+
+    @model_validator(mode="after")
+    def _video_needs_an_address(self) -> Settings:
+        if self.telemedicine_provider and not self.telemedicine_base_url.startswith("https://"):
+            raise ValueError("telemedicine_base_url must be the https address of the video server")
+        return self
 
     @model_validator(mode="after")
     def _require_real_secrets_outside_local(self) -> Settings:

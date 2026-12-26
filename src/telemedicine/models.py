@@ -19,7 +19,7 @@ threat. The table is already behind row-level security.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from sqlalchemy import (
@@ -31,10 +31,24 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.core.crypto import EncryptedString
 from src.core.db import Base, string_enum
+
+#: The time box around the appointment: the link opens this long before the start
+#: and closes this long after the end. ponytail: constants; move to clinic
+#: settings if clinics need their own grace windows.
+_LEAD = timedelta(minutes=15)
+_GRACE = timedelta(minutes=30)
+
+
+def link_window(during: Range[datetime]) -> tuple[datetime, datetime]:
+    """When the links of an appointment open and close."""
+    if during.lower is None or during.upper is None:
+        raise ValueError("an appointment has a start and an end")  # CHECK during_bounded
+    return during.lower - _LEAD, during.upper + _GRACE
 
 
 class TelemedicineStatus(StrEnum):
@@ -87,4 +101,7 @@ class TelemedicineSession(Base):
     valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     patient_joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     doctor_joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: When the worker e-mailed each link. Null: not sent, staff hand it over.
+    patient_link_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    doctor_link_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

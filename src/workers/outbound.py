@@ -1,4 +1,4 @@
-"""Everything the system sends on its own, in one pass: reminders, then the no-reply ladder.
+"""Everything the system sends on its own, in one pass: reminders, video links, then the ladder.
 
 The background worker runs `run_once` every few minutes (`scheduling.jobs`), and
 `python -m src.workers.outbound` runs it once by hand. Each clinic is its own transaction,
@@ -12,6 +12,7 @@ What can be sent depends on what is configured, and nothing is pretended:
   the sender registration are the client's to choose (Rev3, client-side dependencies),
   so the ladder sends email only, even for a clinic with `sms_enabled` on.
 - **The email fallback** needs an SMTP host and From address (`email.from_settings`).
+- **The links of a video consultation** need the same SMTP host.
 - **The emergency-contact notice** goes through WhatsApp, as the reminders do.
 """
 
@@ -32,7 +33,7 @@ from src.core.logging import configure_logging, get_logger
 from src.core.ops import Signal, signal_apart
 from src.registry.models import Clinic
 from src.wellness import dispatch as wellness_dispatch
-from src.workers import no_response, reminder_dispatch
+from src.workers import no_response, reminder_dispatch, video_links
 
 log = get_logger(__name__)
 
@@ -52,6 +53,9 @@ class OutboundReport:
     #: Wellness check-ins sent and failed this pass (M7).
     wellness_sent: int = 0
     wellness_failed: int = 0
+    #: Links of video consultations e-mailed and failed this pass (M9).
+    video_links_sent: int = 0
+    video_links_failed: int = 0
 
 
 async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> OutboundReport:
@@ -89,6 +93,12 @@ async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> Out
                 )
                 totals["wellness_sent"] += wellness.sent
                 totals["wellness_failed"] += wellness.failed
+            if mail is not None:
+                links = await video_links.sweep_clinic(
+                    clinic_id=clinic_id, now=moment, sender=mail, base_url=settings.app_base_url
+                )
+                totals["video_links_sent"] += links.sent
+                totals["video_links_failed"] += links.failed
             ladder = await no_response.sweep_clinic(
                 clinic_id=clinic_id,
                 now=moment,
@@ -125,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{report.reminders_skipped} skipped; {report.no_whatsapp} clinic(s) without WhatsApp "
         f"configured. No-reply ladder: {report.fallbacks} fallback(s), {report.escalated} "
         f"case(s), {report.notices} emergency-contact notice(s), {report.ladder_failed} failed. "
-        f"Wellness: {report.wellness_sent} sent, {report.wellness_failed} failed."
+        f"Wellness: {report.wellness_sent} sent, {report.wellness_failed} failed. "
+        f"Video links: {report.video_links_sent} sent, {report.video_links_failed} failed."
     )
     return 0
 
