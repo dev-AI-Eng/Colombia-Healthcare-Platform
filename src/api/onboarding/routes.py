@@ -226,13 +226,15 @@ async def upload(
                 handle.write(chunk)
 
         try:
-            result = read_isolated(target)
+            # In a thread, here and below: the parse and the model calls inside `analyse`
+            # take seconds, and on the event loop everybody else would wait for them.
+            result = await asyncio.to_thread(read_isolated, target)
         except UnreadableFile as error:
             # The reader's refusals are written for the person who uploaded the
             # file, so they are passed through rather than replaced.
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
 
-        reports = list(service.analyse(result))
+        reports = list(await asyncio.to_thread(service.analyse, result))
         sha256 = digest.hexdigest()
 
         # A confirmed mapping for a file of this shape replaces the proposal.
@@ -473,7 +475,7 @@ async def answer_structure(
     answers[body.id] = body.approved
 
     try:
-        result = read_isolated(source, answers)
+        result = await asyncio.to_thread(read_isolated, source, answers)
     except UnreadableFile as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
 
@@ -489,7 +491,7 @@ async def answer_structure(
 
     # The headings may be different ones now, so the mapping is proposed afresh
     # rather than carried across from a table that no longer exists.
-    reports = list(service.analyse(result))
+    reports = list(await asyncio.to_thread(service.analyse, result))
     mappings = {r.sheet: _default_mapping(r) for r in reports}
     stored = dict(record.report or {})
     _store_reports(
@@ -611,7 +613,7 @@ async def set_mapping(
         # The sheet holds something other than we guessed, so its columns are
         # matched again against the right set of fields rather than kept.
         sheet = next(s for s in parsed.sheets if s.name == body.sheet)
-        report = service.reanalyse(sheet, Entity(body.entity))
+        report = await asyncio.to_thread(service.reanalyse, sheet, Entity(body.entity))
         reports[index] = report
         if not body.mapping:
             # No corrections came with the change, so start from the fresh proposal.
@@ -723,7 +725,8 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
         if not any(mapping.values()):
             continue  # nothing confirmed for this sheet, so nothing to import
 
-        rows, columns = service.validate(
+        rows, columns = await asyncio.to_thread(
+            service.validate,
             sheet,
             report.entity,
             mapping,
@@ -929,14 +932,15 @@ async def transform_log(
             status.HTTP_409_CONFLICT,
             ("Revise las filas de la importación antes de ver su registro."),
         )
+    explanations = await guidance.explain_all(
+        {(e.rule, e.target_field or "") for e in entries if e.status != "valid"}
+    )
     out: list[CellOut] = []
     for e in entries:
         # Guidance only where something was held back. A cell that converted
         # needs no instruction, and explaining every successful rule would bury
         # the handful that have to be acted on.
-        explanation = (
-            guidance.explain(e.rule, e.target_field or "") if e.status != "valid" else None
-        )
+        explanation = explanations[e.rule, e.target_field or ""] if e.status != "valid" else None
         out.append(
             CellOut(
                 row_number=e.row_number,
@@ -1009,7 +1013,8 @@ async def commit(
         if not any(mapping.values()):
             continue
         sheet = next(s for s in parsed.sheets if s.name == report.sheet)
-        rows, _ = service.validate(
+        rows, _ = await asyncio.to_thread(
+            service.validate,
             sheet,
             report.entity,
             mapping,

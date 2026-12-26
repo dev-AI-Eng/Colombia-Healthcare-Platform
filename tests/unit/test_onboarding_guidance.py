@@ -8,9 +8,11 @@ receptionist facing an English refusal and no instruction.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
+import threading
 from typing import Final
 
 import pytest
@@ -217,6 +219,50 @@ def test_one_call_per_rule_however_many_cells_share_it(monkeypatch) -> None:  # 
     for _ in range(50):
         guidance.explain("phone.not_assigned", "phone_e164")
     assert calls == ["phone.not_assigned"]
+
+
+async def test_a_slow_provider_neither_stops_the_api_nor_keeps_the_reviewer_waiting(
+    monkeypatch,
+) -> None:  # type: ignore[no-untyped-def]
+    """The first view of a log asked for its wordings one by one on the event loop, and
+    nobody else was answered until the last had arrived."""
+    guidance._generated.cache_clear()
+    monkeypatch.setattr(guidance, "get_settings", lambda: _settings_with_a_key(), raising=True)
+    monkeypatch.setattr(guidance, "WORDING_WAIT_SECONDS", 0.3)
+    let_go = threading.Event()
+    calls: list[str] = []
+
+    def _slow(rule: str, means: str) -> guidance.Explanation:
+        calls.append(rule)
+        if rule == "phone.unparseable":
+            let_go.wait(5)
+        return guidance.Explanation(rule, "generado", "haga esto", "openai")
+
+    monkeypatch.setattr(llm, "explain_rule", _slow)
+    quick, slow = ("phone.not_assigned", "phone_e164"), ("phone.unparseable", "phone_e164")
+
+    beats = 0
+
+    async def others() -> None:
+        nonlocal beats
+        while True:
+            await asyncio.sleep(0.01)
+            beats += 1
+
+    heart = asyncio.create_task(others())
+    try:
+        first = await guidance.explain_all([quick, slow, quick])
+        second = await guidance.explain_all([slow])
+        assert beats > 10, "the event loop was held while the provider was asked"
+        assert first[quick].source == "openai"  # type: ignore[union-attr]
+        assert first[slow].source == second[slow].source == "table"  # type: ignore[union-attr]
+        assert calls.count(slow[0]) == 1, "a call still on its way was made again"
+    finally:
+        let_go.set()
+        heart.cancel()
+    monkeypatch.setattr(guidance, "WORDING_WAIT_SECONDS", 5.0)
+    assert (await guidance.explain_all([slow]))[slow].source == "openai"  # type: ignore[union-attr]
+    assert await guidance.explain_all([]) == {}
 
 
 def test_with_no_key_the_table_answers_and_nothing_is_called(monkeypatch) -> None:  # type: ignore[no-untyped-def]

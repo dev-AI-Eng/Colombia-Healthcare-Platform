@@ -35,6 +35,9 @@ called, and nothing here can change them.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Final
@@ -324,7 +327,52 @@ def explain(rule: str, field_name: str = "") -> Explanation | None:
     means = field.description if field else written[0]
     if get_settings().mapping_llm_available and (generated := _generated(rule, means)):
         return generated
-    return Explanation(rule, written[0], written[1])
+    return _written(rule)
+
+
+#: How long a screen waits for generated wording. A person is waiting for the
+#: page, and the written table is there from the start.
+WORDING_WAIT_SECONDS: Final = 3.0
+
+#: Its own threads, so that a slow provider here never holds the ones that send messages.
+_ASKING = ThreadPoolExecutor(max_workers=8, thread_name_prefix="wording")
+_asked: dict[tuple[str, str], Future[Explanation | None]] = {}
+
+
+async def explain_all(
+    pairs: Iterable[tuple[str, str]],
+) -> dict[tuple[str, str], Explanation | None]:
+    """`explain` for every (rule, field) of a screen, together and off the event loop.
+
+    One at a time on the loop, the first view after a restart stopped the whole API for as
+    long as all the answers took: 16 seconds for one ordinary file. What has not arrived in
+    `WORDING_WAIT_SECONDS` is answered from the table; the call goes on and its wording is
+    cached for the next view, which does not ask again for one still on its way.
+    """
+    futures: dict[tuple[str, str], Future[Explanation | None]] = {}
+    for pair in set(pairs):
+        if pair not in _asked:
+            _asked[pair] = _ASKING.submit(explain, *pair)
+        futures[pair] = _asked[pair]
+    if futures:
+        await asyncio.wait(
+            [asyncio.wrap_future(future) for future in futures.values()],
+            timeout=WORDING_WAIT_SECONDS,
+        )
+    answers: dict[tuple[str, str], Explanation | None] = {}
+    for pair, future in futures.items():
+        if future.done():
+            _asked.pop(pair, None)
+            answers[pair] = future.result()
+        else:
+            answers[pair] = _written(pair[0])
+    return answers
+
+
+def _written(rule: str) -> Explanation | None:
+    """The table's own words for a rule, or None when it has no such rule."""
+    written = GUIDANCE.get(rule)
+    return Explanation(rule, *written) if written else None
 
 
 def missing_rules(rules: set[str]) -> set[str]:

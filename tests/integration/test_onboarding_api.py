@@ -9,6 +9,7 @@ refusal.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.onboarding import routes
 from src.core.crypto import blind_index
 from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
@@ -2692,3 +2694,65 @@ async def test_answering_the_second_date_column_keeps_the_first(scoped: TestClie
         assert scoped.put(f"{path}/mapping", json=answer).status_code == 200
     validated = scoped.post(f"{path}/validate").json()
     assert validated["can_commit"], validated["blocking"]
+
+
+# ------------------------------------------------------------ nobody else waits
+async def test_no_step_of_an_import_holds_the_event_loop(
+    scoped: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parse, the conversion and every question to a model run in a thread.
+
+    One uvicorn process serves the clinic, so a step that ran on its event loop stopped the
+    panel for everybody, sign-in included, for as long as a file or a provider took.
+    """
+    seen: dict[str, bool] = {}
+
+    def watch(owner: object, name: str) -> None:
+        real = getattr(owner, name)
+
+        def watched(*args: object, **kwargs: object) -> object:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                seen.setdefault(name, True)
+            else:
+                seen[name] = False
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, watched)
+
+    watch(routes, "read_isolated")
+    for name in ("analyse", "reanalyse", "validate"):
+        watch(routes.service, name)
+    watch(routes.guidance, "explain")
+
+    # A title above the headings, which the importer asks about.
+    file = (
+        b"PACIENTES;;;;\nTIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\n"
+        b"CC;1020304050;Ana;Ruiz;123\nCC;1020304051;Eva;Paz;456\n"
+    )
+    sent = scoped.post("/onboarding/uploads", files={"file": ("titulo.csv", file)})
+    assert sent.status_code == 201, sent.text
+    url = f"/onboarding/uploads/{sent.json()['session_id']}"
+    question = sent.json()["structure_questions"][0]["id"]
+    on_upload = dict(seen)
+    seen.clear()
+    answer = scoped.post(f"{url}/structure", json={"id": question, "approved": True})
+    assert answer.status_code == 200, answer.text
+    assert on_upload == seen == {"read_isolated": True, "analyse": True}
+
+    sheet = answer.json()["sheets"][0]["sheet"]
+    for entity in ("doctor", "patient"):
+        changed = scoped.put(
+            f"{url}/mapping", json={"sheet": sheet, "mapping": {}, "entity": entity}
+        )
+        assert changed.status_code == 200, changed.text
+    assert scoped.post(f"{url}/validate").status_code == 200
+    log = scoped.get(f"{url}/transform-log")
+    assert any(cell["means"] for cell in log.json()), log.text
+    assert seen == dict.fromkeys(
+        ("read_isolated", "analyse", "reanalyse", "validate", "explain"), True
+    )
+    seen.clear()
+    done = scoped.post(f"{url}/commit")
+    assert seen == {"validate": True}, done.text
