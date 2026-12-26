@@ -26,6 +26,7 @@ from src.api.dependencies import (
     require_admin,
     require_found,
 )
+from src.api.review.live import TOPIC_EXPORTS, notify
 from src.api.review.schemas import Page
 from src.audit.context import AccessAction
 from src.audit.service import Access
@@ -130,6 +131,13 @@ async def _describe(
     ]
 
 
+async def _afterwards(clinic_id: uuid.UUID, export_id: uuid.UUID) -> None:
+    """Once the answer has gone out: make the file, if it is approved, and tell the open screens
+    that the list changed. A file the worker makes instead reaches them by their timed refresh."""
+    await exports.generate(clinic_id, export_id)
+    notify(clinic_id, TOPIC_EXPORTS)
+
+
 def _about(export_id: uuid.UUID | None = None) -> Access:
     return Access(resource=exports.RESOURCE, resource_id=str(export_id) if export_id else None)
 
@@ -198,7 +206,7 @@ async def request_export(
         # What was proved stays used: a code is good once, whatever the answer.
         await session.commit()
         raise HTTPException(status.HTTP_409_CONFLICT, error.detail_es) from error
-    afterwards.add_task(exports.generate, admin.clinic_id, export.id)
+    afterwards.add_task(_afterwards, admin.clinic_id, export.id)
     return (await _describe(session, admin, [export]))[0]
 
 
@@ -266,16 +274,20 @@ async def approve_export(
         now=dt.datetime.now(dt.UTC),
     )
     approved = await _decide(session, admin, export_id, approve=True)
-    afterwards.add_task(exports.generate, admin.clinic_id, export_id)
+    afterwards.add_task(_afterwards, admin.clinic_id, export_id)
     return approved
 
 
 @router.post(
     "/{export_id}/reject", response_model=ExportOut, summary="Reject somebody else's request"
 )
-async def reject_export(session: SessionDep, admin: AdminDep, export_id: uuid.UUID) -> ExportOut:
+async def reject_export(
+    session: SessionDep, admin: AdminDep, export_id: uuid.UUID, afterwards: BackgroundTasks
+) -> ExportOut:
     await _to_decide(session, admin, export_id, AccessAction.EXPORT_REJECT)
-    return await _decide(session, admin, export_id, approve=False)
+    rejected = await _decide(session, admin, export_id, approve=False)
+    afterwards.add_task(_afterwards, admin.clinic_id, export_id)
+    return rejected
 
 
 class LinkOut(BaseModel):

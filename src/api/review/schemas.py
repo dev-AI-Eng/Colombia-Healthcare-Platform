@@ -564,6 +564,8 @@ class EscalationOut(BaseModel):
     status: str
     detail_es: str
     context: dict[str, Any]
+    #: What the patient answered to a wellness check-in. Null on every other case.
+    patient_reply: str | None
     created_at: datetime
     resolved_at: datetime | None
     #: What was done about it and by whom. Null on a case closed before accounts existed.
@@ -590,6 +592,7 @@ class EscalationOut(BaseModel):
             status=str(row.status),
             detail_es=row.detail_es,
             context=dict(row.context or {}),
+            patient_reply=row.patient_reply,
             created_at=row.created_at,
             resolved_at=row.resolved_at,
             resolution_note=row.resolution_note,

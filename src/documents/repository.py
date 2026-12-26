@@ -19,6 +19,7 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access, record_accesses
 from src.documents.models import Document, DocumentStatus
 from src.registry.models import Patient
+from src.registry.repository import not_deleted
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +33,7 @@ def _statement(clinic_id: uuid.UUID) -> Select[Any]:
     return (
         select(Document, patient.given_names, patient.family_names)
         .outerjoin(patient, patient.id == Document.patient_id)
-        .where(Document.clinic_id == clinic_id)
+        .where(Document.clinic_id == clinic_id, not_deleted(Document.patient_id))
     )
 
 

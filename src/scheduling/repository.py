@@ -24,6 +24,7 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access, record_accesses
 from src.core.pagination import PageRequest, PageResult, fetch_page
 from src.registry.models import Doctor, Location, Patient
+from src.registry.repository import not_deleted
 from src.scheduling.models import (
     ACTIVE_STATUSES,
     Appointment,
@@ -339,6 +340,27 @@ async def get_appointment(
     return view
 
 
+async def has_time_reserved(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
+) -> bool:
+    """Whether the patient still occupies a doctor's time, now or later.
+
+    Reads no patient data, so it records nothing. A lapsed hold does not count.
+    """
+    found = await session.scalar(
+        select(Appointment.id)
+        .where(
+            Appointment.clinic_id == clinic_id,
+            Appointment.patient_id == patient_id,
+            Appointment.status.in_(ACTIVE_STATUSES),
+            func.upper(Appointment.during) > func.now(),
+            or_(Appointment.expires_at.is_(None), Appointment.expires_at > func.now()),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def list_patient_appointments(
     session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
 ) -> list[AppointmentView]:
@@ -533,6 +555,7 @@ async def count_open_escalations(session: AsyncSession, *, clinic_id: uuid.UUID)
             .where(
                 Escalation.clinic_id == clinic_id,
                 Escalation.status == EscalationStatus.OPEN,
+                not_deleted(Escalation.patient_id),
             )
         )
     ) or 0

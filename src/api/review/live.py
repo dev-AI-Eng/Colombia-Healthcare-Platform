@@ -75,6 +75,7 @@ LISTENERS_TOTAL: Final = 64
 #: follow-up list does not need redrawing because the audit log grew.
 TOPIC_APPOINTMENTS: Final = "appointments"
 TOPIC_ESCALATIONS: Final = "escalations"
+TOPIC_EXPORTS: Final = "exports"
 
 #: clinic id -> the queues of every dashboard currently watching it.
 _listeners: dict[uuid.UUID, set[asyncio.Queue[str]]] = {}

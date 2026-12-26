@@ -403,6 +403,9 @@ class Escalation(Base):
     )
     detail_es: Mapped[str] = mapped_column(String(500))
     context: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    # What the patient wrote, when the case is their answer to a wellness check-in. Encrypted:
+    # it may say how they are. Never put patient text in `context`, which is not.
+    patient_reply: Mapped[str | None] = mapped_column(EncryptedString)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # What was done about it, and by whom. Null on cases closed before accounts existed.

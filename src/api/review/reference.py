@@ -37,8 +37,6 @@ from src.scheduling.models import (
     AppointmentType,
     AvailabilityException,
     AvailabilityRule,
-    Escalation,
-    EscalationStatus,
 )
 
 router = APIRouter()
@@ -51,7 +49,6 @@ _CLINIC_TABLES = (
     ("doctors", Doctor),
     ("availability_rules", AvailabilityRule),
     ("availability_exceptions", AvailabilityException),
-    ("patients", Patient),
     ("phone_bindings", PhoneBinding),
     ("consents", Consent),
     ("appointments", Appointment),
@@ -73,6 +70,13 @@ async def summary(session: SessionDep, settings: SettingsDep, scope: ClinicScope
         )
         or 0
     )
+    # The same patients their list shows: a deleted one keeps a row and is in neither.
+    counts["patients"] = (
+        await session.scalar(
+            select(func.count()).select_from(Patient).where(Patient.deleted_at.is_(None))
+        )
+        or 0
+    )
     clinic = await registry.get_clinic(session, scope.clinic_id)
     configured = (clinic.settings or {}) if clinic is not None else {}
     return Summary(
@@ -81,15 +85,7 @@ async def summary(session: SessionDep, settings: SettingsDep, scope: ClinicScope
         real_patient_data_allowed=settings.allow_real_patient_data,
         row_counts=counts,
         appointments_by_status=await scheduling.count_by_status(session, clinic_id=scope.clinic_id),
-        open_cases=await session.scalar(
-            select(func.count())
-            .select_from(Escalation)
-            .where(
-                Escalation.clinic_id == scope.clinic_id,
-                Escalation.status == EscalationStatus.OPEN,
-            )
-        )
-        or 0,
+        open_cases=await scheduling.count_open_escalations(session, clinic_id=scope.clinic_id),
         missing_setup=[] if configured.get(CLINIC_PHONE_SETTING) else [CLINIC_PHONE_SETTING],
     )
 

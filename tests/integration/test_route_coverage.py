@@ -249,6 +249,12 @@ ROUTES: dict[str, Route] = {
         ("update patients", "create phone_bindings"),
         body=lambda _: {"phone": "3154445566"},
     ),
+    "DELETE /review/patients/{patient_id}": Route(
+        Who.ADMIN,
+        "a deleted patient, why, and whether their scans were erased",
+        ("delete patients", "update consents", "update phone_bindings", "delete documents"),
+        tested_in="tests/integration/test_patient_deletion.py::test_a_deleted_patient_is_gone",
+    ),
     "POST /review/patients/{patient_id}/contact": Route(
         Who.STAFF,
         "a patient's contact data, in full",
@@ -469,6 +475,36 @@ ROUTES: dict[str, Route] = {
     ),
     # ------------------------------------------------------------- surgical (M6)
     "GET /surgical/rooms": Route(Who.ADMIN, note="the clinic's operating rooms"),
+    "POST /surgical/rooms": Route(
+        Who.ADMIN,
+        "the clinic's own configuration",
+        ("update operating_rooms",),
+        body=lambda _: {"name": "Quirófano 9"},
+    ),
+    "PUT /surgical/rooms/{room_id}": Route(
+        Who.ADMIN,
+        "the clinic's own configuration",
+        ("update operating_rooms",),
+        tested_in=f"{_SURGICAL}::test_rooms_and_roster_are_set_up_over_http",
+    ),
+    "PUT /surgical/anesthesiologists/{doctor_id}": Route(
+        Who.ADMIN,
+        "the clinic's own configuration",
+        ("update anesthesiologists",),
+        body=lambda _: {"active": True},
+    ),
+    "GET /surgical/surgeries": Route(
+        Who.ADMIN,
+        "surgeries with a room and a time, and their patients",
+        ("read surgeries",),
+        tested_in=f"{_SURGICAL}::test_an_emergency_is_recorded_and_completed_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/complete": Route(
+        Who.ADMIN,
+        "a completed surgery and its patient",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_an_emergency_is_recorded_and_completed_over_http",
+    ),
     "GET /surgical/anesthesiologists": Route(Who.ADMIN, note="the anaesthesiologist roster"),
     "GET /surgical/waitlist": Route(
         Who.ADMIN, "surgeries a patient is waiting for", ("read surgeries",), tested_in=_DATA_SWEEP
@@ -502,6 +538,12 @@ ROUTES: dict[str, Route] = {
         "a confirmed surgery and its patient",
         ("update surgeries",),
         tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
+    ),
+    "POST /surgical/surgeries/{surgery_id}/cancel": Route(
+        Who.ADMIN,
+        "a cancelled surgery and its patient",
+        ("update surgeries",),
+        tested_in=f"{_SURGICAL}::test_a_cancelled_surgery_frees_its_room",
     ),
     "POST /surgical/surgeries/{surgery_id}/checklist": Route(
         Who.ADMIN,
@@ -550,6 +592,12 @@ ROUTES: dict[str, Route] = {
         ("create documents",),
         tested_in=f"{_DOCUMENTS}::test_upload_ocr_match_and_link_over_http",
     ),
+    "DELETE /documents/{document_id}": Route(
+        Who.ADMIN,
+        "an erased scanned record, and why",
+        ("delete documents",),
+        tested_in=f"{_DOCUMENTS}::test_a_document_is_deleted_with_a_reason_that_stays_in_the_log",
+    ),
     "POST /documents/{document_id}/ocr": Route(
         Who.ADMIN,
         "a scanned page disclosed to the OCR engine",
@@ -596,7 +644,10 @@ ROUTES: dict[str, Route] = {
     # The join link carries no session: the token is the authority. It redirects to
     # the provider's room within the time box and audits the disclosure at runtime.
     "GET /telemedicine/join/{clinic_id}/{token}": Route(
-        Who.PUBLIC, note="follows a time-boxed join link to the video room"
+        Who.PUBLIC,
+        "the video room of a patient's consultation, to whoever holds the link",
+        ("disclose telemedicine_sessions",),
+        tested_in=f"{_TELEMEDICINE}::test_both_sides_get_a_valid_time_boxed_link",
     ),
 }
 

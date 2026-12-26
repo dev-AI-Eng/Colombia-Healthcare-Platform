@@ -14,6 +14,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from typing import Annotated, NoReturn
+from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
@@ -26,7 +27,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from src.api.dependencies import (
     ClinicScopeDep,
@@ -37,7 +39,7 @@ from src.api.dependencies import (
 )
 from src.core.config import Settings
 from src.documents import ocr, repository, service
-from src.documents.models import DocumentKind, DocumentStatus
+from src.documents.models import DeletionReason, DocumentKind, DocumentStatus
 from src.documents.ocr import OcrEngine
 from src.documents.repository import DocumentView
 
@@ -54,8 +56,10 @@ MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 _STATUS = {
     service.NotFound: status.HTTP_404_NOT_FOUND,
     service.PatientNotFound: status.HTTP_404_NOT_FOUND,
-    service.OcrUnavailable: status.HTTP_503_SERVICE_UNAVAILABLE,
+    service.UnsupportedFile: status.HTTP_422_UNPROCESSABLE_CONTENT,
     service.NotTyped: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    service.NotAuthorized: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    service.ConsentMissing: status.HTTP_409_CONFLICT,
 }
 
 
@@ -98,7 +102,7 @@ class LinkIn(BaseModel):
 
 class IndexIn(BaseModel):
     document_date: date | None = None
-    document_type: str | None = None
+    document_type: Annotated[str | None, Field(max_length=100)] = None
 
 
 def _to_out(view: DocumentView) -> DocumentOut:
@@ -144,26 +148,47 @@ async def upload(
     scope: ClinicScopeDep,
     kind: Annotated[DocumentKind, Form()],
     file: Annotated[UploadFile, File(description="A scanned page (image or PDF).")],
+    authorization_confirmed: Annotated[
+        bool,
+        Form(description="The patient authorized the clinic to keep and read this record."),
+    ] = False,
 ) -> DocumentOut:
     content = await file.read(MAX_DOCUMENT_BYTES + 1)
     if len(content) > MAX_DOCUMENT_BYTES:
         raise HTTPException(
             status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "El archivo supera el tamaño permitido."
         )
-    document = await service.ingest(
-        db,
-        clinic_id=scope.clinic_id,
-        kind=kind,
-        mime_type=file.content_type or "application/octet-stream",
-        content=content,
-        filename=file.filename,
-    )
+    try:
+        document = await service.ingest(
+            db,
+            clinic_id=scope.clinic_id,
+            kind=kind,
+            content=content,
+            authorization_confirmed=authorization_confirmed,
+            filename=file.filename,
+        )
+    except service.DocumentError as error:
+        _raise(error)
     return await _out(db, scope.clinic_id, document.id)
 
 
 @router.get("/{document_id}", response_model=DocumentOut, summary="One document's metadata")
 async def get_one(db: SessionDep, scope: ClinicScopeDep, document_id: uuid.UUID) -> DocumentOut:
     return await _out(db, scope.clinic_id, document_id)
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Erase a scanned document, saying why (audited)",
+)
+async def delete(
+    db: SessionDep, scope: ClinicScopeDep, document_id: uuid.UUID, reason: DeletionReason
+) -> None:
+    try:
+        await service.delete(db, clinic_id=scope.clinic_id, document_id=document_id, reason=reason)
+    except service.DocumentError as error:
+        _raise(error)
 
 
 @router.post("/{document_id}/ocr", response_model=DocumentOut, summary="Read a typed page by OCR")
@@ -173,7 +198,7 @@ async def run_ocr(
     db: SessionDep,
     scope: ClinicScopeDep,
     document_id: uuid.UUID,
-) -> DocumentOut:
+) -> DocumentOut | JSONResponse:
     try:
         await service.run_ocr(
             db,
@@ -181,6 +206,9 @@ async def run_ocr(
             document_id=document_id,
             engine=_engine(request, settings),
         )
+    except service.OcrFailed as error:
+        # Returned and not raised: raising would undo the entry that the page left the clinic.
+        return JSONResponse({"detail": error.detail_es}, status.HTTP_409_CONFLICT)
     except service.DocumentError as error:
         _raise(error)
     return await _out(db, scope.clinic_id, document_id)
@@ -257,7 +285,8 @@ async def content(db: SessionDep, scope: ClinicScopeDep, document_id: uuid.UUID)
         _raise(error)
     disposition = "attachment"
     if retrieved.filename:
-        disposition = f'attachment; filename="{retrieved.filename}"'
+        # Percent-encoded: a header holds neither every letter nor a quote inside quotes.
+        disposition = f"attachment; filename*=UTF-8''{quote(retrieved.filename, safe='')}"
     return Response(
         content=retrieved.content,
         media_type=retrieved.mime_type,

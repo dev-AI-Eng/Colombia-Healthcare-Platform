@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Select, case, select
+from sqlalchemy import Select, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -19,11 +19,14 @@ from src.audit.context import AccessAction
 from src.audit.service import Access, record_access, record_accesses
 from src.registry.models import Doctor, Patient
 from src.surgical.models import (
+    ACTIVE_STATUSES,
     Anesthesiologist,
     OperatingRoom,
     Surgery,
+    SurgeryApproval,
     SurgeryPriority,
     SurgeryStatus,
+    SurgerySupply,
 )
 
 #: Clinical priority as a sort key: emergency first, then urgent, then routine.
@@ -43,28 +46,39 @@ class SurgeryView:
     patient_family_names: str
     surgeon_name: str
     room_name: str | None
+    anesthesiologist_name: str | None
 
 
 def _surgery_statement(clinic_id: uuid.UUID) -> Select[Any]:
     surgeon = aliased(Doctor)
+    anesthesiologist = aliased(Doctor)
     room = aliased(OperatingRoom)
     return (
-        select(Surgery, Patient.given_names, Patient.family_names, surgeon.full_name, room.name)
+        select(
+            Surgery,
+            Patient.given_names,
+            Patient.family_names,
+            surgeon.full_name,
+            room.name,
+            anesthesiologist.full_name,
+        )
         .join(Patient, Patient.id == Surgery.patient_id)
         .join(surgeon, surgeon.id == Surgery.surgeon_id)
         .outerjoin(room, room.id == Surgery.room_id)
+        .outerjoin(anesthesiologist, anesthesiologist.id == Surgery.anesthesiologist_id)
         .where(Surgery.clinic_id == clinic_id, Patient.deleted_at.is_(None))
     )
 
 
 def _to_view(row: Any) -> SurgeryView:
-    surgery, given, family, surgeon_name, room_name = row
+    surgery, given, family, surgeon_name, room_name, anesthesiologist_name = row
     return SurgeryView(
         surgery=surgery,
         patient_given_names=given,
         patient_family_names=family,
         surgeon_name=surgeon_name,
         room_name=room_name,
+        anesthesiologist_name=anesthesiologist_name,
     )
 
 
@@ -105,6 +119,47 @@ async def list_waitlist(
     return views
 
 
+async def list_surgeries(session: AsyncSession, *, clinic_id: uuid.UUID) -> list[SurgeryView]:
+    """Every surgery that has been given a room and a time, the next to come last.
+
+    ponytail: the newest 200; a clinic with seven rooms and a longer history needs a pager.
+    """
+    statement = (
+        _surgery_statement(clinic_id)
+        .where(Surgery.during.is_not(None))
+        .order_by(func.lower(Surgery.during).desc(), Surgery.id)
+        .limit(200)
+    )
+    views = [_to_view(row) for row in (await session.execute(statement)).all()]
+    await _record_views(session, views)
+    return views
+
+
+async def list_supplies(
+    session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
+) -> list[SurgerySupply]:
+    """One surgery's checklist. Read with the surgery, whose entry covers it."""
+    rows = await session.scalars(
+        select(SurgerySupply)
+        .where(SurgerySupply.clinic_id == clinic_id, SurgerySupply.surgery_id == surgery_id)
+        .order_by(SurgerySupply.item)
+    )
+    return list(rows.all())
+
+
+async def list_approvals(
+    session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
+) -> list[tuple[SurgeryApproval, str]]:
+    """Who has signed one surgery. Read with the surgery, whose entry covers it."""
+    rows = await session.execute(
+        select(SurgeryApproval, Doctor.full_name)
+        .join(Doctor, Doctor.id == SurgeryApproval.approver_doctor_id)
+        .where(SurgeryApproval.clinic_id == clinic_id, SurgeryApproval.surgery_id == surgery_id)
+        .order_by(SurgeryApproval.approved_at)
+    )
+    return [(approval, name) for approval, name in rows.all()]
+
+
 async def get_surgery(
     session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
 ) -> SurgeryView | None:
@@ -124,6 +179,26 @@ async def get_surgery(
         ),
     )
     return view
+
+
+async def has_time_reserved(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
+) -> bool:
+    """Whether the patient has a surgery with a room and a time, now or later.
+
+    Reads no patient data, so it records nothing.
+    """
+    found = await session.scalar(
+        select(Surgery.id)
+        .where(
+            Surgery.clinic_id == clinic_id,
+            Surgery.patient_id == patient_id,
+            Surgery.status.in_(ACTIVE_STATUSES),
+            func.upper(Surgery.during) > func.now(),
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def list_operating_rooms(

@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Annotated, NoReturn, Self
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy.dialects.postgresql import Range
 
 from src.api.dependencies import ClinicScopeDep, SessionDep, require_admin, require_found
@@ -30,19 +31,23 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
-#: A refused rule's HTTP status. Everything is a conflict except the night-shift
-#: rule, which is a rejected input.
+#: A refused rule's HTTP status. Everything else is a conflict.
 _STATUS: dict[type[service.SurgicalError], int] = {
-    service.NightShiftRestricted: status.HTTP_422_UNPROCESSABLE_CONTENT
+    service.NightShiftRestricted: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    service.NotFound: status.HTTP_404_NOT_FOUND,
 }
 
 
-def _raise(error: service.SurgicalError) -> None:
+def _raise(error: service.SurgicalError) -> NoReturn:
     code = _STATUS.get(type(error), status.HTTP_409_CONFLICT)
     raise HTTPException(status_code=code, detail=error.detail_es)
 
 
 # --------------------------------------------------------------------- schemas
+
+
+#: One line of a checklist, as long as its column.
+Item = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
 class SupplyOut(BaseModel):
@@ -57,10 +62,32 @@ class SurgeryOut(BaseModel):
     specialty: str
     patient_name: str
     surgeon_name: str
+    surgeon_id: uuid.UUID
     room_name: str | None
     anesthesiologist_id: uuid.UUID | None
+    anesthesiologist_name: str | None
     starts_at: datetime | None
     ends_at: datetime | None
+
+
+class ApprovalOut(BaseModel):
+    role: ApprovalRole
+    approver_name: str
+    approved_at: datetime
+
+
+class SurgeryDetailOut(SurgeryOut):
+    supplies: list[SupplyOut]
+    approvals: list[ApprovalOut]
+
+
+class RoomIn(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    active: bool = True
+
+
+class RosterIn(BaseModel):
+    active: bool
 
 
 class RoomOut(BaseModel):
@@ -78,16 +105,24 @@ class AnesthesiologistOut(BaseModel):
 class RequestSurgeryIn(BaseModel):
     patient_id: uuid.UUID
     surgeon_id: uuid.UUID
-    specialty: str = Field(min_length=1, max_length=100)
+    specialty: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ]
     priority: SurgeryPriority
-    supplies: list[str] = Field(default_factory=list)
+    supplies: list[Item] = Field(default_factory=list, max_length=100)
 
 
 class ScheduleIn(BaseModel):
     room_id: uuid.UUID
-    starts_at: datetime
-    ends_at: datetime
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
     anesthesiologist_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _in_order(self) -> Self:
+        if self.ends_at <= self.starts_at:
+            raise ValueError("ends_at must be after starts_at")
+        return self
 
 
 class ApproveIn(BaseModel):
@@ -109,8 +144,10 @@ def _to_out(view: SurgeryView) -> SurgeryOut:
         specialty=view.surgery.specialty,
         patient_name=f"{view.patient_given_names} {view.patient_family_names}".strip(),
         surgeon_name=view.surgeon_name,
+        surgeon_id=view.surgery.surgeon_id,
         room_name=view.room_name,
         anesthesiologist_id=view.surgery.anesthesiologist_id,
+        anesthesiologist_name=view.anesthesiologist_name,
         starts_at=during.lower if during is not None else None,
         ends_at=during.upper if during is not None else None,
     )
@@ -123,6 +160,53 @@ def _to_out(view: SurgeryView) -> SurgeryOut:
 async def list_rooms(db: SessionDep, scope: ClinicScopeDep) -> list[RoomOut]:
     rooms = await repository.list_operating_rooms(db, clinic_id=scope.clinic_id)
     return [RoomOut(id=r.id, name=r.name, active=r.active) for r in rooms]
+
+
+@router.post(
+    "/rooms",
+    response_model=RoomOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add an operating room",
+)
+async def add_room(db: SessionDep, scope: ClinicScopeDep, body: RoomIn) -> RoomOut:
+    try:
+        room = await service.save_room(
+            db, clinic_id=scope.clinic_id, name=body.name, active=body.active
+        )
+    except service.SurgicalError as error:
+        _raise(error)
+    return RoomOut(id=room.id, name=room.name, active=room.active)
+
+
+@router.put(
+    "/rooms/{room_id}", response_model=RoomOut, summary="Rename, close or reopen an operating room"
+)
+async def save_room(
+    db: SessionDep, scope: ClinicScopeDep, room_id: uuid.UUID, body: RoomIn
+) -> RoomOut:
+    try:
+        room = await service.save_room(
+            db, clinic_id=scope.clinic_id, room_id=room_id, name=body.name, active=body.active
+        )
+    except service.SurgicalError as error:
+        _raise(error)
+    return RoomOut(id=room.id, name=room.name, active=room.active)
+
+
+@router.put(
+    "/anesthesiologists/{doctor_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Put a doctor on the anaesthesiologist roster, or take them off it",
+)
+async def set_anesthesiologist(
+    db: SessionDep, scope: ClinicScopeDep, doctor_id: uuid.UUID, body: RosterIn
+) -> None:
+    try:
+        await service.set_anesthesiologist(
+            db, clinic_id=scope.clinic_id, doctor_id=doctor_id, active=body.active
+        )
+    except service.SurgicalError as error:
+        _raise(error)
 
 
 @router.get(
@@ -151,13 +235,37 @@ async def waitlist(
     return [_to_out(v) for v in views]
 
 
-@router.get("/surgeries/{surgery_id}", response_model=SurgeryOut, summary="One surgery")
-async def get_one(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) -> SurgeryOut:
+@router.get(
+    "/surgeries",
+    response_model=list[SurgeryOut],
+    summary="Surgeries with a room and a time, newest first",
+)
+async def list_surgeries(db: SessionDep, scope: ClinicScopeDep) -> list[SurgeryOut]:
+    return [_to_out(v) for v in await repository.list_surgeries(db, clinic_id=scope.clinic_id)]
+
+
+@router.get(
+    "/surgeries/{surgery_id}",
+    response_model=SurgeryDetailOut,
+    summary="One surgery, with its checklist and approvals",
+)
+async def get_one(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) -> SurgeryDetailOut:
     view = require_found(
         await repository.get_surgery(db, clinic_id=scope.clinic_id, surgery_id=surgery_id),
         "Surgery",
     )
-    return _to_out(view)
+    supplies = await repository.list_supplies(db, clinic_id=scope.clinic_id, surgery_id=surgery_id)
+    approvals = await repository.list_approvals(
+        db, clinic_id=scope.clinic_id, surgery_id=surgery_id
+    )
+    return SurgeryDetailOut(
+        **_to_out(view).model_dump(),
+        supplies=[SupplyOut(item=s.item, checked=s.checked) for s in supplies],
+        approvals=[
+            ApprovalOut(role=a.role, approver_name=name, approved_at=a.approved_at)
+            for a, name in approvals
+        ],
+    )
 
 
 @router.post(
@@ -169,15 +277,18 @@ async def get_one(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) 
 async def request_surgery(
     db: SessionDep, scope: ClinicScopeDep, body: RequestSurgeryIn
 ) -> SurgeryOut:
-    surgery = await service.request_surgery(
-        db,
-        clinic_id=scope.clinic_id,
-        patient_id=body.patient_id,
-        surgeon_id=body.surgeon_id,
-        specialty=body.specialty,
-        priority=body.priority,
-        supplies=body.supplies,
-    )
+    try:
+        surgery = await service.request_surgery(
+            db,
+            clinic_id=scope.clinic_id,
+            patient_id=body.patient_id,
+            surgeon_id=body.surgeon_id,
+            specialty=body.specialty,
+            priority=body.priority,
+            supplies=body.supplies,
+        )
+    except service.SurgicalError as error:
+        _raise(error)
     view = require_found(
         await repository.get_surgery(db, clinic_id=scope.clinic_id, surgery_id=surgery.id),
         "Surgery",
@@ -264,6 +375,23 @@ async def set_checklist(
 
 
 @router.post(
+    "/surgeries/{surgery_id}/cancel",
+    response_model=SurgeryOut,
+    summary="Cancel a surgery and free its room",
+)
+async def cancel(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) -> SurgeryOut:
+    require_found(
+        await repository.get_surgery(db, clinic_id=scope.clinic_id, surgery_id=surgery_id),
+        "Surgery",
+    )
+    try:
+        await service.cancel(db, clinic_id=scope.clinic_id, surgery_id=surgery_id)
+    except service.SurgicalError as error:
+        _raise(error)
+    return await get_one(db, scope, surgery_id)
+
+
+@router.post(
     "/surgeries/{surgery_id}/confirm",
     response_model=SurgeryOut,
     summary="Confirm (requires both approvals and a complete checklist)",
@@ -275,6 +403,23 @@ async def confirm(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) 
     )
     try:
         await service.confirm(db, clinic_id=scope.clinic_id, surgery_id=surgery_id)
+    except service.SurgicalError as error:
+        _raise(error)
+    return await get_one(db, scope, surgery_id)
+
+
+@router.post(
+    "/surgeries/{surgery_id}/complete",
+    response_model=SurgeryOut,
+    summary="Record that a confirmed surgery took place",
+)
+async def complete(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID) -> SurgeryOut:
+    require_found(
+        await repository.get_surgery(db, clinic_id=scope.clinic_id, surgery_id=surgery_id),
+        "Surgery",
+    )
+    try:
+        await service.complete(db, clinic_id=scope.clinic_id, surgery_id=surgery_id)
     except service.SurgicalError as error:
         _raise(error)
     return await get_one(db, scope, surgery_id)

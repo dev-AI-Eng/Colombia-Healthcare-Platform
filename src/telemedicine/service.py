@@ -2,7 +2,8 @@
 
 The exit criterion this milestone proves lives here: a confirmed telemedicine
 appointment produces a valid, time-boxed join link on both the patient and the
-doctor side. `enable` creates the session for a *confirmed* appointment only,
+doctor side. `enable` creates the session for a *confirmed* appointment only, of
+a patient who authorizes telemedicine (checked again each time a link is opened),
 mints a provider room, and issues two unguessable tokens; `join` resolves a
 token, enforces the time box (the link works only between `valid_from` and
 `valid_until`, and never once the session is completed), and returns the
@@ -32,6 +33,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
+from src.identity.models import ConsentPurpose
+from src.identity.repository import has_live_consent
+from src.registry.repository import not_deleted
 from src.scheduling.models import Appointment, AppointmentStatus
 from src.telemedicine.models import TelemedicineSession, TelemedicineStatus
 from src.telemedicine.provider import VideoProvider
@@ -66,6 +70,14 @@ class NotConfirmed(TelemedicineError):
         super().__init__("Solo una cita confirmada puede tener sesión de telemedicina.")
 
 
+class ConsentMissing(TelemedicineError):
+    def __init__(self) -> None:
+        super().__init__(
+            "El paciente no tiene una autorización vigente para telemedicina. "
+            "Regístrela en su ficha."
+        )
+
+
 class LinkExpired(TelemedicineError):
     def __init__(self) -> None:
         super().__init__("El enlace no está activo en este momento.")
@@ -84,6 +96,17 @@ def _token() -> str:
     return secrets.token_urlsafe(32)
 
 
+async def _authorized(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
+) -> bool:
+    return await has_live_consent(
+        session,
+        clinic_id=clinic_id,
+        patient_id=patient_id,
+        purpose=ConsentPurpose.TELEMEDICINE,
+    )
+
+
 async def enable(
     session: AsyncSession,
     *,
@@ -93,6 +116,18 @@ async def enable(
     now: datetime,
 ) -> TelemedicineSession:
     """Create a telemedicine session for a confirmed appointment (idempotent per appointment)."""
+    appointment = await session.scalar(
+        select(Appointment).where(
+            Appointment.id == appointment_id,
+            Appointment.clinic_id == clinic_id,
+            not_deleted(Appointment.patient_id),
+        )
+    )
+    if appointment is None:
+        raise AppointmentNotFound()
+    if not await _authorized(session, clinic_id=clinic_id, patient_id=appointment.patient_id):
+        raise ConsentMissing()
+
     existing = await session.scalar(
         select(TelemedicineSession).where(
             TelemedicineSession.appointment_id == appointment_id,
@@ -101,14 +136,6 @@ async def enable(
     )
     if existing is not None:
         return existing
-
-    appointment = await session.scalar(
-        select(Appointment).where(
-            Appointment.id == appointment_id, Appointment.clinic_id == clinic_id
-        )
-    )
-    if appointment is None:
-        raise AppointmentNotFound()
     if appointment.status != AppointmentStatus.CONFIRMED:
         raise NotConfirmed()
 
@@ -151,7 +178,9 @@ async def _require(
 ) -> TelemedicineSession:
     telemedicine = await session.scalar(
         select(TelemedicineSession).where(
-            TelemedicineSession.id == session_id, TelemedicineSession.clinic_id == clinic_id
+            TelemedicineSession.id == session_id,
+            TelemedicineSession.clinic_id == clinic_id,
+            not_deleted(TelemedicineSession.patient_id),
         )
     )
     if telemedicine is None:
@@ -164,6 +193,7 @@ async def join(session: AsyncSession, *, clinic_id: uuid.UUID, token: str, now: 
     telemedicine = await session.scalar(
         select(TelemedicineSession).where(
             TelemedicineSession.clinic_id == clinic_id,
+            not_deleted(TelemedicineSession.patient_id),
             or_(
                 TelemedicineSession.patient_token == token,
                 TelemedicineSession.doctor_token == token,
@@ -179,6 +209,10 @@ async def join(session: AsyncSession, *, clinic_id: uuid.UUID, token: str, now: 
         or now < telemedicine.valid_from
         or now > telemedicine.valid_until
     ):
+        raise LinkExpired()
+    # Withdrawing the authorization closes the link for both sides. The answer is the same as
+    # for an expired one: the link is public, and why it closed is the patient's affair.
+    if not await _authorized(session, clinic_id=clinic_id, patient_id=telemedicine.patient_id):
         raise LinkExpired()
 
     if is_patient:

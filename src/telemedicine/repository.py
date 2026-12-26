@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access, record_accesses
 from src.registry.models import Patient
+from src.registry.repository import not_deleted
 from src.telemedicine.models import TelemedicineSession
 
 
@@ -33,7 +34,10 @@ def _statement(clinic_id: uuid.UUID) -> Select[Any]:
     return (
         select(TelemedicineSession, patient.given_names, patient.family_names)
         .outerjoin(patient, patient.id == TelemedicineSession.patient_id)
-        .where(TelemedicineSession.clinic_id == clinic_id)
+        .where(
+            TelemedicineSession.clinic_id == clinic_id,
+            not_deleted(TelemedicineSession.patient_id),
+        )
     )
 
 

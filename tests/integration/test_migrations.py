@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import uuid
 from typing import Any
 
 import psycopg
@@ -19,6 +20,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from psycopg.types.json import Jsonb
 from sqlalchemy import Connection
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -40,6 +42,7 @@ import src.telemedicine.models
 import src.wellness.models  # noqa: F401
 from src import bootstrap
 from src.core.config import Settings
+from src.core.crypto import decrypt
 from src.core.db import Base
 
 # Every schema whose tables are declared as models and created by a migration.
@@ -106,6 +109,72 @@ def test_downgrade_then_upgrade_round_trips(settings: Settings) -> None:
         ).fetchone()
     assert remaining == (0,)
     bootstrap.run_migrations()
+
+
+def test_wellness_replies_already_stored_are_encrypted_and_come_back(settings: Settings) -> None:
+    """0032 moves the plain-text reply out of `context`, and its downgrade restores it."""
+    config = Config("alembic.ini")
+    command.downgrade(config, "0031")
+    clinic, case = uuid.uuid4(), uuid.uuid4()
+    reply = "Me duele la cabeza"
+    try:
+        with psycopg.connect(settings.conninfo(admin=True), autocommit=True) as conn:
+            conn.execute("INSERT INTO app.clinics (id, name) VALUES (%s, 'Prueba')", (clinic,))
+            conn.execute(
+                "INSERT INTO app.escalations (id, clinic_id, reason, detail_es, context)"
+                " VALUES (%s, %s, 'wellness_reply', 'x', %s)",
+                (case, clinic, Jsonb({"checkin_id": "1", "reply": reply})),
+            )
+            command.upgrade(config, "head")
+            row = conn.execute(
+                "SELECT context, patient_reply FROM app.escalations WHERE id = %s", (case,)
+            ).fetchone()
+            assert row is not None
+            assert row[0] == {"checkin_id": "1"}
+            assert decrypt(row[1]) == reply
+
+            command.downgrade(config, "0031")
+            restored = conn.execute(
+                "SELECT context FROM app.escalations WHERE id = %s", (case,)
+            ).fetchone()
+            assert restored == ({"checkin_id": "1", "reply": reply},)
+    finally:
+        command.upgrade(config, "head")
+        with psycopg.connect(settings.conninfo(admin=True), autocommit=True) as conn:
+            conn.execute("DELETE FROM app.escalations WHERE id = %s", (case,))
+            conn.execute("DELETE FROM app.clinics WHERE id = %s", (clinic,))
+
+
+def test_scan_names_already_stored_are_encrypted_and_come_back(settings: Settings) -> None:
+    """0034 converts the name and the type of a scan, and its downgrade restores them."""
+    config = Config("alembic.ini")
+    command.downgrade(config, "0033")
+    clinic, scan, unnamed = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    read = "SELECT original_filename, document_type FROM app.documents WHERE id = %s"
+    stored = ("Ana Gómez.pdf", "Historia clínica")
+    try:
+        with psycopg.connect(settings.conninfo(admin=True), autocommit=True) as conn:
+            conn.execute("INSERT INTO app.clinics (id, name) VALUES (%s, 'Prueba')", (clinic,))
+            for row in ((scan, clinic, *stored), (unnamed, clinic, None, None)):
+                conn.execute(
+                    "INSERT INTO app.documents (id, clinic_id, original_filename, document_type,"
+                    " kind, mime_type, content_encrypted)"
+                    " VALUES (%s, %s, %s, %s, 'typed', 'image/png', 'x')",
+                    row,
+                )
+            command.upgrade(config, "head")
+            row = conn.execute(read, (scan,)).fetchone()
+            assert row is not None
+            assert (decrypt(row[0]), decrypt(row[1])) == stored
+            assert conn.execute(read, (unnamed,)).fetchone() == (None, None)
+
+            command.downgrade(config, "0033")
+            assert conn.execute(read, (scan,)).fetchone() == stored
+    finally:
+        command.upgrade(config, "head")
+        with psycopg.connect(settings.conninfo(admin=True), autocommit=True) as conn:
+            conn.execute("DELETE FROM app.documents WHERE clinic_id = %s", (clinic,))
+            conn.execute("DELETE FROM app.clinics WHERE id = %s", (clinic,))
 
 
 @pytest.mark.parametrize(

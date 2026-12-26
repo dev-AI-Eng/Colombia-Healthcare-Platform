@@ -280,6 +280,22 @@ async def commit(session: AsyncSession, graph: Graph) -> None:
     await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
 
 
+async def grant(session: AsyncSession, graph: Graph, purpose: ConsentPurpose) -> Consent:
+    """The graph's patient authorizes one purpose, in writing."""
+    consent = Consent(
+        clinic_id=graph.clinic_id,
+        patient_id=graph.patient_id,
+        purpose=purpose,
+        channel=ConsentChannel.ANY,
+        granted_at=at(1, 8),
+        evidence_kind=EvidenceKind.WRITTEN,
+        policy_version="test-v1",
+    )
+    session.add(consent)
+    await session.flush()
+    return consent
+
+
 async def add_patient_records(session: AsyncSession, graph: Graph) -> uuid.UUID:
     """Add a consent, a self binding, one appointment, and a second patient sharing
     the first patient's phone. Returns the appointment id. Commits."""

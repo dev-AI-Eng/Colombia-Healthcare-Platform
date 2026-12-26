@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from src.core.config import Settings
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionContentPartParam
 
 #: What the engine is told to do. Verbatim extraction, Spanish documents.
 _PROMPT = (
@@ -48,11 +51,20 @@ class OpenAIOcr:
     def __init__(self, *, api_key: str, model: str, base_url: str | None = None) -> None:
         from openai import OpenAI
 
-        self._client = OpenAI(api_key=api_key, base_url=base_url or None, timeout=60.0)
+        self._client = OpenAI(
+            api_key=api_key, base_url=base_url or None, timeout=60.0, max_retries=1
+        )
         self.model = model
 
     def extract(self, image: bytes, *, mime_type: str) -> str:
         data_url = f"data:{mime_type};base64,{base64.b64encode(image).decode('ascii')}"
+        # Chat Completions takes a PDF as a file and refuses it as an image. The name is ours:
+        # the clinic's own may hold the patient's.
+        page: ChatCompletionContentPartParam = (
+            {"type": "file", "file": {"filename": "documento.pdf", "file_data": data_url}}
+            if mime_type == "application/pdf"
+            else {"type": "image_url", "image_url": {"url": data_url}}
+        )
         completion = self._client.chat.completions.create(
             model=self.model,
             messages=[
@@ -60,7 +72,7 @@ class OpenAIOcr:
                     "role": "user",
                     "content": [
                         {"type": "text", "text": _PROMPT},
-                        {"type": "image_url", "image_url": {"url": data_url}},
+                        page,
                     ],
                 }
             ],

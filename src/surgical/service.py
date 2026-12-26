@@ -27,16 +27,18 @@ from datetime import datetime
 
 from sqlalchemy import exists, func, select
 from sqlalchemy.dialects.postgresql import Range
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access
 from src.core.timezones import BOGOTA
+from src.registry.models import Doctor, Patient
 from src.surgical.models import (
     ACTIVE_STATUSES,
     Anesthesiologist,
     ApprovalRole,
+    OperatingRoom,
     Surgery,
     SurgeryApproval,
     SurgeryPriority,
@@ -82,8 +84,8 @@ class NightShiftRestricted(SurgicalError):
 
     def __init__(self) -> None:
         super().__init__(
-            "El turno de la noche está reservado para urgencias. "
-            "Marque la cirugía como urgencia o elija otro horario."
+            "Entre las 7:00 p. m. y las 6:00 a. m. solo puede empezar una emergencia. "
+            "Elija otro horario."
         )
 
 
@@ -113,10 +115,91 @@ class NotSchedulable(SurgicalError):
         super().__init__(detail_es)
 
 
+class NotFound(SurgicalError):
+    """Something the request names is not in this clinic."""
+
+
+class NameTaken(SurgicalError):
+    def __init__(self) -> None:
+        super().__init__("Ya hay un quirófano con ese nombre.")
+
+
 def _is_night(start: datetime) -> bool:
     """Whether a start time falls in the Colombian night shift."""
     hour = start.astimezone(BOGOTA).hour
     return hour >= NIGHT_START_HOUR or hour < NIGHT_END_HOUR
+
+
+async def _require_doctor(
+    session: AsyncSession, *, clinic_id: uuid.UUID, doctor_id: uuid.UUID
+) -> None:
+    known = await session.scalar(
+        select(Doctor.id).where(
+            Doctor.id == doctor_id, Doctor.clinic_id == clinic_id, Doctor.active.is_(True)
+        )
+    )
+    if known is None:
+        raise NotFound("No existe ese médico activo en esta clínica.")
+
+
+async def _record_setup(session: AsyncSession, resource: str, resource_id: uuid.UUID) -> None:
+    """The clinic's own configuration: no patient, but who changed it is on record."""
+    await record_access(
+        session, AccessAction.UPDATE, Access(resource=resource, resource_id=str(resource_id))
+    )
+
+
+async def save_room(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    name: str,
+    active: bool = True,
+    room_id: uuid.UUID | None = None,
+) -> OperatingRoom:
+    """Add an operating room, or rename, close or reopen one. A room is never deleted: its
+    surgeries name it. Closing one leaves what is already scheduled in it."""
+    if room_id is None:
+        room = OperatingRoom(clinic_id=clinic_id, name=name, active=active)
+        session.add(room)
+    else:
+        found = await session.scalar(
+            select(OperatingRoom).where(
+                OperatingRoom.id == room_id, OperatingRoom.clinic_id == clinic_id
+            )
+        )
+        if found is None:
+            raise NotFound("No existe ese quirófano en esta clínica.")
+        room = found
+        room.name, room.active = name, active
+    try:
+        async with session.begin_nested():
+            await session.flush()
+    except IntegrityError as error:
+        raise NameTaken() from error
+    await _record_setup(session, "operating_rooms", room.id)
+    return room
+
+
+async def set_anesthesiologist(
+    session: AsyncSession, *, clinic_id: uuid.UUID, doctor_id: uuid.UUID, active: bool
+) -> None:
+    """Put a doctor on the anaesthesiologist roster, or take them off it."""
+    row = await session.scalar(
+        select(Anesthesiologist).where(
+            Anesthesiologist.clinic_id == clinic_id, Anesthesiologist.doctor_id == doctor_id
+        )
+    )
+    if active:
+        await _require_doctor(session, clinic_id=clinic_id, doctor_id=doctor_id)
+    elif row is None:
+        raise NotFound("Ese médico no está en el equipo de anestesiología.")
+    if row is None:
+        row = Anesthesiologist(clinic_id=clinic_id, doctor_id=doctor_id)
+        session.add(row)
+    row.active = active
+    await session.flush()
+    await _record_setup(session, "anesthesiologists", row.id)
 
 
 async def request_surgery(
@@ -130,6 +213,14 @@ async def request_surgery(
     supplies: Sequence[str] = (),
 ) -> Surgery:
     """Put a case on the waitlist: no room, anaesthesiologist or time yet."""
+    known = await session.scalar(
+        select(Patient.id).where(
+            Patient.id == patient_id, Patient.clinic_id == clinic_id, Patient.deleted_at.is_(None)
+        )
+    )
+    if known is None:
+        raise NotFound("No existe ese paciente en esta clínica.")
+    await _require_doctor(session, clinic_id=clinic_id, doctor_id=surgeon_id)
     surgery = Surgery(
         clinic_id=clinic_id,
         patient_id=patient_id,
@@ -219,7 +310,34 @@ async def schedule(
     ):
         raise NightShiftRestricted()
 
-    if anesthesiologist_id is None:
+    if (
+        during.lower is not None
+        and during.lower < datetime.now(tz=BOGOTA)
+        and surgery.priority != SurgeryPriority.EMERGENCY
+    ):
+        # An emergency is often written down once it has begun.
+        raise NotSchedulable("Esa hora ya pasó. Elija otra.")
+
+    room = await session.scalar(
+        select(OperatingRoom.id).where(
+            OperatingRoom.id == room_id,
+            OperatingRoom.clinic_id == clinic_id,
+            OperatingRoom.active.is_(True),
+        )
+    )
+    if room is None:
+        raise NotFound("Ese quirófano no existe o está cerrado.")
+    if anesthesiologist_id is not None:
+        rostered = await session.scalar(
+            select(Anesthesiologist.id).where(
+                Anesthesiologist.doctor_id == anesthesiologist_id,
+                Anesthesiologist.clinic_id == clinic_id,
+                Anesthesiologist.active.is_(True),
+            )
+        )
+        if rostered is None:
+            raise NotFound("Ese médico no está en el equipo de anestesiología.")
+    else:
         anesthesiologist_id = await _free_anesthesiologist(
             session, clinic_id=clinic_id, during=during
         )
@@ -260,12 +378,22 @@ async def approve(
     approver_doctor_id: uuid.UUID,
     now: datetime,
 ) -> None:
-    """Record one role's sign-off. A repeat for the same role updates in place."""
+    """Record one role's sign-off. A repeat for the same role updates in place.
+
+    Only on a scheduled surgery: what is approved is this team, in this room, at this time.
+    And only the assigned surgeon's or anaesthesiologist's own: two approvals by one person
+    would not be two.
+    """
     surgery = await session.scalar(
-        select(Surgery).where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
     )
-    if surgery is None:
-        raise NotSchedulable("No existe esa cirugía.")
+    if surgery is None or surgery.status != SurgeryStatus.SCHEDULED:
+        raise NotSchedulable("Solo una cirugía programada puede aprobarse.")
+    assigned = surgery.surgeon_id if role == ApprovalRole.SURGEON else surgery.anesthesiologist_id
+    if approver_doctor_id != assigned:
+        raise NotSchedulable("Esa aprobación es del médico asignado a la cirugía.")
 
     existing = await session.scalar(
         select(SurgeryApproval).where(
@@ -369,7 +497,18 @@ async def set_supply_checked(
     item: str,
     checked: bool,
 ) -> None:
-    """Tick or un-tick one checklist line."""
+    """Tick or un-tick one checklist line, until the surgery is confirmed.
+
+    Afterwards the list is closed: un-ticking a line would leave a confirmed surgery whose
+    checklist is incomplete, which `confirm` exists to prevent.
+    """
+    surgery = await session.scalar(
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
+    )
+    if surgery is None or surgery.status not in (SurgeryStatus.REQUESTED, SurgeryStatus.SCHEDULED):
+        raise NotSchedulable("La lista de insumos ya está cerrada.")
     supply = await session.scalar(
         select(SurgerySupply).where(
             SurgerySupply.clinic_id == clinic_id,
@@ -380,4 +519,63 @@ async def set_supply_checked(
     if supply is None:
         raise NotSchedulable("Ese insumo no está en la lista de la cirugía.")
     supply.checked = checked
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery_id), patient_id=surgery.patient_id),
+    )
     await session.flush()
+
+
+async def complete(session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID) -> None:
+    """Record that a confirmed surgery took place. Never before the time it starts at."""
+    surgery = await session.scalar(
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
+    )
+    if surgery is None or surgery.status != SurgeryStatus.CONFIRMED:
+        raise NotSchedulable("Solo una cirugía confirmada puede marcarse como realizada.")
+    start = surgery.during.lower if surgery.during is not None else None
+    if start is None or start > datetime.now(tz=BOGOTA):
+        raise NotSchedulable("Esa cirugía todavía no ha empezado.")
+    surgery.status = SurgeryStatus.COMPLETED
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery.id), patient_id=surgery.patient_id),
+    )
+    await session.flush()
+
+
+async def cancel(session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID) -> None:
+    """Cancel a surgery, freeing its room and its people. The row stays, as with appointments."""
+    surgery = await session.scalar(
+        select(Surgery)
+        .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
+        .with_for_update()
+    )
+    if surgery is None or surgery.status not in (SurgeryStatus.REQUESTED, *ACTIVE_STATUSES):
+        raise NotSchedulable("Esa cirugía ya terminó o ya fue cancelada.")
+    surgery.status = SurgeryStatus.CANCELLED
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        Access(resource="surgeries", resource_id=str(surgery.id), patient_id=surgery.patient_id),
+    )
+    await session.flush()
+
+
+async def cancel_requests_of(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID
+) -> None:
+    """Take this patient off the surgical waitlist."""
+    waiting = await session.scalars(
+        select(Surgery.id).where(
+            Surgery.clinic_id == clinic_id,
+            Surgery.patient_id == patient_id,
+            Surgery.status == SurgeryStatus.REQUESTED,
+        )
+    )
+    for surgery_id in waiting.all():
+        await cancel(session, clinic_id=clinic_id, surgery_id=surgery_id)

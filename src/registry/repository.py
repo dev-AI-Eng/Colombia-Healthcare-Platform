@@ -15,21 +15,30 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Collection, Mapping
+from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Select, select
+from sqlalchemy import ColumnElement, Select, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from src.audit.context import AccessAction
 from src.audit.service import Access, record_access, record_accesses
 from src.core.crypto import blind_index
 from src.core.pagination import PageRequest, PageResult, fetch_page
 from src.core.text import LIKE_ESCAPE, contains_pattern
-from src.registry.models import Clinic, Doctor, Location, Patient
+from src.registry.models import Clinic, Doctor, Location, Patient, PatientDeletionReason
 
 #: How many patients a search by name shows. More than this is a search to narrow, not a
 #: list to page through, and the total says so.
 NAME_MATCHES_SHOWN: Final = 20
+
+
+def not_deleted(
+    patient_id: InstrumentedAttribute[uuid.UUID] | InstrumentedAttribute[uuid.UUID | None],
+) -> ColumnElement[bool]:
+    """The row does not belong to a soft-deleted patient. True for a row with no patient yet."""
+    return ~exists().where(Patient.id == patient_id, Patient.deleted_at.is_not(None))
 
 
 async def list_clinics(session: AsyncSession) -> list[Clinic]:
@@ -223,6 +232,26 @@ async def update_patient(
         session,
         AccessAction.UPDATE if changed else AccessAction.READ,
         _access(patient, detail={"changed": ", ".join(changed)} if changed else None),
+    )
+
+
+async def delete_patient(
+    session: AsyncSession,
+    patient: Patient,
+    *,
+    reason: PatientDeletionReason,
+    scans_erased: bool,
+    now: datetime,
+) -> None:
+    """Mark a patient returned by `lock_patient` as deleted: no query returns them again.
+
+    The row stays, encrypted, because the appointments they had name it.
+    """
+    patient.deleted_at = now
+    await record_access(
+        session,
+        AccessAction.DELETE,
+        _access(patient, detail={"reason_code": reason.value, "scans_erased": scans_erased}),
     )
 
 

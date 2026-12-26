@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel
 from sqlalchemy import select
 
 from src.api.dependencies import ClinicScopeDep, SessionDep, require_admin, require_found
@@ -30,10 +31,10 @@ router = APIRouter(
 )
 
 
-def _raise(error: service.WellnessError) -> None:
+def _raise(error: service.WellnessError) -> NoReturn:
     code = (
         status.HTTP_404_NOT_FOUND
-        if isinstance(error, service.NotFound)
+        if isinstance(error, (service.NotFound, service.PatientNotFound))
         else status.HTTP_409_CONFLICT
     )
     raise HTTPException(status_code=code, detail=error.detail_es)
@@ -50,7 +51,7 @@ class CheckinOut(BaseModel):
 
 class ScheduleCheckinIn(BaseModel):
     patient_id: uuid.UUID
-    scheduled_for: datetime
+    scheduled_for: AwareDatetime
 
 
 def _to_out(view: CheckinView) -> CheckinOut:

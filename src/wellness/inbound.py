@@ -100,7 +100,8 @@ async def intercept(
             "El paciente respondió a un chequeo de bienestar. "
             "Lea su mensaje y contáctelo; el sistema solo envió un acuse."
         ),
-        context={"checkin_id": str(checkin.id), "reply": text},
+        context={"checkin_id": str(checkin.id)},
+        patient_reply=text,
     )
     session.add(escalation)
     await session.flush()

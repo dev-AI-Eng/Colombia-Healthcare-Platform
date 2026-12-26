@@ -64,6 +64,15 @@ class DocumentType(StrEnum):
     MS = "MS"  # Menor sin identificar
 
 
+class PatientDeletionReason(StrEnum):
+    """Why a patient was deleted. The audit log keeps it."""
+
+    REGISTERED_BY_MISTAKE = "registered_by_mistake"
+    DUPLICATE = "duplicate"
+    RETENTION_EXPIRED = "retention_expired"
+    SUPPRESSION_REQUEST = "suppression_request"
+
+
 class Clinic(Base):
     __tablename__ = "clinics"
     __table_args__ = ({"schema": "app"},)

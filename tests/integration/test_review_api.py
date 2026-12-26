@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.models import AccessLogEntry
@@ -210,6 +211,18 @@ async def test_every_patient_data_route_records_an_audit_entry(
         status=SurgeryStatus.REQUESTED,
     )
     session.add(surgery)
+    # And one that took place, for the list of surgeries with a room and a time.
+    session.add(
+        Surgery(
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            surgeon_id=graph.doctor_id,
+            specialty="Ortopedia",
+            priority=SurgeryPriority.ROUTINE,
+            status=SurgeryStatus.COMPLETED,
+            during=Range(at(4, 9), at(4, 10), bounds="[)"),
+        )
+    )
     # A wellness check-in so /wellness/checkins returns a row.
     session.add(
         WellnessCheckin(

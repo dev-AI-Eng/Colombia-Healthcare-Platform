@@ -21,6 +21,7 @@ from datetime import date, datetime
 from enum import StrEnum
 
 from sqlalchemy import (
+    Boolean,
     Date,
     DateTime,
     ForeignKey,
@@ -56,6 +57,16 @@ class DocumentStatus(StrEnum):
     LINKED = "linked"
 
 
+class DeletionReason(StrEnum):
+    """Why a scanned record was erased. A clinical record has a legal retention period, so
+    whoever erases one says which of these it is, and the audit log keeps it."""
+
+    UPLOADED_BY_MISTAKE = "uploaded_by_mistake"
+    DUPLICATE = "duplicate"
+    RETENTION_EXPIRED = "retention_expired"
+    SUPPRESSION_REQUEST = "suppression_request"
+
+
 class Document(Base):
     """One scanned clinical record."""
 
@@ -80,14 +91,19 @@ class Document(Base):
         string_enum(DocumentStatus, "status_valid"), server_default=DocumentStatus.UPLOADED
     )
     mime_type: Mapped[str] = mapped_column(String(100))
-    original_filename: Mapped[str | None] = mapped_column(String(255))
+    #: Encrypted: clinics name a scan after the patient.
+    original_filename: Mapped[str | None] = mapped_column(EncryptedString)
+    #: Staff confirmed on upload that the patient authorized keeping this record and having it
+    #: read. Stands in for the patient's own consent until the document is linked to them.
+    authorization_confirmed: Mapped[bool] = mapped_column(Boolean, server_default="false")
     #: AES-256-GCM ciphertext of the file bytes (version || nonce || ciphertext+tag).
     content_encrypted: Mapped[bytes] = mapped_column(LargeBinary)
     #: Extracted text, encrypted at rest. Null for an unread or handwritten page.
     ocr_text: Mapped[str | None] = mapped_column(EncryptedString)
     #: Staff-entered index fields, used mainly for handwritten pages.
     document_date: Mapped[date | None] = mapped_column(Date)
-    document_type: Mapped[str | None] = mapped_column(String(100))
+    #: Encrypted: what kind of record it is says something about the patient's health.
+    document_type: Mapped[str | None] = mapped_column(EncryptedString)
     uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

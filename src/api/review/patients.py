@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from src.api.dependencies import (
+    AdminDep,
     ClinicScopeDep,
     Day,
     PageDep,
@@ -38,12 +39,17 @@ from src.api.review.users import EMAIL_SHAPE
 from src.audit.context import AccessAction
 from src.audit.service import Access
 from src.core.timezones import BOGOTA
+from src.documents import service as documents
 from src.identity import repository as identity
 from src.identity.models import ConsentChannel, ConsentPurpose, EvidenceKind
 from src.onboarding import normalizers
 from src.registry import repository as registry
+from src.registry.models import PatientDeletionReason
 from src.scheduling import repository as scheduling
 from src.scheduling.models import AppointmentStatus
+from src.surgical import repository as surgical
+from src.surgical import service as surgeries
+from src.wellness import service as wellness
 
 router = APIRouter()
 
@@ -282,6 +288,64 @@ async def correct_patient(
         )
     await registry.update_patient(session, patient, values)
     return PatientOut.build(patient, today=_today())
+
+
+HAS_APPOINTMENT: Final = (
+    "El paciente tiene una cita vigente. Cancélela primero y vuelva a intentarlo."
+)
+HAS_SURGERY: Final = (
+    "El paciente tiene una cirugía programada. Cancélela primero y vuelva a intentarlo."
+)
+
+
+@router.delete(
+    "/patients/{patient_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a patient, saying why, and their scanned records if asked (administrator)",
+    responses={409: {"description": "They still have an appointment or a surgery ahead."}},
+)
+async def delete_patient(
+    session: SessionDep,
+    scope: ClinicScopeDep,
+    _: AdminDep,
+    patient_id: uuid.UUID,
+    reason: PatientDeletionReason,
+    erase_scans: Annotated[
+        bool, Query(description="Also erase the scanned records linked to them. Not reversible.")
+    ],
+) -> None:
+    """The patient disappears from every screen, search and export, the agent no longer
+    recognises them, and nothing more is sent. Their encrypted record and past appointments stay.
+
+    The scans are asked about because a clinical record has a legal retention period: kept, they
+    are out of sight but still stored. The time they had reserved is checked after the deletion
+    is written: its audit entry waits for any booking being saved, and one that comes later no
+    longer finds the patient. A refusal undoes everything.
+    """
+    now = datetime.now(BOGOTA)
+    clinic_id = scope.clinic_id
+    patient = require_found(
+        await registry.lock_patient(session, clinic_id=clinic_id, patient_id=patient_id),
+        "Patient",
+    )
+    await registry.delete_patient(
+        session, patient, reason=reason, scans_erased=erase_scans, now=now
+    )
+    if await scheduling.has_time_reserved(session, clinic_id=clinic_id, patient_id=patient_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, HAS_APPOINTMENT)
+    if await surgical.has_time_reserved(session, clinic_id=clinic_id, patient_id=patient_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, HAS_SURGERY)
+
+    await surgeries.cancel_requests_of(session, clinic_id=clinic_id, patient_id=patient_id)
+    await wellness.cancel_for_patient(session, clinic_id=clinic_id, patient_id=patient_id)
+    await identity.withdraw_consents(
+        session, clinic_id=clinic_id, patient_id=patient_id, purpose=None, now=now
+    )
+    await identity.revoke_phones(session, clinic_id=clinic_id, patient_id=patient_id, now=now)
+    if erase_scans:
+        await documents.delete_for_patient(
+            session, clinic_id=clinic_id, patient_id=patient_id, reason=reason
+        )
 
 
 class ConsentIn(BaseModel):

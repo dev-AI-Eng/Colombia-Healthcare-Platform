@@ -161,6 +161,7 @@ ACTOR_ES: Final = {
 }
 RESOURCE_ES: Final = {
     "admin_route": "Sección de administración",
+    "anesthesiologists": "Equipo de anestesiología",
     "appointment_overrides": "Cita fuera del horario",
     "appointments": "Citas",
     "audit_log": "Bitácora de accesos",
@@ -174,6 +175,7 @@ RESOURCE_ES: Final = {
     "escalations": "Casos pendientes",
     "import_sessions": "Archivo importado",
     "offer_rounds": "Fechas ofrecidas",
+    "operating_rooms": "Quirófanos",
     "patients": "Pacientes",
     "phone_bindings": "Teléfonos de contacto",
     "reports": "Reportes",
@@ -198,6 +200,7 @@ REPORT_ES: Final = {
 
 
 DETAIL_ES: Final = {
+    "authorization_confirmed": "autorización del paciente confirmada",
     "case": "caso",
     "changed": "cambió",
     "ends_on": "citas hasta",
@@ -212,6 +215,7 @@ DETAIL_ES: Final = {
     "role": "rol",
     "row_count": "registros",
     "rows": "filas",
+    "scans_erased": "documentos escaneados eliminados",
     "search": "búsqueda por",
     "second_approver": "aprobada por",
     "sha256": "huella del archivo",
@@ -231,6 +235,12 @@ WORDS_ES: Final = {
     "password": "contraseña",
     "reset": "acceso restablecido",
     "staff": "personal",
+    # Why a patient or a scanned document was deleted
+    "duplicate": "duplicado",
+    "registered_by_mistake": "registrado por error",
+    "retention_expired": "venció el plazo de conservación",
+    "suppression_request": "solicitud de supresión del paciente",
+    "uploaded_by_mistake": "subido por error",
     # What was shown, searched or changed
     "arrive_minutes_early": "minutos de anticipación",
     "audio": "audio",

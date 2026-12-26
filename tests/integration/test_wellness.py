@@ -20,13 +20,15 @@ the frequency cap that guards against Meta's marketing classification.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.channels.provider import FakeProvider, OutboundKind
 from src.core.crypto import blind_index
+from src.core.timezones import BOGOTA
 from src.identity.models import (
     BindingRelationship,
     Consent,
@@ -82,6 +84,7 @@ async def test_dispatch_sends_only_the_approved_template(
 ) -> None:
     graph = await create_graph(session)
     session.add(_wellness_consent(graph))
+    await session.flush()
     checkin = await service.schedule_checkin(
         session, clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(1, 9)
     )
@@ -107,9 +110,17 @@ async def test_dispatch_skips_a_patient_without_wellness_consent(
 ) -> None:
     # Consent to appointment messages is not consent to wellness check-ins.
     graph = await create_graph(session, consent=True)
-    await service.schedule_checkin(
-        session, clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(1, 9)
+    with pytest.raises(service.ConsentMissing):
+        await service.schedule_checkin(
+            session, clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(1, 9)
+        )
+    # One already on the calendar when the patient withdrew is not sent either.
+    session.add(
+        WellnessCheckin(
+            clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(1, 9)
+        )
     )
+    await session.flush()
 
     provider = FakeProvider()
     outcome = await dispatch.dispatch_due(
@@ -144,7 +155,13 @@ async def test_a_reply_is_queued_and_only_acknowledged(
     ).all()
     assert len(cases) == 1
     assert cases[0].status == EscalationStatus.OPEN
-    assert cases[0].context["reply"] == "Me he sentido bien, gracias"
+    assert cases[0].patient_reply == "Me he sentido bien, gracias"
+    # Encrypted in its column, and nowhere else in the row.
+    assert "sentido" not in str(cases[0].context)
+    stored = await session.scalar(text("SELECT CAST(e AS text) FROM app.escalations e"))
+    assert stored is not None
+    assert "sentido" not in stored
+    assert b"sentido".hex() not in stored
 
     await session.refresh(checkin)
     assert checkin.status == WellnessStatus.REPLIED
@@ -181,6 +198,8 @@ async def test_the_frequency_cap_refuses_a_second_check_in_too_soon(
     session: AsyncSession, staff_context
 ) -> None:
     graph = await create_graph(session)
+    session.add(_wellness_consent(graph))
+    await session.flush()
     await service.schedule_checkin(
         session, clinic_id=graph.clinic_id, patient_id=graph.patient_id, scheduled_for=at(10, 9)
     )
@@ -195,8 +214,26 @@ async def test_the_frequency_cap_refuses_a_second_check_in_too_soon(
     assert ok.status == WellnessStatus.SCHEDULED
 
 
+async def test_a_check_in_needs_a_known_patient_and_a_time_to_come(
+    session: AsyncSession, client
+) -> None:
+    graph = await create_graph(session)
+    session.add(_wellness_consent(graph))
+    await session.commit()
+    scope_client(client, graph)
+
+    def ask(patient_id: object, when: datetime) -> int:
+        body = {"patient_id": str(patient_id), "scheduled_for": when.isoformat()}
+        return client.post("/wellness/checkins", json=body).status_code
+
+    assert ask(uuid.uuid4(), at(15, 9)) == 404
+    assert ask(graph.patient_id, datetime.now(tz=BOGOTA) - timedelta(days=1)) == 409
+    assert client.get("/wellness/checkins").json() == []
+
+
 async def test_schedule_list_and_cancel_over_http(session: AsyncSession, client) -> None:
     graph = await create_graph(session)
+    session.add(_wellness_consent(graph))
     await session.commit()
     scope_client(client, graph)
 

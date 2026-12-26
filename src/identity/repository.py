@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.audit.context import AccessAction
@@ -107,6 +108,32 @@ async def list_patient_consents(
     return consents
 
 
+async def has_live_consent(
+    session: AsyncSession,
+    *,
+    clinic_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    purpose: ConsentPurpose,
+    channels: Collection[ConsentChannel] = tuple(ConsentChannel),
+) -> bool:
+    """Whether the patient authorizes this purpose today, on any of these channels.
+
+    Answers yes or no and returns no record, so it leaves no audit entry.
+    """
+    found = await session.scalar(
+        select(Consent.id)
+        .where(
+            Consent.clinic_id == clinic_id,
+            Consent.patient_id == patient_id,
+            Consent.purpose == purpose,
+            Consent.channel.in_(channels),
+            Consent.revoked_at.is_(None),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def record_consent(
     session: AsyncSession,
     *,
@@ -144,10 +171,10 @@ async def withdraw_consents(
     *,
     clinic_id: uuid.UUID,
     patient_id: uuid.UUID,
-    purpose: ConsentPurpose,
+    purpose: ConsentPurpose | None,
     now: dt.datetime,
 ) -> list[Consent]:
-    """Revoke every live consent of one purpose, and return those revoked.
+    """Revoke every live consent of one purpose, or of all with None, and return those revoked.
 
     The row is kept and dated rather than deleted: it is the record that the
     patient once agreed and then withdrew, and the consent gate reads
@@ -161,7 +188,7 @@ async def withdraw_consents(
                 .where(
                     Consent.clinic_id == clinic_id,
                     Consent.patient_id == patient_id,
-                    Consent.purpose == purpose,
+                    true() if purpose is None else Consent.purpose == purpose,
                     Consent.revoked_at.is_(None),
                 )
                 .with_for_update()
@@ -241,6 +268,36 @@ async def move_phone(
                 detail={"changed": "revoked_at"},
             )
             for binding in changed
+        ],
+    )
+
+
+async def revoke_phones(
+    session: AsyncSession, *, clinic_id: uuid.UUID, patient_id: uuid.UUID, now: dt.datetime
+) -> None:
+    """Stop recognising this patient at any number. A relative who shares one still is."""
+    bindings = (
+        await session.scalars(
+            select(PhoneBinding).where(
+                PhoneBinding.clinic_id == clinic_id,
+                PhoneBinding.patient_id == patient_id,
+                PhoneBinding.revoked_at.is_(None),
+            )
+        )
+    ).all()
+    for binding in bindings:
+        binding.revoked_at = now
+    await record_accesses(
+        session,
+        AccessAction.UPDATE,
+        [
+            Access(
+                resource="phone_bindings",
+                resource_id=str(binding.id),
+                patient_id=patient_id,
+                detail={"changed": "revoked_at"},
+            )
+            for binding in bindings
         ],
     )
 

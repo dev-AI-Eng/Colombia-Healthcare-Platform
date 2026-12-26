@@ -15,7 +15,7 @@ waitlist order the architecture requires over a strict FIFO.
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select, text
@@ -23,6 +23,8 @@ from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.audit.models import AccessLogEntry
+from src.core.timezones import BOGOTA
 from src.registry.models import Doctor
 from src.surgical import service
 from src.surgical.models import (
@@ -34,7 +36,7 @@ from src.surgical.models import (
     SurgeryStatus,
 )
 from src.surgical.repository import get_surgery, list_waitlist
-from tests.integration.factories import at, create_graph, scope_client
+from tests.integration.factories import at, commit, create_graph, scope_client
 
 
 async def _room(session: AsyncSession, graph, name: str = "Quirófano 1") -> uuid.UUID:
@@ -412,3 +414,210 @@ async def test_night_shift_maps_to_422_over_http(session: AsyncSession, client) 
         },
     )
     assert refused.status_code == 422, refused.text
+
+
+async def _changes(session: AsyncSession, surgery_id: uuid.UUID) -> int:
+    total = await session.scalar(
+        select(func.count())
+        .select_from(AccessLogEntry)
+        .where(
+            AccessLogEntry.resource_id == str(surgery_id),
+            AccessLogEntry.resource == "surgeries",
+            AccessLogEntry.action == "update",
+        )
+    )
+    return total or 0
+
+
+async def test_a_cancelled_surgery_frees_its_room(
+    session: AsyncSession, client, staff_context
+) -> None:
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    await _anesthesiologist(session, graph, "Dr. Anestesia")
+    first, second = await _request(session, graph), await _request(session, graph)
+    when = _span(5, 9)
+    await service.schedule(
+        session, clinic_id=graph.clinic_id, surgery_id=first.id, room_id=room, during=when
+    )
+    ids = first.id, second.id
+    before = await _changes(session, ids[0])
+    await session.commit()
+    scope_client(client, graph)
+
+    path = f"/surgical/surgeries/{ids[0]}/cancel"
+    answer = client.post(path)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["status"] == "cancelled"
+    assert client.post(path).status_code == 409  # nothing left to cancel
+    taken = client.post(
+        f"/surgical/surgeries/{ids[1]}/schedule",
+        json={
+            "room_id": str(room),
+            "starts_at": when.lower.isoformat(),
+            "ends_at": when.upper.isoformat(),
+        },
+    )
+    assert taken.status_code == 200, taken.text
+    await commit(session, graph)
+    assert await _changes(session, ids[0]) == before + 1
+
+
+async def test_ticking_the_checklist_is_recorded(session: AsyncSession, staff_context) -> None:
+    graph = await create_graph(session)
+    surgery = await _request(session, graph, supplies=["Gasas"])
+    before = await _changes(session, surgery.id)
+    await service.set_supply_checked(
+        session, clinic_id=graph.clinic_id, surgery_id=surgery.id, item="Gasas", checked=True
+    )
+    assert await _changes(session, surgery.id) == before + 1
+
+
+async def test_rooms_and_roster_are_set_up_over_http(session: AsyncSession, client) -> None:
+    graph = await create_graph(session)
+    doctor = await _surgeon(session, graph, "Dra. Sueño")
+    await session.commit()
+    scope_client(client, graph)
+
+    made = client.post("/surgical/rooms", json={"name": " Quirófano 1 "})
+    assert made.status_code == 201, made.text
+    assert made.json()["name"] == "Quirófano 1"
+    assert client.post("/surgical/rooms", json={"name": "Quirófano 1"}).status_code == 409
+    room = f"/surgical/rooms/{made.json()['id']}"
+    assert client.put(room, json={"name": "Sala A", "active": False}).json()["active"] is False
+    assert client.put(f"/surgical/rooms/{uuid.uuid4()}", json={"name": "B"}).status_code == 404
+
+    member = f"/surgical/anesthesiologists/{doctor}"
+    assert client.put(member, json={"active": False}).status_code == 404
+    assert client.put(member, json={"active": True}).status_code == 204
+    assert client.put(member, json={"active": True}).status_code == 204  # not a second row
+    assert [a["active"] for a in client.get("/surgical/anesthesiologists").json()] == [True]
+    assert client.put(member, json={"active": False}).status_code == 204
+    unknown = f"/surgical/anesthesiologists/{uuid.uuid4()}"
+    assert client.put(unknown, json={"active": True}).status_code == 404
+
+    changes = await session.scalars(
+        select(AccessLogEntry.resource).where(
+            AccessLogEntry.resource.in_(("operating_rooms", "anesthesiologists"))
+        )
+    )
+    assert sorted(changes.all()) == ["anesthesiologists"] * 3 + ["operating_rooms"] * 2
+
+
+async def test_only_an_open_room_and_a_rostered_anaesthesiologist_can_be_assigned(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    surgery = await _request(session, graph)
+
+    async def schedule(**changes: object) -> None:
+        await service.schedule(
+            session,
+            **{
+                "clinic_id": graph.clinic_id,
+                "surgery_id": surgery.id,
+                "room_id": room,
+                "during": _span(5, 9),
+                "anesthesiologist_id": anes,
+                **changes,
+            },
+        )
+
+    with pytest.raises(service.NotFound):
+        await schedule(anesthesiologist_id=graph.doctor_id)  # a doctor, not on the roster
+    yesterday = datetime.now(tz=BOGOTA).replace(hour=9) - timedelta(days=1)
+    with pytest.raises(service.NotSchedulable):
+        await schedule(during=Range(yesterday, yesterday + timedelta(hours=1), bounds="[)"))
+    await service.save_room(
+        session, clinic_id=graph.clinic_id, room_id=room, name="Quirófano 1", active=False
+    )
+    with pytest.raises(service.NotFound):
+        await schedule()
+
+
+async def test_the_approvals_and_the_list_belong_to_the_scheduled_surgery(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    surgery = await _request(session, graph, supplies=["Gasas"])
+
+    async def sign(role: ApprovalRole, doctor: uuid.UUID) -> None:
+        await service.approve(
+            session,
+            clinic_id=graph.clinic_id,
+            surgery_id=surgery.id,
+            role=role,
+            approver_doctor_id=doctor,
+            now=at(4, 8),
+        )
+
+    with pytest.raises(service.NotSchedulable):
+        await sign(ApprovalRole.SURGEON, graph.doctor_id)  # not scheduled yet
+    await service.schedule(
+        session,
+        clinic_id=graph.clinic_id,
+        surgery_id=surgery.id,
+        room_id=room,
+        during=_span(5, 9),
+    )
+    with pytest.raises(service.NotSchedulable):
+        await sign(ApprovalRole.ANESTHESIOLOGIST, graph.doctor_id)  # the surgeon, twice
+    await sign(ApprovalRole.SURGEON, graph.doctor_id)
+    await sign(ApprovalRole.ANESTHESIOLOGIST, anes)
+    tick = {"clinic_id": graph.clinic_id, "surgery_id": surgery.id, "item": "Gasas"}
+    await service.set_supply_checked(session, **tick, checked=True)
+    await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
+    with pytest.raises(service.NotSchedulable):
+        await service.set_supply_checked(session, **tick, checked=False)
+    with pytest.raises(service.NotSchedulable):  # it is next month
+        await service.complete(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
+
+
+async def test_an_emergency_is_recorded_and_completed_over_http(
+    session: AsyncSession, client
+) -> None:
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    await session.commit()
+    scope_client(client, graph)
+    case = {
+        "patient_id": str(graph.patient_id),
+        "surgeon_id": str(graph.doctor_id),
+        "specialty": "Trauma",
+        "priority": "emergency",
+        "supplies": ["Gasas"],
+    }
+    for wrong in ("patient_id", "surgeon_id"):
+        unknown = {**case, wrong: str(uuid.uuid4())}
+        assert client.post("/surgical/surgeries", json=unknown).status_code == 404
+
+    url = f"/surgical/surgeries/{client.post('/surgical/surgeries', json=case).json()['id']}"
+    start = datetime.now(tz=BOGOTA) - timedelta(hours=1)
+    slot = {"room_id": str(room), "starts_at": start.isoformat()}
+    backwards = {**slot, "ends_at": (start - timedelta(hours=1)).isoformat()}
+    assert client.post(f"{url}/schedule", json=backwards).status_code == 422
+    slot["ends_at"] = (start + timedelta(hours=2)).isoformat()
+    assert client.post(f"{url}/schedule", json=slot).status_code == 200
+    assert client.post(f"{url}/complete").status_code == 409  # not confirmed
+    for role, doctor in (("surgeon", graph.doctor_id), ("anesthesiologist", anes)):
+        body = {"role": role, "approver_doctor_id": str(doctor)}
+        assert client.post(f"{url}/approvals", json=body).status_code == 200
+    client.post(f"{url}/checklist", json={"item": "Gasas", "checked": True})
+    assert client.post(f"{url}/confirm").status_code == 200
+
+    detail = client.get(url).json()
+    assert detail["supplies"] == [{"item": "Gasas", "checked": True}]
+    assert {a["role"] for a in detail["approvals"]} == {"surgeon", "anesthesiologist"}
+    assert detail["anesthesiologist_name"] == "Dr. Anestesia"
+
+    before = await _changes(session, uuid.UUID(detail["id"]))
+    await session.commit()
+    done = client.post(f"{url}/complete")
+    assert done.json()["status"] == "completed", done.text
+    assert await _changes(session, uuid.UUID(detail["id"])) == before + 1
+    assert [s["id"] for s in client.get("/surgical/surgeries").json()] == [detail["id"]]

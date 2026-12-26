@@ -22,15 +22,18 @@ import datetime as dt
 import uuid
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.timezones import BOGOTA
+from src.identity.models import ConsentPurpose
+from src.registry.models import Patient
 from src.scheduling.models import AppointmentStatus
 from src.telemedicine import service
 from src.telemedicine.models import TelemedicineStatus
 from src.telemedicine.provider import FakeVideoProvider
-from tests.integration.factories import appointment, create_graph, scope_client
+from src.telemedicine.repository import get_session, list_sessions
+from tests.integration.factories import appointment, at, create_graph, grant, scope_client
 
 _PROVIDER = FakeVideoProvider()
 _START = dt.datetime(2026, 6, 1, 9, 0, tzinfo=BOGOTA)
@@ -73,6 +76,7 @@ async def test_enable_requires_a_confirmed_appointment(
     session: AsyncSession, staff_context
 ) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appt = appointment(graph, _START, status=AppointmentStatus.SCHEDULED)
     session.add(appt)
     await session.flush()
@@ -84,6 +88,7 @@ async def test_enable_creates_a_session_with_two_tokens_and_a_time_box(
     session: AsyncSession, staff_context
 ) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appointment_id = await _confirmed_appointment(session, graph, start=_START)
 
     telemedicine = await _enable(session, graph, appointment_id)
@@ -99,6 +104,7 @@ async def test_enable_creates_a_session_with_two_tokens_and_a_time_box(
 
 async def test_enable_is_idempotent_per_appointment(session: AsyncSession, staff_context) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appointment_id = await _confirmed_appointment(session, graph, start=_START)
     first = await _enable(session, graph, appointment_id)
     second = await _enable(session, graph, appointment_id)
@@ -107,6 +113,7 @@ async def test_enable_is_idempotent_per_appointment(session: AsyncSession, staff
 
 async def test_both_sides_get_a_valid_time_boxed_link(session: AsyncSession, staff_context) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appointment_id = await _confirmed_appointment(session, graph, start=_START)
     telemedicine = await _enable(session, graph, appointment_id)
     during = _START  # inside [start-15, end+30]
@@ -134,6 +141,7 @@ async def test_a_link_is_dead_before_and_after_the_window(
     session: AsyncSession, staff_context
 ) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appointment_id = await _confirmed_appointment(session, graph, start=_START)
     telemedicine = await _enable(session, graph, appointment_id)
 
@@ -148,6 +156,7 @@ async def test_a_link_is_dead_before_and_after_the_window(
 
 async def test_a_completed_sessions_link_is_dead(session: AsyncSession, staff_context) -> None:
     graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     appointment_id = await _confirmed_appointment(session, graph, start=_START)
     telemedicine = await _enable(session, graph, appointment_id)
 
@@ -170,6 +179,7 @@ async def test_enable_join_and_complete_over_http(
     session: AsyncSession, client, staff_context
 ) -> None:
     graph = await create_graph(session, hours=True)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
     now = dt.datetime.now(tz=BOGOTA)
     appointment_id = await _confirmed_appointment(session, graph, start=now)
     await session.commit()
@@ -195,3 +205,55 @@ async def test_enable_join_and_complete_over_http(
 
     # Once completed, the same link is dead.
     assert client.get(patient_path, follow_redirects=False).status_code == 410
+
+
+async def test_a_session_needs_the_patients_telemedicine_consent(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.SENSITIVE_DATA)  # another purpose is not enough
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+
+    with pytest.raises(service.ConsentMissing):
+        await _enable(session, graph, appointment_id)
+    assert await list_sessions(session, clinic_id=graph.clinic_id) == []
+
+
+async def test_withdrawing_the_consent_closes_both_links(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    consent = await grant(session, graph, ConsentPurpose.TELEMEDICINE)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    telemedicine = await _enable(session, graph, appointment_id)
+
+    consent.revoked_at = at(2, 9)
+    await session.flush()
+
+    for token in (telemedicine.patient_token, telemedicine.doctor_token):
+        with pytest.raises(service.LinkExpired):
+            await service.join(session, clinic_id=graph.clinic_id, token=token, now=_START)
+    with pytest.raises(service.ConsentMissing):  # nor are the links handed out again
+        await _enable(session, graph, appointment_id)
+
+
+async def test_a_deleted_patients_sessions_are_gone_and_their_link_is_dead(
+    session: AsyncSession, staff_context
+) -> None:
+    graph = await create_graph(session)
+    await grant(session, graph, ConsentPurpose.TELEMEDICINE)
+    appointment_id = await _confirmed_appointment(session, graph, start=_START)
+    telemedicine = await _enable(session, graph, appointment_id)
+    await session.execute(
+        update(Patient).where(Patient.id == graph.patient_id).values(deleted_at=at(2, 9))
+    )
+
+    clinic = graph.clinic_id
+    assert await list_sessions(session, clinic_id=clinic) == []
+    assert await get_session(session, clinic_id=clinic, session_id=telemedicine.id) is None
+    with pytest.raises(service.NotFound):
+        await service.complete(session, clinic_id=clinic, session_id=telemedicine.id)
+    with pytest.raises(service.NotFound):
+        await service.join(session, clinic_id=clinic, token=telemedicine.patient_token, now=_START)
+    with pytest.raises(service.AppointmentNotFound):
+        await _enable(session, graph, appointment_id)

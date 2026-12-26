@@ -48,6 +48,7 @@ _STATUS = {
     service.NotFound: status.HTTP_404_NOT_FOUND,
     service.AppointmentNotFound: status.HTTP_404_NOT_FOUND,
     service.NotConfirmed: status.HTTP_409_CONFLICT,
+    service.ConsentMissing: status.HTTP_409_CONFLICT,
     service.LinkExpired: status.HTTP_410_GONE,
 }
 

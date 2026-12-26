@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.accounts import passwords, totp
 from src.accounts.models import User
 from src.accounts.service import CurrentUser
+from src.api.review import data_exports, live
 from src.audit.models import AccessLogEntry
 from src.core.crypto import blind_index, decrypt_bytes
 from src.core.db import get_sessionmaker
@@ -651,6 +652,27 @@ async def test_the_worker_makes_what_a_restart_left_behind(
     assert [entry.resource_id for entry in await _entries(session, "export_generate")] == [made]
     assert len(await _entries(session, "disclose")) == 1
     assert _download(client, made, _link(client, made)).status_code == 200
+
+
+async def test_the_open_screens_are_told_once_the_file_is_there(
+    clinic: tuple[TestClient, Graph],
+    session: AsyncSession,
+    prove: Prove,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The list said "preparing" for up to 45 seconds about a file made in one."""
+    client, graph = clinic
+    happened: list[object] = []
+    make = exports.generate
+
+    async def making(clinic_id: uuid.UUID, export_id: uuid.UUID) -> None:
+        await make(clinic_id, export_id)
+        happened.append("made")
+
+    monkeypatch.setattr(exports, "generate", making)
+    monkeypatch.setattr(data_exports, "notify", lambda *told: happened.append(told))
+    client.post(ROUTE, json=_wanted(await prove(graph.admin)))
+    assert happened == ["made", (graph.clinic_id, live.TOPIC_EXPORTS)]
 
 
 async def test_a_file_that_cannot_be_made_says_so_without_quoting_anybody(
