@@ -67,6 +67,7 @@ async def sign_in_account(
     *,
     role: UserRole = UserRole.CLINIC_ADMIN,
     full_name: str = "Laura Admin",
+    doctor_id: uuid.UUID | None = None,
 ) -> Account:
     """An account with a complete session, without going through the sign-in.
 
@@ -79,6 +80,7 @@ async def sign_in_account(
         email_bidx=blind_index(email),
         full_name=full_name,
         role=role,
+        doctor_id=doctor_id,
         password_hash="not a hash",
         totp_confirmed_at=datetime.now(UTC) - timedelta(days=30),
     )

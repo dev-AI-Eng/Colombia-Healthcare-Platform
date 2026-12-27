@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Select, case, func, select
+from sqlalchemy import Select, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -135,6 +135,29 @@ async def list_surgeries(session: AsyncSession, *, clinic_id: uuid.UUID) -> list
     return views
 
 
+async def list_to_approve(
+    session: AsyncSession, *, clinic_id: uuid.UUID, doctor_id: uuid.UUID
+) -> list[SurgeryView]:
+    """The scheduled surgeries this doctor is assigned to and has not signed, soonest first."""
+    signed = select(SurgeryApproval.surgery_id).where(
+        SurgeryApproval.clinic_id == clinic_id,
+        SurgeryApproval.approver_doctor_id == doctor_id,
+        SurgeryApproval.approved_by.is_not(None),
+    )
+    statement = (
+        _surgery_statement(clinic_id)
+        .where(
+            Surgery.status == SurgeryStatus.SCHEDULED,
+            or_(Surgery.surgeon_id == doctor_id, Surgery.anesthesiologist_id == doctor_id),
+            Surgery.id.not_in(signed),
+        )
+        .order_by(func.lower(Surgery.during), Surgery.id)
+    )
+    views = [_to_view(row) for row in (await session.execute(statement)).all()]
+    await _record_views(session, views)
+    return views
+
+
 async def list_supplies(
     session: AsyncSession, *, clinic_id: uuid.UUID, surgery_id: uuid.UUID
 ) -> list[SurgerySupply]:
@@ -154,7 +177,11 @@ async def list_approvals(
     rows = await session.execute(
         select(SurgeryApproval, Doctor.full_name)
         .join(Doctor, Doctor.id == SurgeryApproval.approver_doctor_id)
-        .where(SurgeryApproval.clinic_id == clinic_id, SurgeryApproval.surgery_id == surgery_id)
+        .where(
+            SurgeryApproval.clinic_id == clinic_id,
+            SurgeryApproval.surgery_id == surgery_id,
+            SurgeryApproval.approved_by.is_not(None),
+        )
         .order_by(SurgeryApproval.approved_at)
     )
     return [(approval, name) for approval, name in rows.all()]

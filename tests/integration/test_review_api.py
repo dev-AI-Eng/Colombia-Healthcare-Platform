@@ -22,6 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.accounts.models import User
 from src.audit.models import AccessLogEntry
 from src.core.config import Settings
 from src.core.crypto import encrypt_bytes
@@ -29,7 +30,7 @@ from src.core.tenancy import ClinicScope, apply_clinic_scope
 from src.core.timezones import BOGOTA
 from src.documents.models import Document, DocumentKind, DocumentStatus
 from src.exports.models import DataExport, ExportFormat, ExportReason, ExportStatus
-from src.registry.models import Patient
+from src.registry.models import Doctor, Patient
 from src.scheduling.models import (
     AppointmentEvent,
     AppointmentEventKind,
@@ -41,7 +42,7 @@ from src.scheduling.models import (
     EscalationStatus,
     ExceptionKind,
 )
-from src.surgical.models import Surgery, SurgeryPriority, SurgeryStatus
+from src.surgical.models import OperatingRoom, Surgery, SurgeryPriority, SurgeryStatus
 from src.telemedicine.models import TelemedicineSession
 from src.wellness.models import WellnessCheckin, WellnessStatus
 from tests.integration.factories import (
@@ -65,7 +66,7 @@ PATIENT_DATA_ROUTES = re.compile(
     # so they are deliberately not matched -- only the waitlist and a surgery do.
     r"^(/review/(patients|appointments|consents|phone-bindings|escalations|reports|conflicts"
     r"|doctors/[^/]+/calendar|exports$|audit-log)"
-    r"|/surgical/(waitlist|surgeries)"
+    r"|/surgical/(waitlist|surgeries|approvals)"
     r"|/wellness/(checkins)"
     # Telemedicine session GETs name the patient; the token-gated public
     # `/telemedicine/join` link is not matched (it carries no session).
@@ -223,6 +224,27 @@ async def test_every_patient_data_route_records_an_audit_entry(
             during=Range(at(4, 9), at(4, 10), bounds="[)"),
         )
     )
+    # And one that waits for the approval of its surgeon, whose account is the one that asks.
+    room = OperatingRoom(clinic_id=graph.clinic_id, name="Quirófano 1")
+    anesthesiologist = Doctor(
+        clinic_id=graph.clinic_id, full_name="Dra. Anestesia", specialty="Anestesiología"
+    )
+    session.add_all([room, anesthesiologist])
+    await session.flush()
+    session.add(
+        Surgery(
+            clinic_id=graph.clinic_id,
+            patient_id=graph.patient_id,
+            surgeon_id=graph.doctor_id,
+            anesthesiologist_id=anesthesiologist.id,
+            room_id=room.id,
+            specialty="Ortopedia",
+            priority=SurgeryPriority.ROUTINE,
+            status=SurgeryStatus.SCHEDULED,
+            during=Range(at(6, 9), at(6, 10), bounds="[)"),
+        )
+    )
+    (await session.get_one(User, graph.admin.id)).doctor_id = graph.doctor_id
     # A wellness check-in so /wellness/checkins returns a row.
     session.add(
         WellnessCheckin(

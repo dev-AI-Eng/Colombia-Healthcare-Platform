@@ -646,3 +646,32 @@ async def test_the_lookups_answer_only_which_clinic(session: AsyncSession) -> No
     assert await session.scalar(select(func.count()).select_from(UserSession)) == 0
     assert await session.scalar(select(func.app.clinic_of_session(digest))) == graph.clinic_id
     assert await session.scalar(select(func.app.clinic_of_session(b"x"))) is None
+
+
+async def test_the_administrator_says_which_doctor_an_account_is(
+    session: AsyncSession, client: TestClient
+) -> None:
+    graph = await create_graph(session)
+    second = await _second_admin(session, graph)
+    await session.commit()
+    sign_in(client, graph.admin)
+    doctor = {"doctor_id": str(graph.doctor_id)}
+    url = "/review/users/{}/doctor"
+    # Not one's own: an administrator would become the doctor who approves.
+    assert client.post(url.format(graph.admin.id), json=doctor).status_code == 409
+    unknown = {"doctor_id": str(uuid.uuid4())}
+    assert client.post(url.format(graph.staff.id), json=unknown).status_code == 409
+
+    linked = client.post(url.format(graph.staff.id), json=doctor)
+    assert linked.json()["doctor_id"] == str(graph.doctor_id), linked.text
+    # One account for each doctor.
+    assert client.post(url.format(second.id), json=doctor).status_code == 409
+    sign_in(client, graph.staff)
+    assert client.get("/auth/session").json()["user"]["doctor_id"] == str(graph.doctor_id)
+
+    # Closing the account takes the doctor away, and reopening it does not give them back.
+    sign_in(client, graph.admin)
+    for change in ("disable", "enable"):
+        answer = client.post(f"/review/users/{graph.staff.id}/{change}")
+        assert answer.json()["doctor_id"] is None
+    assert client.post(url.format(second.id), json=doctor).status_code == 200

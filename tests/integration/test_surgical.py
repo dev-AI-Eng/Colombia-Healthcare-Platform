@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.accounts.models import UserRole
 from src.audit.models import AccessLogEntry
 from src.core.crypto import blind_index
 from src.core.timezones import BOGOTA
@@ -36,12 +37,21 @@ from src.surgical.models import (
     ApprovalRole,
     OperatingRoom,
     Surgery,
+    SurgeryApproval,
     SurgeryDoctor,
     SurgeryPriority,
     SurgeryStatus,
 )
-from src.surgical.repository import get_surgery, list_waitlist
-from tests.integration.factories import at, commit, create_graph, scope_client
+from src.surgical.repository import get_surgery, list_to_approve, list_waitlist
+from tests.integration.factories import (
+    Account,
+    at,
+    commit,
+    create_graph,
+    scope_client,
+    sign_in,
+    sign_in_account,
+)
 
 
 async def _room(session: AsyncSession, graph, name: str = "Quirófano 1") -> uuid.UUID:
@@ -81,6 +91,24 @@ async def _anesthesiologist(session: AsyncSession, graph, name: str) -> uuid.UUI
     return doctor.id
 
 
+async def _account(session: AsyncSession, graph, doctor_id: uuid.UUID | None) -> Account:
+    """A signed-in account, of the ordinary role, for a doctor or for nobody."""
+    return await sign_in_account(
+        session, graph.clinic_id, role=UserRole.STAFF, full_name="Cuenta", doctor_id=doctor_id
+    )
+
+
+async def _sign(session: AsyncSession, graph, surgery_id: uuid.UUID, doctor: uuid.UUID, by) -> None:
+    await service.approve(
+        session,
+        clinic_id=graph.clinic_id,
+        surgery_id=surgery_id,
+        doctor_id=doctor,
+        account_id=by.id,
+        now=at(4, 8),
+    )
+
+
 def _span(day: int, hour: int, hours: int = 2) -> Range:
     start = at(day, hour)
     return Range(start, start + timedelta(hours=hours), bounds="[)")
@@ -112,25 +140,12 @@ async def test_cannot_confirm_without_both_approvals_and_checklist(
     with pytest.raises(service.ApprovalsIncomplete):
         await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
 
-    await service.approve(
-        session,
-        clinic_id=graph.clinic_id,
-        surgery_id=surgery.id,
-        role=ApprovalRole.SURGEON,
-        approver_doctor_id=graph.doctor_id,
-        now=at(4, 8),
-    )
+    surgeon_account = await _account(session, graph, graph.doctor_id)
+    await _sign(session, graph, surgery.id, graph.doctor_id, surgeon_account)
     with pytest.raises(service.ApprovalsIncomplete):
         await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
 
-    await service.approve(
-        session,
-        clinic_id=graph.clinic_id,
-        surgery_id=surgery.id,
-        role=ApprovalRole.ANESTHESIOLOGIST,
-        approver_doctor_id=anes,
-        now=at(4, 8),
-    )
+    await _sign(session, graph, surgery.id, anes, await _account(session, graph, anes))
     # Both approvals, but the checklist is still open.
     with pytest.raises(service.ChecklistIncomplete):
         await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
@@ -543,6 +558,7 @@ async def test_confirm_gate_over_http(session: AsyncSession, client) -> None:
     graph = await create_graph(session)
     room = await _room(session, graph)
     anes = await _anesthesiologist(session, graph, "Dra. Anestesia")
+    doctors = [await _account(session, graph, who) for who in (graph.doctor_id, anes)]
     await session.commit()
     scope_client(client, graph)
 
@@ -572,14 +588,12 @@ async def test_confirm_gate_over_http(session: AsyncSession, client) -> None:
 
     # No approvals yet: the gate holds.
     assert client.post(f"/surgical/surgeries/{sid}/confirm").status_code == 409
-    client.post(
-        f"/surgical/surgeries/{sid}/approvals",
-        json={"role": "surgeon", "approver_doctor_id": str(graph.doctor_id)},
-    )
-    client.post(
-        f"/surgical/surgeries/{sid}/approvals",
-        json={"role": "anesthesiologist", "approver_doctor_id": str(anes)},
-    )
+    for account in doctors:
+        sign_in(client, account)
+        assert [s["id"] for s in client.get("/surgical/approvals").json()] == [sid]
+        assert client.post(f"/surgical/surgeries/{sid}/approvals").status_code == 204
+        assert client.get("/surgical/approvals").json() == []
+    scope_client(client, graph)
     # Both approvals, checklist still open: still refused.
     assert client.post(f"/surgical/surgeries/{sid}/confirm").status_code == 409
     client.post(
@@ -748,18 +762,13 @@ async def test_the_approvals_and_the_list_belong_to_the_scheduled_surgery(
     anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
     surgery = await _request(session, graph, supplies=["Gasas"])
 
-    async def sign(role: ApprovalRole, doctor: uuid.UUID) -> None:
-        await service.approve(
-            session,
-            clinic_id=graph.clinic_id,
-            surgery_id=surgery.id,
-            role=role,
-            approver_doctor_id=doctor,
-            now=at(4, 8),
-        )
+    accounts = {who: await _account(session, graph, who) for who in (graph.doctor_id, anes)}
+
+    async def sign(doctor: uuid.UUID) -> None:
+        await _sign(session, graph, surgery.id, doctor, accounts[doctor])
 
     with pytest.raises(service.NotSchedulable):
-        await sign(ApprovalRole.SURGEON, graph.doctor_id)  # not scheduled yet
+        await sign(graph.doctor_id)  # not scheduled yet
     await service.schedule(
         session,
         clinic_id=graph.clinic_id,
@@ -767,10 +776,11 @@ async def test_the_approvals_and_the_list_belong_to_the_scheduled_surgery(
         room_id=room,
         during=_span(5, 9),
     )
-    with pytest.raises(service.NotSchedulable):
-        await sign(ApprovalRole.ANESTHESIOLOGIST, graph.doctor_id)  # the surgeon, twice
-    await sign(ApprovalRole.SURGEON, graph.doctor_id)
-    await sign(ApprovalRole.ANESTHESIOLOGIST, anes)
+    await sign(graph.doctor_id)
+    await sign(graph.doctor_id)  # twice is still one of the two
+    with pytest.raises(service.ApprovalsIncomplete):
+        await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
+    await sign(anes)
     tick = {"clinic_id": graph.clinic_id, "surgery_id": surgery.id, "item": "Gasas"}
     await service.set_supply_checked(session, **tick, checked=True)
     await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
@@ -786,6 +796,7 @@ async def test_an_emergency_is_recorded_and_completed_over_http(
     graph = await create_graph(session)
     room = await _room(session, graph)
     anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    doctors = [await _account(session, graph, who) for who in (graph.doctor_id, anes)]
     await session.commit()
     scope_client(client, graph)
     case = {
@@ -807,9 +818,9 @@ async def test_an_emergency_is_recorded_and_completed_over_http(
     slot["ends_at"] = (start + timedelta(hours=2)).isoformat()
     assert client.post(f"{url}/schedule", json=slot).status_code == 200
     assert client.post(f"{url}/complete").status_code == 409  # not confirmed
-    for role, doctor in (("surgeon", graph.doctor_id), ("anesthesiologist", anes)):
-        body = {"role": role, "approver_doctor_id": str(doctor)}
-        assert client.post(f"{url}/approvals", json=body).status_code == 200
+    for account in doctors:
+        assert sign_in(client, account).post(f"{url}/approvals").status_code == 204
+    scope_client(client, graph)
     client.post(f"{url}/checklist", json={"item": "Gasas", "checked": True})
     assert client.post(f"{url}/confirm").status_code == 200
 
@@ -824,3 +835,97 @@ async def test_an_emergency_is_recorded_and_completed_over_http(
     assert done.json()["status"] == "completed", done.text
     assert await _changes(session, uuid.UUID(detail["id"])) == before + 1
     assert [s["id"] for s in client.get("/surgical/surgeries").json()] == [detail["id"]]
+
+
+async def test_nobody_approves_for_a_doctor(session: AsyncSession, client, staff_context) -> None:
+    """Not the administrator, not reception, not a doctor of another surgery: only the two."""
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    await _anesthesiologist(session, graph, "Dr. Anestesia")
+    other = await _account(session, graph, await _surgeon(session, graph, "Dra. Otra"))
+    nobody = await _account(session, graph, None)
+    surgery = await _request(session, graph)
+    await service.schedule(
+        session, clinic_id=graph.clinic_id, surgery_id=surgery.id, room_id=room, during=_span(5, 9)
+    )
+    await commit(session, graph)
+    url = f"/surgical/surgeries/{surgery.id}"
+    for account in (graph.admin, nobody, other):
+        sign_in(client, account)
+        assert client.get("/surgical/approvals").json() == []
+        # What the old request said is ignored: nobody names the doctor they sign for.
+        body = {"role": "surgeon", "approver_doctor_id": str(graph.doctor_id)}
+        assert client.post(f"{url}/approvals", json=body).status_code == 403
+    denied = await session.scalar(
+        select(func.count())
+        .select_from(AccessLogEntry)
+        .where(
+            AccessLogEntry.resource_id == str(surgery.id),
+            AccessLogEntry.action == "update",
+            AccessLogEntry.outcome == "denied",
+        )
+    )
+    assert denied == 3
+    sign_in(client, graph.admin)
+    assert client.get(url).json()["approvals"] == []
+    assert client.post(f"{url}/confirm").status_code == 409
+
+
+async def test_one_account_never_gives_both_approvals(session: AsyncSession, staff_context) -> None:
+    """Not even when it is moved from one doctor to the other in between."""
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    surgery = await _request(session, graph)
+    await service.schedule(
+        session, clinic_id=graph.clinic_id, surgery_id=surgery.id, room_id=room, during=_span(5, 9)
+    )
+    account = await _account(session, graph, graph.doctor_id)
+    await _sign(session, graph, surgery.id, graph.doctor_id, account)
+    with pytest.raises(service.NotSchedulable):
+        await _sign(session, graph, surgery.id, anes, account)
+    # And the database refuses it whatever the code does.
+    with pytest.raises(IntegrityError, match="uq_surgery_approvals_surgery_id_approved_by"):
+        async with session.begin_nested():
+            session.add(
+                SurgeryApproval(
+                    clinic_id=graph.clinic_id,
+                    surgery_id=surgery.id,
+                    role=ApprovalRole.ANESTHESIOLOGIST,
+                    approver_doctor_id=anes,
+                    approved_by=account.id,
+                )
+            )
+
+
+async def test_an_approval_that_no_doctor_signed_does_not_count(
+    session: AsyncSession, staff_context
+) -> None:
+    """The ones an administrator recorded before migration 0037."""
+    graph = await create_graph(session)
+    room = await _room(session, graph)
+    anes = await _anesthesiologist(session, graph, "Dr. Anestesia")
+    surgery = await _request(session, graph)
+    await service.schedule(
+        session, clinic_id=graph.clinic_id, surgery_id=surgery.id, room_id=room, during=_span(5, 9)
+    )
+    for role, doctor in (
+        (ApprovalRole.SURGEON, graph.doctor_id),
+        (ApprovalRole.ANESTHESIOLOGIST, anes),
+    ):
+        session.add(
+            SurgeryApproval(
+                clinic_id=graph.clinic_id,
+                surgery_id=surgery.id,
+                role=role,
+                approver_doctor_id=doctor,
+            )
+        )
+    await session.flush()
+    with pytest.raises(service.ApprovalsIncomplete):
+        await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)
+    for doctor in (graph.doctor_id, anes):
+        waiting = await list_to_approve(session, clinic_id=graph.clinic_id, doctor_id=doctor)
+        assert [view.surgery.id for view in waiting] == [surgery.id]
+        await _sign(session, graph, surgery.id, doctor, await _account(session, graph, doctor))
+    await service.confirm(session, clinic_id=graph.clinic_id, surgery_id=surgery.id)

@@ -8,7 +8,8 @@ Every rule the milestone's definition of done names lives here or in the schema:
   the database raising `exclusion_violation` (23P01) or `deadlock_detected`
   (40P01), which becomes `ResourceTaken`. The check is the constraint, so no code
   path can forget it -- the same reasoning as `scheduling.booking`.
-* **No surgery is confirmed without both approvals recorded.** `confirm` counts
+* **No surgery is confirmed without both approvals recorded.** Each is given by the
+  assigned doctor from their own account (`users.doctor_id`). `confirm` counts
   the distinct roles in `surgery_approvals` inside the same transaction and
   refuses unless both the surgeon and the anaesthesiologist have signed, and
   unless every checklist line is checked.
@@ -120,6 +121,15 @@ class NotSchedulable(SurgicalError):
 
 class NotFound(SurgicalError):
     """Something the request names is not in this clinic."""
+
+
+class NotTheirs(SurgicalError):
+    """Somebody who is not one of the surgery's two doctors tried to approve it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Cada médico aprueba con su propia cuenta, y solo las cirugías que tiene asignadas."
+        )
 
 
 class NameTaken(SurgicalError):
@@ -375,47 +385,47 @@ async def approve(
     *,
     clinic_id: uuid.UUID,
     surgery_id: uuid.UUID,
-    role: ApprovalRole,
-    approver_doctor_id: uuid.UUID,
+    doctor_id: uuid.UUID,
+    account_id: uuid.UUID,
     now: datetime,
 ) -> None:
-    """Record one role's sign-off. A repeat for the same role updates in place.
+    """Record the approval of the doctor who is asking, from their own account.
 
-    Only on a scheduled surgery: what is approved is this team, in this room, at this time.
-    And only the assigned surgeon's or anaesthesiologist's own: two approvals by one person
-    would not be two.
+    Which of the two it is follows from the surgery: nobody says whom they sign for. Only on
+    a scheduled surgery: what is approved is this team, in this room, at this time. A repeat
+    updates in place.
     """
     surgery = await session.scalar(
         select(Surgery)
         .where(Surgery.id == surgery_id, Surgery.clinic_id == clinic_id)
         .with_for_update()
     )
-    if surgery is None or surgery.status != SurgeryStatus.SCHEDULED:
+    if surgery is None or doctor_id not in (surgery.surgeon_id, surgery.anesthesiologist_id):
+        raise NotTheirs()
+    if surgery.status != SurgeryStatus.SCHEDULED:
         raise NotSchedulable("Solo una cirugía programada puede aprobarse.")
-    assigned = surgery.surgeon_id if role == ApprovalRole.SURGEON else surgery.anesthesiologist_id
-    if approver_doctor_id != assigned:
-        raise NotSchedulable("Esa aprobación es del médico asignado a la cirugía.")
-
-    existing = await session.scalar(
-        select(SurgeryApproval).where(
-            SurgeryApproval.clinic_id == clinic_id,
-            SurgeryApproval.surgery_id == surgery_id,
-            SurgeryApproval.role == role,
-        )
+    role = (
+        ApprovalRole.SURGEON if doctor_id == surgery.surgeon_id else ApprovalRole.ANESTHESIOLOGIST
     )
-    if existing is None:
-        session.add(
-            SurgeryApproval(
-                clinic_id=clinic_id,
-                surgery_id=surgery_id,
-                role=role,
-                approver_doctor_id=approver_doctor_id,
-                approved_at=now,
+
+    recorded = {
+        approval.role: approval
+        for approval in await session.scalars(
+            select(SurgeryApproval).where(
+                SurgeryApproval.clinic_id == clinic_id, SurgeryApproval.surgery_id == surgery_id
             )
         )
-    else:
-        existing.approver_doctor_id = approver_doctor_id
-        existing.approved_at = now
+    }
+    if any(a.approved_by == account_id for a in recorded.values() if a.role != role):
+        # The account was moved from one doctor to the other. The database refuses it too.
+        raise NotSchedulable("Esta cuenta ya dio la otra aprobación de esta cirugía.")
+    approval = recorded.get(role)
+    if approval is None:
+        approval = SurgeryApproval(clinic_id=clinic_id, surgery_id=surgery_id, role=role)
+        session.add(approval)
+    approval.approver_doctor_id = doctor_id
+    approval.approved_by = account_id
+    approval.approved_at = now
     await record_access(
         session,
         AccessAction.UPDATE,
@@ -429,7 +439,9 @@ async def _recorded_roles(
 ) -> set[ApprovalRole]:
     rows = await session.scalars(
         select(SurgeryApproval.role).where(
-            SurgeryApproval.clinic_id == clinic_id, SurgeryApproval.surgery_id == surgery_id
+            SurgeryApproval.clinic_id == clinic_id,
+            SurgeryApproval.surgery_id == surgery_id,
+            SurgeryApproval.approved_by.is_not(None),
         )
     )
     return {ApprovalRole(role) for role in rows}

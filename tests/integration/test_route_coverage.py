@@ -236,6 +236,12 @@ ROUTES: dict[str, Route] = {
         ("update users",),
         body=lambda _: {"role": "clinic_admin"},
     ),
+    "POST /review/users/{user_id}/doctor": Route(
+        Who.ADMIN,
+        "a member of staff's account",
+        ("update users",),
+        body=lambda world: {"doctor_id": str(world.graph.doctor_id)},
+    ),
     # ------------------------------------------------------------------ patients
     "GET /review/patients": Route(Who.STAFF, _MASKED, ("read patients",)),
     "GET /review/patients/{patient_id}": Route(
@@ -527,9 +533,15 @@ ROUTES: dict[str, Route] = {
         ("update surgeries",),
         tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
     ),
+    "GET /surgical/approvals": Route(
+        Who.STAFF,
+        "the surgeries a doctor has still to approve, for that doctor only",
+        ("read surgeries",),
+        tested_in=_DATA_SWEEP,
+    ),
     "POST /surgical/surgeries/{surgery_id}/approvals": Route(
-        Who.ADMIN,
-        "an approval on a patient's surgery",
+        Who.STAFF,
+        "an approval on a patient's surgery, by its own doctor only",
         ("update surgeries",),
         tested_in=f"{_SURGICAL}::test_confirm_gate_over_http",
     ),

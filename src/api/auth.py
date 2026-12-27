@@ -80,6 +80,8 @@ class SessionUserOut(BaseModel):
     full_name: str
     email: str
     role: str
+    #: The doctor they are, if any: whose surgeries they approve.
+    doctor_id: uuid.UUID | None
 
 
 class SessionClinicOut(BaseModel):
@@ -121,7 +123,11 @@ async def _describe(session: SessionDep, user: CurrentUser) -> SessionOut:
     clinic = await session.get_one(Clinic, user.clinic_id)
     return SessionOut(
         user=SessionUserOut(
-            id=user.id, full_name=user.full_name, email=account.email, role=user.role
+            id=user.id,
+            full_name=user.full_name,
+            email=account.email,
+            role=user.role,
+            doctor_id=user.doctor_id,
         ),
         clinic=SessionClinicOut(id=clinic.id, name=clinic.name),
         expires_at=user.expires_at,

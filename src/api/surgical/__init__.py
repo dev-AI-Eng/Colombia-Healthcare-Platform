@@ -1,7 +1,9 @@
 """Surgical scheduling API, mounted at /surgical.
 
-Administrator-only (`require_admin`): 401 without a session, 403 for other staff. It serves patient data (a surgery names
-its patient), so the repository audits every read and the service audits every
+Administrator-only (`require_admin`): 401 without a session, 403 for other staff. The two
+approvals are the exception (`approvals`): each doctor sees and signs their own from their
+own account, of either role, and an administrator signs for nobody. It serves patient data (a
+surgery names its patient), so the repository audits every read and the service audits every
 write.
 
 The dual-approval confirmation, the resource-conflict refusal and the
@@ -19,7 +21,16 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy.dialects.postgresql import Range
 
-from src.api.dependencies import ClinicScopeDep, SessionDep, require_admin, require_found
+from src.api.dependencies import (
+    ClinicScopeDep,
+    SessionDep,
+    UserDep,
+    refuse,
+    require_admin,
+    require_found,
+)
+from src.audit.context import AccessAction
+from src.audit.service import Access
 from src.core.timezones import BOGOTA
 from src.surgical import repository, service
 from src.surgical.models import ApprovalRole, SurgeryPriority, SurgeryStatus
@@ -30,6 +41,9 @@ router = APIRouter(
     tags=["surgical (administrator)"],
     dependencies=[Depends(require_admin)],
 )
+
+#: The doctors' own part. Who may ask is decided by the account's doctor, not by its role.
+approvals = APIRouter(prefix="/surgical", tags=["surgical (doctors)"])
 
 #: A refused rule's HTTP status. Everything else is a conflict.
 _STATUS: dict[type[service.SurgicalError], int] = {
@@ -123,11 +137,6 @@ class ScheduleIn(BaseModel):
         if self.ends_at <= self.starts_at:
             raise ValueError("ends_at must be after starts_at")
         return self
-
-
-class ApproveIn(BaseModel):
-    role: ApprovalRole
-    approver_doctor_id: uuid.UUID
 
 
 class ChecklistIn(BaseModel):
@@ -324,32 +333,6 @@ async def schedule(
 
 
 @router.post(
-    "/surgeries/{surgery_id}/approvals",
-    response_model=SurgeryOut,
-    summary="Record a surgeon or anaesthesiologist sign-off",
-)
-async def approve(
-    db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID, body: ApproveIn
-) -> SurgeryOut:
-    require_found(
-        await repository.get_surgery(db, clinic_id=scope.clinic_id, surgery_id=surgery_id),
-        "Surgery",
-    )
-    try:
-        await service.approve(
-            db,
-            clinic_id=scope.clinic_id,
-            surgery_id=surgery_id,
-            role=body.role,
-            approver_doctor_id=body.approver_doctor_id,
-            now=datetime.now(tz=BOGOTA),
-        )
-    except service.SurgicalError as error:
-        _raise(error)
-    return await get_one(db, scope, surgery_id)
-
-
-@router.post(
     "/surgeries/{surgery_id}/checklist",
     response_model=SurgeryOut,
     summary="Tick or un-tick a supply",
@@ -425,4 +408,49 @@ async def complete(db: SessionDep, scope: ClinicScopeDep, surgery_id: uuid.UUID)
     return await get_one(db, scope, surgery_id)
 
 
-__all__ = ["router"]
+# ------------------------------------------------------------------- approvals
+
+
+@approvals.get(
+    "/approvals",
+    response_model=list[SurgeryOut],
+    summary="The surgeries waiting for the approval of whoever is asking",
+)
+async def list_to_approve(db: SessionDep, user: UserDep) -> list[SurgeryOut]:
+    """Empty for an account that is not a doctor's."""
+    if user.doctor_id is None:
+        return []
+    views = await repository.list_to_approve(db, clinic_id=user.clinic_id, doctor_id=user.doctor_id)
+    return [_to_out(v) for v in views]
+
+
+@approvals.post(
+    "/surgeries/{surgery_id}/approvals",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Approve a surgery, as the doctor who is asking",
+)
+async def approve(db: SessionDep, user: UserDep, surgery_id: uuid.UUID) -> None:
+    try:
+        if user.doctor_id is None:
+            raise service.NotTheirs()
+        await service.approve(
+            db,
+            clinic_id=user.clinic_id,
+            surgery_id=surgery_id,
+            doctor_id=user.doctor_id,
+            account_id=user.id,
+            now=datetime.now(tz=BOGOTA),
+        )
+    except service.NotTheirs as error:
+        await refuse(
+            db,
+            status.HTTP_403_FORBIDDEN,
+            error.detail_es,
+            action=AccessAction.UPDATE,
+            access=Access(resource="surgeries", resource_id=str(surgery_id)),
+        )
+    except service.SurgicalError as error:
+        _raise(error)
+
+
+__all__ = ["approvals", "router"]

@@ -298,6 +298,15 @@ class SurgeryApproval(Base):
             ["app.doctors.clinic_id", "app.doctors.id"],
             name="fk_surgery_approvals_clinic_id_approver_doctor_id_doctors",
         ),
+        ForeignKeyConstraint(
+            ["clinic_id", "approved_by"],
+            ["app.users.clinic_id", "app.users.id"],
+            name="fk_surgery_approvals_clinic_id_approved_by_users",
+        ),
+        # Two approvals are two accounts, whatever doctor each is linked to by then.
+        UniqueConstraint(
+            "surgery_id", "approved_by", name="uq_surgery_approvals_surgery_id_approved_by"
+        ),
         # Each role approves a given surgery at most once; a second call updates
         # nothing rather than stacking rows.
         UniqueConstraint("surgery_id", "role", name="uq_surgery_approvals_surgery_id_role"),
@@ -310,6 +319,9 @@ class SurgeryApproval(Base):
     surgery_id: Mapped[uuid.UUID] = mapped_column()
     role: Mapped[ApprovalRole] = mapped_column(string_enum(ApprovalRole, "role_valid"))
     approver_doctor_id: Mapped[uuid.UUID] = mapped_column()
+    #: The doctor's own account. Null in an approval that somebody else recorded, before
+    #: migration 0037: it does not count.
+    approved_by: Mapped[uuid.UUID | None] = mapped_column()
     approved_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

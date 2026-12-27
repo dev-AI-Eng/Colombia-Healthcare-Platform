@@ -39,7 +39,7 @@ from src.audit.service import Access, record_access
 from src.core.crypto import blind_index
 from src.core.logging import get_logger
 from src.core.tenancy import ClinicScope, apply_clinic_scope
-from src.registry.models import Clinic
+from src.registry.models import Clinic, Doctor
 
 _log = get_logger(__name__)
 
@@ -72,6 +72,8 @@ class CurrentUser:
     role: UserRole
     session_id: uuid.UUID
     expires_at: datetime
+    #: The doctor this account belongs to, if any.
+    doctor_id: uuid.UUID | None = None
 
     @property
     def is_admin(self) -> bool:
@@ -274,6 +276,7 @@ def _current(user: User, row: UserSession) -> CurrentUser:
         role=user.role,
         session_id=row.id,
         expires_at=row.expires_at,
+        doctor_id=user.doctor_id,
     )
 
 
@@ -542,6 +545,8 @@ async def set_disabled(
     user = await _managed(session, actor, user_id)
     user.disabled_at = now if disabled else None
     if disabled:
+        # Reopening the account must not give back a doctor's signature unnoticed.
+        user.doctor_id = None
         await revoke_sessions(session, user, now=now)
     await record_access(
         session, AccessAction.UPDATE, _on_account(user, "disabled" if disabled else "enabled")
@@ -556,6 +561,45 @@ async def set_role(
     user.role = role
     await revoke_sessions(session, user, now=now)
     await record_access(session, AccessAction.UPDATE, _on_account(user, "role", role=role.value))
+    return user
+
+
+async def set_doctor(
+    session: AsyncSession, actor: CurrentUser, user_id: uuid.UUID, *, doctor_id: uuid.UUID | None
+) -> User:
+    """Say which doctor an account belongs to, or that it is nobody's.
+
+    Never one's own (`_managed`): an administrator would become the doctor who approves.
+    """
+    user = await _managed(session, actor, user_id)
+    if user.disabled_at is not None:
+        raise AccountError("La cuenta está desactivada. Actívela primero.")
+    if doctor_id is not None:
+        known = await session.scalar(
+            select(Doctor.id).where(
+                Doctor.id == doctor_id,
+                Doctor.clinic_id == actor.clinic_id,
+                Doctor.active.is_(True),
+            )
+        )
+        if known is None:
+            raise AccountError("No existe ese médico activo en esta clínica.")
+    before = user.doctor_id
+    try:
+        async with session.begin_nested():
+            user.doctor_id = doctor_id
+            await session.flush()
+    except IntegrityError as error:
+        raise AccountError("Ese médico ya tiene otra cuenta. Quítesela primero.") from error
+    await record_access(
+        session,
+        AccessAction.UPDATE,
+        _on_account(
+            user,
+            "doctor_linked" if doctor_id else "doctor_unlinked",
+            doctor=str(doctor_id or before),
+        ),
+    )
     return user
 
 

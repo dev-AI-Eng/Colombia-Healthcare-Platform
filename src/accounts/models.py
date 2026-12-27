@@ -49,6 +49,12 @@ class User(Base):
         # The target of the composite foreign keys that name a user, so the database
         # itself refuses a reference into another clinic (as migration 0009 does).
         UniqueConstraint("clinic_id", "id", name="uq_users_clinic_id_id"),
+        ForeignKeyConstraint(
+            ["clinic_id", "doctor_id"],
+            ["app.doctors.clinic_id", "app.doctors.id"],
+            name="fk_users_clinic_id_doctor_id_doctors",
+        ),
+        UniqueConstraint("doctor_id", name="uq_users_doctor_id"),
         # Across clinics: the e-mail alone has to say which account is signing in.
         Index("uq_users_email_bidx", "email_bidx", unique=True),
         Index(
@@ -66,6 +72,8 @@ class User(Base):
     email_bidx: Mapped[bytes] = mapped_column(LargeBinary)
     full_name: Mapped[str] = mapped_column(String(200))
     role: Mapped[UserRole] = mapped_column(string_enum(UserRole, "role_valid"))
+    # The doctor this person is, when they are one: what lets them approve their own surgeries.
+    doctor_id: Mapped[uuid.UUID | None] = mapped_column()
     # Null until the person opens their activation link and chooses one.
     password_hash: Mapped[str | None] = mapped_column(String(200))
     totp_secret: Mapped[str | None] = mapped_column(EncryptedString)

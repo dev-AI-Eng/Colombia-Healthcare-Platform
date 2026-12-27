@@ -23,6 +23,7 @@ from src.api.middleware import (
 )
 from src.api.onboarding import router as onboarding_router
 from src.api.review import router as review_router
+from src.api.surgical import approvals as surgical_approvals_router
 from src.api.surgical import router as surgical_router
 from src.api.telemedicine import public_router as telemedicine_public_router
 from src.api.telemedicine import router as telemedicine_router
@@ -160,6 +161,7 @@ def create_app() -> FastAPI:
     app.include_router(onboarding_router)
     app.include_router(documents_router)
     app.include_router(surgical_router)
+    app.include_router(surgical_approvals_router)
     app.include_router(telemedicine_router)
     app.include_router(telemedicine_public_router)
     app.include_router(wellness_router)

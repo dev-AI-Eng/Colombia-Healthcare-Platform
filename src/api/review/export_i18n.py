@@ -223,6 +223,8 @@ _EN: Final[dict[str, str]] = {
     "administración": "administration",
     "código": "code",
     "cuenta cerrada": "account closed",
+    "cuenta vinculada a un médico": "account linked to a doctor",
+    "cuenta desvinculada de un médico": "account unlinked from a doctor",
     "cuenta reabierta": "account reopened",
     "cuenta creada": "account created",
     "contraseña": "password",

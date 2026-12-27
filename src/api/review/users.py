@@ -38,11 +38,17 @@ class RoleIn(BaseModel):
     role: UserRole
 
 
+class DoctorIn(BaseModel):
+    #: Null takes the link away.
+    doctor_id: uuid.UUID | None
+
+
 class UserOut(BaseModel):
     id: uuid.UUID
     full_name: str
     email: str
     role: str
+    doctor_id: uuid.UUID | None
     status: Literal["active", "invited", "locked", "disabled"]
     created_at: datetime
     last_sign_in_at: datetime | None
@@ -61,6 +67,7 @@ class UserOut(BaseModel):
             full_name=user.full_name,
             email=user.email,
             role=user.role,
+            doctor_id=user.doctor_id,
             status=state,
             created_at=user.created_at,
             last_sign_in_at=user.last_sign_in_at,
@@ -156,3 +163,14 @@ async def change_role(
     now = datetime.now(UTC)
     user = await _change(accounts.set_role(session, admin, user_id, role=body.role, now=now))
     return UserOut.build(user, now=now)
+
+
+@router.post(
+    "/{user_id}/doctor", response_model=UserOut, summary="Say which doctor an account belongs to"
+)
+async def change_doctor(
+    session: SessionDep, admin: AdminDep, user_id: uuid.UUID, body: DoctorIn
+) -> UserOut:
+    """What lets that person approve the surgeries they are assigned to, and nobody else."""
+    user = await _change(accounts.set_doctor(session, admin, user_id, doctor_id=body.doctor_id))
+    return UserOut.build(user, now=datetime.now(UTC))
