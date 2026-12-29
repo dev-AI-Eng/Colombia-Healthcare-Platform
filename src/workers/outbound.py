@@ -4,6 +4,9 @@ The background worker runs `run_once` every few minutes (`scheduling.jobs`), and
 `python -m src.workers.outbound` runs it once by hand. Each clinic is its own transaction,
 so one clinic's provider failing does not hold back another's reminders.
 
+Nothing goes out at night: outside `reminders.SENDING_HOURS` (7 a.m. to 7 p.m., clinic time)
+the pass does nothing, and what was due goes out on the first run after 7 a.m.
+
 What can be sent depends on what is configured, and nothing is pretended:
 
 - **First messages and reminders** need a WhatsApp access token and the clinic's Meta number
@@ -30,6 +33,7 @@ from src.core.config import Settings, get_settings
 from src.core.db import configure_event_loop_policy, get_sessionmaker
 from src.core.logging import get_logger
 from src.registry.models import Clinic
+from src.scheduling.reminders import within_sending_hours
 from src.workers import no_response, reminder_dispatch
 
 log = get_logger(__name__)
@@ -51,6 +55,9 @@ class OutboundReport:
 
 async def run_once(settings: Settings, *, now: dt.datetime | None = None) -> OutboundReport:
     moment = now or dt.datetime.now(dt.UTC)
+    if not within_sending_hours(moment):
+        log.info("outbound.outside_sending_hours")
+        return OutboundReport()
     async with get_sessionmaker()() as session:
         clinics = (await session.execute(select(Clinic.id, Clinic.settings))).all()
 

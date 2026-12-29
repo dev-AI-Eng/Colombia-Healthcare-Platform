@@ -230,13 +230,14 @@ def test_the_two_options_after_the_dates_are_read(
     ("reply", "shown", "expected"),
     [
         ("6", 5, OfferOption.CANCEL),
-        ("7", 5, OfferOption.OTHER_DATES),
+        ("7", 5, None),
         ("4", 3, OfferOption.CANCEL),
+        ("5", 3, None),
         ("5", 5, None),
         ("8", 5, None),
     ],
 )
-def test_in_the_last_group_cancel_comes_first(
+def test_the_last_group_offers_only_cancel(
     reply: str, shown: int, expected: OfferOption | None
 ) -> None:
     assert offer_option(reply, shown, last=True) is expected
@@ -280,6 +281,9 @@ def test_a_reply_that_is_not_one_of_the_two_options_is_not_read_as_one(
         "ninguna de esas",
         "otros horarios",
         "otras opciones",
+        "quiero más fechas",
+        "mas fechas por favor",
+        "hay más opciones?",
     ],
 )
 def test_asking_for_other_dates_is_understood_in_natural_wording(reply: str) -> None:

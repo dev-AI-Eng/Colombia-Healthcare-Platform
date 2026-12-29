@@ -69,9 +69,18 @@ ReminderKind = Literal["first", "48h", "24h"]
 #: gets that message only, and no reminder.
 FIRST_MESSAGE_ONLY: Final = dt.timedelta(hours=48)
 
-#: First messages go out from 7 a.m. to 7 p.m., clinic time. Reminders follow the
-#: appointment's own hour and are not held back.
-FIRST_MESSAGE_HOURS: Final = (dt.time(7), dt.time(19))
+#: Nothing the system sends on its own goes out at night: first messages, reminders and the
+#: no-reply ladder wait for 7 a.m. to 7 p.m., clinic time (the client's December rule for the
+#: first message, extended to every automatic message on 29 December). A reply to a patient
+#: who writes at night is not automatic and is answered at once.
+SENDING_HOURS: Final = (dt.time(7), dt.time(19))
+
+
+def within_sending_hours(now: dt.datetime) -> bool:
+    """Whether `now`, in Bogota, falls inside `SENDING_HOURS`."""
+    opens, closes = SENDING_HOURS
+    return opens <= now.astimezone(BOGOTA).time() < closes
+
 
 #: How far ahead each reminder looks. A 48h reminder becomes due once the
 #: appointment is inside 48 hours; the 24h one once it is inside 24. Both are
@@ -261,12 +270,11 @@ async def first_messages_due(
 
     Every appointment gets one, however it entered the system (a staff booking, an import),
     except a date the patient picked in the conversation, whose reply already said it all
-    (`booking.move_into_hold`). Outside `FIRST_MESSAGE_HOURS` none is due; `limit` is what is
+    (`booking.move_into_hold`). Outside `SENDING_HOURS` none is due; `limit` is what is
     left of the day's sending allowance, so a large import goes out over several days. Claimed
     and consented exactly as `reminders_due` claims.
     """
-    opens, closes = FIRST_MESSAGE_HOURS
-    if limit <= 0 or not opens <= now.astimezone(BOGOTA).time() < closes:
+    if limit <= 0 or not within_sending_hours(now):
         return []
     rows = await session.scalars(
         select(Appointment)
