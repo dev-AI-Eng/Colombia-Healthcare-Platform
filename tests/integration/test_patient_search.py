@@ -261,6 +261,9 @@ def test_a_patient_with_no_eps_or_secondary_contact_returns_nulls(scoped) -> Non
         "300111",  # the start of the mobile, as people say it
         "30405",  # part of the cédula
         "ana 2233",  # a word of the name and part of the phone
+        "300 111 2233",  # the phone typed in groups
+        "1020 304 050",  # the cédula typed in groups: found, never an empty list (guard 23's point)
+        "1020-304-050",  # or with dashes pasted from a spreadsheet
     ],
 )
 def test_one_box_finds_a_patient_by_part_of_any_identifier(scoped, typed: str) -> None:  # type: ignore[no-untyped-def]
