@@ -163,6 +163,7 @@ ACTOR_ES: Final = {
 RESOURCE_ES: Final = {
     "admin_route": "Sección de administración",
     "anesthesiologists": "Equipo de anestesiología",
+    "appointment_messages": "Mensaje enviado por el personal",
     "appointment_overrides": "Cita fuera del horario",
     "appointments": "Citas",
     "audit_log": "Bitácora de accesos",

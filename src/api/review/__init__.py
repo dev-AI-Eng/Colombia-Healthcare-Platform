@@ -22,6 +22,7 @@ from src.api.review import (
     data_exports,
     identity,
     live,
+    messages,
     patients,
     protocols,
     reference,
@@ -31,7 +32,17 @@ from src.api.review import (
 )
 
 router = APIRouter(prefix="/review", tags=["dashboard"], dependencies=[Depends(current_user)])
-for module in (reference, patients, identity, scheduling, calendar, cases, reporting, live):
+for module in (
+    reference,
+    patients,
+    identity,
+    scheduling,
+    calendar,
+    cases,
+    reporting,
+    live,
+    messages,
+):
     router.include_router(module.router)
 router.include_router(conversation.router, dependencies=[Depends(no_real_patients)])
 

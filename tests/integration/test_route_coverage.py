@@ -175,6 +175,23 @@ ROUTES: dict[str, Route] = {
             "export_second_approver": False,
         },
     ),
+    "GET /review/appointments/{appointment_id}/message": Route(
+        Who.STAFF,
+        "the message a Send button would send, and why it may not",
+        ("read patients", "read appointments"),
+    ),
+    "POST /review/appointments/{appointment_id}/message": Route(
+        Who.STAFF,
+        "the patient's phone, to send their appointment's message",
+        (
+            "read patients",
+            "read appointments",
+            "update appointments",
+            "create appointment_messages",
+        ),
+        tested_in="tests/integration/test_staff_messages.py"
+        "::test_staff_see_the_message_then_send_it_once_and_it_is_audited",
+    ),
     "POST /review/doctors/{doctor_id}/exceptions": Route(
         Who.ADMIN,
         "a day off on a doctor's schedule",
