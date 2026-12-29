@@ -452,6 +452,19 @@ ROUTES: dict[str, Route] = {
     "GET /onboarding/uploads/{session_id}/transform-log": Route(
         Who.ADMIN, _STAGED, ("read transform_log",), prepare=_validated
     ),
+    # The rows that will not import, on the screen and as a file the clinic corrects.
+    "GET /onboarding/uploads/{session_id}/errors": Route(
+        Who.ADMIN,
+        _STAGED,
+        ("read staging_rows", "read transform_log"),
+        prepare=_validated_with_a_doubt,
+    ),
+    "GET /onboarding/uploads/{session_id}/errors.xlsx": Route(
+        Who.ADMIN,
+        _STAGED,
+        ("read staging_rows", "read transform_log"),
+        prepare=_validated_with_a_doubt,
+    ),
     "POST /onboarding/uploads/{session_id}/commit": Route(
         Who.ADMIN, "imported patients", ("create patients",), prepare=_validated
     ),

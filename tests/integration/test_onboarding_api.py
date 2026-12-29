@@ -2566,8 +2566,38 @@ async def test_an_import_cannot_double_book_a_doctor(scoped: TestClient, session
     booked = await session.scalar(select(func.count()).select_from(Appointment))
     assert booked == 1, "the overlap must not have been written"
     conflicts = " ".join(committed.json()["conflicts"])
-    assert "ya tiene una cita" in conflicts, committed.json()
-    assert "Fila 3" in conflicts, committed.json()
+    # The same patient twice is the same appointment, so it says so (the client's point 7).
+    assert "Fila 3: esta cita ya fue importada" in conflicts, committed.json()
+
+
+async def test_a_clash_with_another_patient_is_not_called_already_imported(
+    scoped: TestClient, session
+) -> None:  # type: ignore[no-untyped-def]
+    """Two patients at one doctor's hour is a clash, not a file uploaded twice."""
+    people = (
+        b"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS\n"
+        b"CC;1099001;Ana;Perez Gomez\nCC;1099002;Luis;Rojas Diaz\n"
+    )
+    first = _upload_bytes(scoped, "pacientes.csv", people)
+    scoped.post(f"/onboarding/uploads/{first['session_id']}/validate")
+    scoped.post(f"/onboarding/uploads/{first['session_id']}/commit")
+    doctors = b"CODIGO;PROFESIONAL;ESPECIALIDAD\nM01;Patricia Gomez;Ortopedia\n"
+    second = _upload_bytes(scoped, "medicos.csv", doctors)
+    scoped.post(f"/onboarding/uploads/{second['session_id']}/validate")
+    scoped.post(f"/onboarding/uploads/{second['session_id']}/commit")
+
+    clashing = (
+        b"DOCUMENTO PACIENTE;PROFESIONAL;FECHA CITA;HORA\n"
+        b"1099001;M01;2027-04-01;09:00\n"
+        b"1099002;M01;2027-04-01;09:00\n"
+    )
+    third = _upload_bytes(scoped, "citas.csv", clashing)
+    scoped.post(f"/onboarding/uploads/{third['session_id']}/validate")
+    committed = scoped.post(f"/onboarding/uploads/{third['session_id']}/commit")
+
+    conflicts = " ".join(committed.json()["conflicts"])
+    assert "Fila 3: ese médico ya tiene una cita con otro paciente" in conflicts, conflicts
+    assert "ya fue importada" not in conflicts
 
 
 async def test_an_availability_sheet_now_writes_its_rules(scoped: TestClient, session) -> None:  # type: ignore[no-untyped-def]
@@ -2756,3 +2786,156 @@ async def test_no_step_of_an_import_holds_the_event_loop(
     seen.clear()
     done = scoped.post(f"{url}/commit")
     assert seen == {"validate": True}, done.text
+
+
+# ---------------------------------------------- the client's import points of 29 December
+
+
+def _two_sheet_workbook(patients: list[list[str]], appointments: list[list[str]]) -> bytes:
+    """A workbook like the client's: a sheet of patients and a sheet of their appointments."""
+    import io
+
+    from openpyxl import Workbook
+
+    book = Workbook()
+    people = book.active
+    assert people is not None
+    people.title = "Pacientes"
+    people.append(["TIPO DOC", "IDENTIFICACION", "NOMBRES", "APELLIDOS", "CELULAR"])
+    for line in patients:
+        people.append(line)
+    visits = book.create_sheet("Citas")
+    visits.append(["DOCUMENTO PACIENTE", "PROFESIONAL", "FECHA CITA", "HORA"])
+    for line in appointments:
+        visits.append(line)
+    out = io.BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def _doctor_m01(client: TestClient) -> None:
+    doctors = b"CODIGO;PROFESIONAL;ESPECIALIDAD\nM01;Patricia Gomez;Ortopedia\n"
+    upload = _upload_bytes(client, "medicos.csv", doctors)
+    client.post(f"/onboarding/uploads/{upload['session_id']}/validate")
+    client.post(f"/onboarding/uploads/{upload['session_id']}/commit")
+
+
+def test_an_appointment_waits_with_its_patient_held_for_review(scoped: TestClient) -> None:
+    """The client's question of 29 December: the appointment of a patient marked "to review"
+    showed as ready. It is held with its patient, and it does not block the rest."""
+    _doctor_m01(scoped)
+    workbook = _two_sheet_workbook(
+        [
+            ["CC", "1099001", "Ana", "Perez Gomez", "3101234567"],
+            ["CC", "1099002", "Luis", "Rojas Diaz", "123"],
+        ],
+        [["1099001", "M01", "2027-04-01", "09:00"], ["1099002", "M01", "2027-04-01", "10:00"]],
+    )
+    upload = _upload_bytes(scoped, "clinica.xlsx", workbook)
+    session_id = upload["session_id"]
+
+    validation = scoped.post(f"/onboarding/uploads/{session_id}/validate").json()
+
+    by_sheet = {s["sheet"]: s for s in validation["sheets"]}
+    assert by_sheet["Pacientes"]["review_rows"] == 1
+    assert by_sheet["Citas"]["valid_rows"] == 1
+    assert by_sheet["Citas"]["review_rows"] == 1, "the held patient's appointment showed as ready"
+    assert validation["can_commit"], validation["blocking"]
+    held = scoped.get(
+        f"/onboarding/uploads/{session_id}/rows", params={"sheet": "Citas", "status": "review"}
+    ).json()
+    assert [r["row_number"] for r in held] == [3]
+    assert "hoja Pacientes, fila 3" in held[0]["reviews"][0]
+
+
+def test_a_patient_without_a_mobile_is_warned_about_before_importing(scoped: TestClient) -> None:
+    """The client's point 11: the mobile is optional, so the row imports, but the clinic is
+    told by row that the agent cannot write to that patient."""
+    raw = (
+        b"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\n"
+        b"CC;1099001;Ana;Perez Gomez;3101234567\nCC;1099002;Luis;Rojas Diaz;\n"
+    )
+    upload = _upload_bytes(scoped, "pacientes.csv", raw)
+
+    validation = scoped.post(f"/onboarding/uploads/{upload['session_id']}/validate").json()
+
+    assert validation["can_commit"]
+    warnings = " ".join(validation["warnings"])
+    assert "fila 3: el paciente no tiene celular" in warnings, warnings
+    assert "fila 2" not in warnings
+
+
+def test_the_summary_names_what_was_imported_and_a_second_import_warns_of_overwrites(
+    scoped: TestClient,
+) -> None:
+    """Points 8 and 9: a plain summary by kind of record, and a warning before a second
+    import replaces records the clinic already has."""
+    raw = (
+        b"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\n"
+        b"CC;1099001;Ana;Perez Gomez;3101234567\nCC;1099002;Luis;Rojas Diaz;3109876543\n"
+    )
+    first = _upload_bytes(scoped, "pacientes.csv", raw)
+    assert (
+        scoped.post(f"/onboarding/uploads/{first['session_id']}/validate").json()["warnings"] == []
+    )
+    committed = scoped.post(f"/onboarding/uploads/{first['session_id']}/commit").json()
+
+    assert committed["imported"] == {"patient": 2}
+    assert committed["message"].startswith("Se importaron 2 pacientes. 0 filas con errores")
+
+    again = _upload_bytes(scoped, "pacientes.csv", raw)
+    validation = scoped.post(f"/onboarding/uploads/{again['session_id']}/validate").json()
+    warnings = " ".join(validation["warnings"])
+    assert "filas 2, 3: el paciente ya existe en la clínica" in warnings, warnings
+    assert validation["replaces_existing"] == 2
+
+
+def test_the_errors_download_lists_sheet_row_column_value_and_reason(scoped: TestClient) -> None:
+    """The client's point 12a: every row that will not import, in a file the clinic can
+    correct and upload again, with the value as text and never as a formula."""
+    import io
+
+    from openpyxl import load_workbook
+
+    _doctor_m01(scoped)
+    workbook = _two_sheet_workbook(
+        [
+            ["CC", "1099001", "Ana", "Perez Gomez", "=HYPERLINK(1)"],
+            ["CC", "1099002", "Luis", "Rojas Diaz", "3101234567"],
+        ],
+        [["1099001", "M01", "2027-04-01", "09:00"], ["1099002", "M01", "2027-02-30", "10:00"]],
+    )
+    session_id = _upload_bytes(scoped, "clinica.xlsx", workbook)["session_id"]
+    scoped.post(f"/onboarding/uploads/{session_id}/validate")
+
+    answer = scoped.get(f"/onboarding/uploads/{session_id}/errors.xlsx")
+
+    assert answer.status_code == 200, answer.text
+    book = load_workbook(io.BytesIO(answer.content))
+    lines = [tuple(row) for row in book["Errores"].iter_rows(values_only=True)]
+    assert lines[0] == ("Hoja", "Fila", "Columna", "Valor encontrado", "Estado", "Motivo")
+    sheets_rows = {(line[0], line[1]) for line in lines[1:]}
+    assert ("Pacientes", 2) in sheets_rows, lines
+    assert ("Citas", 3) in sheets_rows, lines
+    phone = next(line for line in lines[1:] if line[0] == "Pacientes" and line[2] == "CELULAR")
+    assert phone[3] == "=HYPERLINK(1)"
+    assert book["Errores"].cell(row=lines.index(phone) + 1, column=4).data_type == "s"
+
+
+def test_the_errors_list_names_the_column_and_value_for_the_screen(scoped: TestClient) -> None:
+    """The same lines as the file, for the review screen right after validation."""
+    raw = (
+        b"TIPO DOC;IDENTIFICACION;NOMBRES;APELLIDOS;CELULAR\n"
+        b"CC;1099001;Ana;Perez Gomez;3101234567\nCC;1099002;Luis;Rojas Diaz;12\n"
+    )
+    session_id = _upload_bytes(scoped, "pacientes.csv", raw)["session_id"]
+    scoped.post(f"/onboarding/uploads/{session_id}/validate")
+
+    lines = scoped.get(f"/onboarding/uploads/{session_id}/errors").json()
+
+    assert [(line["row_number"], line["column"], line["value"]) for line in lines] == [
+        (3, "CELULAR", "12")
+    ]
+    assert lines[0]["status"] == "review" and lines[0]["reason"]
+    rows = scoped.get(f"/onboarding/uploads/{session_id}/rows", params={"status": "review"}).json()
+    assert rows[0]["sheet"] == lines[0]["sheet"]

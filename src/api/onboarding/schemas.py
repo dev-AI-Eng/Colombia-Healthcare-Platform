@@ -154,6 +154,7 @@ class CellOut(BaseModel):
 
 
 class RowOut(BaseModel):
+    sheet: str = Field(default="", description="Which sheet of the workbook the row is on.")
     row_number: int = Field(
         description="The row in the source file, so a person can go and fix it."
     )
@@ -166,6 +167,19 @@ class RowOut(BaseModel):
     )
     errors: list[str]
     reviews: list[str]
+
+
+class ErrorLineOut(BaseModel):
+    """One problem that keeps a row out of the import, in the clinic's own terms."""
+
+    sheet: str
+    row_number: int = Field(description="The row in the source file.")
+    column: str | None = Field(
+        description="The file's own heading, or null when the reason is the whole row's."
+    )
+    value: str = Field(description="What the file held in that cell.")
+    status: str = Field(description="review or invalid.")
+    reason: str
 
 
 class ValidationOut(BaseModel):
@@ -181,6 +195,16 @@ class ValidationOut(BaseModel):
         default_factory=list,
         description="Failures small enough that the rest of the file still imports. "
         "Reported, never hidden: the rows themselves are in the review queue.",
+    )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Rows that will import but need the clinic's attention first: a "
+        "patient with no mobile number, or one whose existing record would be replaced.",
+    )
+    replaces_existing: int = Field(
+        default=0,
+        description="How many patients the clinic already has would be replaced by this "
+        "import. The screen asks before committing when it is not zero.",
     )
 
 
@@ -204,6 +228,11 @@ class CommitOut(BaseModel):
         default_factory=list,
         description="Rows a person must decide about, such as a match against a "
         "patient who was previously deleted.",
+    )
+    imported: dict[str, int] = Field(
+        default_factory=dict,
+        description="New and replaced records per kind (patient, doctor, specialty, "
+        "availability, appointment), which the summary sentence is built from.",
     )
     message: str
 

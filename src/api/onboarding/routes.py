@@ -29,13 +29,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
 
-from src.api.dependencies import ClinicScopeDep, SessionDep
+from src.api.dependencies import ClinicScopeDep, SessionDep, download
 from src.api.onboarding.schemas import (
     CellOut,
     CommitOut,
     CorrectionIn,
+    ErrorLineOut,
     MappingIn,
     ProfileOut,
     RowOut,
@@ -45,10 +46,12 @@ from src.api.onboarding.schemas import (
     UploadOut,
     ValidationOut,
 )
+from src.core import tabular
 from src.onboarding import guidance, repository, service
 from src.onboarding.canonical import ENTITY_ES, FIELDS_BY_ENTITY, Entity, field_for, field_label
 from src.onboarding.matcher import SHARED_FIELDS
 from src.onboarding.models import ImportProfile
+from src.onboarding.normalizers import Status
 from src.onboarding.reader import ReadResult, UnreadableFile, read_isolated
 from src.onboarding.repository import ApplyResult
 
@@ -379,7 +382,9 @@ async def _known_references(
                     value = str(row.values.get(field_name, "")).strip()
                     if value:
                         doctors.add(value.casefold())
-            elif report.entity is Entity.PATIENT:
+            elif report.entity is Entity.PATIENT and row.status is Status.VALID:
+                # Only a patient row that will import: an appointment naming one held for
+                # review is not ready either (`_held_patients`).
                 number = str(row.values.get("document_number", "")).strip()
                 if number:
                     patients.add(number.casefold())
@@ -404,6 +409,91 @@ async def _known_references(
         patients.add(number.casefold())
 
     return {"doctor_ref": doctors, "patient_document": patients}
+
+
+def _rows_text(numbers: list[int], *, shown: int = 20) -> str:
+    """ "filas 4, 9 y 12", cut short on a long list so the warning stays readable."""
+    listed = ", ".join(str(n) for n in numbers[:shown])
+    more = len(numbers) - shown
+    word = "fila" if len(numbers) == 1 else "filas"
+    return f"{word} {listed}" + (f" y {more} más" if more > 0 else "")
+
+
+def _held_patients(
+    converted: list[tuple[service.SheetReport, list[service.RowResult]]],
+) -> dict[str, str]:
+    """Document numbers of the patients this file holds back for review, with where they are.
+
+    An appointment naming one of them is not ready: its patient will not be written.
+    """
+    held: dict[str, str] = {}
+    for report, rows in converted:
+        for row in rows:
+            number = str(row.values.get("document_number") or "").strip().casefold()
+            if row.entity is Entity.PATIENT and row.status is not Status.VALID and number:
+                held.setdefault(number, f"hoja {report.sheet}, fila {row.row_number}")
+    return held
+
+
+def _no_mobile_warnings(
+    converted: list[tuple[service.SheetReport, list[service.RowResult]]],
+) -> list[str]:
+    """Patients who will import with no mobile number (the client's point 11).
+
+    The mobile is optional, so an empty cell does not hold the row back. It does mean the
+    agent can never write to that patient, which the clinic has to know before importing.
+    """
+    out: list[str] = []
+    for report, rows in converted:
+        missing = [
+            row.row_number
+            for row in rows
+            if row.entity is Entity.PATIENT
+            and row.status is Status.VALID
+            and not row.values.get("phone_e164")
+        ]
+        if missing:
+            out.append(
+                f"{report.sheet}, {_rows_text(missing)}: el paciente no tiene celular. Se "
+                "importará, pero el agente no podrá escribirle por WhatsApp ni por SMS. "
+                "Agregue el celular en el archivo o, después, en la ficha del paciente."
+            )
+    return out
+
+
+async def _overwrite_warnings(
+    db: SessionDep,
+    *,
+    clinic_id: uuid.UUID,
+    converted: list[tuple[service.SheetReport, list[service.RowResult]]],
+) -> tuple[int, list[str]]:
+    """Patients the clinic already has, whose record the import would replace (point 8),
+    counted and named by row.
+
+    Matched by blind index on numbers the file itself holds, so nothing is decrypted and
+    nothing the caller did not supply is disclosed.
+    """
+    out: list[str] = []
+    total = 0
+    for report, rows in converted:
+        numbers = {
+            str(row.values.get("document_number") or "").strip(): row.row_number
+            for row in rows
+            if row.entity is Entity.PATIENT and row.status is Status.VALID
+        }
+        numbers.pop("", None)
+        existing = await repository.existing_patient_documents(
+            db, clinic_id=clinic_id, document_numbers=set(numbers)
+        )
+        if existing:
+            total += len(existing)
+            replaced = sorted(numbers[n] for n in existing)
+            out.append(
+                f"{report.sheet}, {_rows_text(replaced)}: el paciente ya existe en la clínica. Si "
+                "importa, sus datos se reemplazan con los del archivo, incluido lo que el "
+                "personal haya corregido a mano en su ficha."
+            )
+    return total, out
 
 
 def _structure_questions(
@@ -712,10 +802,12 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
     tolerated: list[str] = []
     totals = {"valid": 0, "review": 0, "invalid": 0}
 
-    # Converted rows per sheet, kept so the cross-row checks can run once every
-    # sheet has been converted: a reference may point at a doctor defined on
-    # another sheet of the same workbook, so neither check can be done per sheet.
+    # Every sheet is converted first and staged after the cross-row checks, because those
+    # can change a row: an appointment whose patient row is held for review is held too
+    # (the client's question of 29 December), and a reference may point at a doctor
+    # defined on another sheet of the same workbook, so neither can be done per sheet.
     converted: list[tuple[service.SheetReport, list[service.RowResult]]] = []
+    columns_of: dict[str, tuple[service.ColumnReport, ...]] = {}
 
     for report in reports:
         sheet = next(s for s in parsed.sheets if s.name == report.sheet)
@@ -734,6 +826,37 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
             excluded_rows=_excluded_of(record, report.sheet),
             corrections=_corrections_of(record, report.sheet),
         )
+        converted.append((report, rows))
+        columns_of[report.sheet] = columns
+
+    # ---- duplicates, and references that point at nothing (scope: validation)
+    known = await _known_references(db, clinic_id=scope.clinic_id, converted=converted)
+    held = _held_patients(converted)
+    for report, rows in converted:
+        duplicates = service.find_duplicates(rows, report.entity)
+        dangling = service.find_dangling_references(rows, report.entity, known=known)
+        by_number = {row.row_number: row for row in rows}
+
+        for row_number, reason in sorted(duplicates.items()):
+            blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
+        for row_number, reason in sorted(dangling.items()):
+            row = by_number[row_number]
+            document = str(row.values.get("patient_document") or "").strip().casefold()
+            if document in held:
+                # Its patient is in this file but waiting for review, so the appointment
+                # waits with it rather than showing as ready or blocking the whole file.
+                where = held[document]
+                row.reviews.append(
+                    f"El paciente de esta cita está por revisar ({where}). La cita se "
+                    "importará cuando se corrija ese paciente."
+                )
+            else:
+                blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
+
+    # ---- stage and summarise each sheet, now that every row has its final status
+    for report, rows in converted:
+        sheet = next(s for s in parsed.sheets if s.name == report.sheet)
+        mapping = _mapping_of(record, report.sheet)
         await repository.replace_staging(
             db,
             clinic_id=scope.clinic_id,
@@ -742,14 +865,13 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
             entity=report.entity,
             rows=rows,
         )
-        converted.append((report, rows))
         # Recomputed here, not taken from the stored report: that one is from
         # upload time, so a question the reviewer has since answered would go on
         # blocking the import with no way to clear it.
         summary = service.summarise(
             rows,
             report,
-            columns,
+            columns_of[report.sheet],
             questions=service.remaining_questions(
                 sheet, report.entity, mapping, _decisions_of(record, report.sheet)
             ),
@@ -789,18 +911,11 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
                 f"{summary.sheet}: hay {len(summary.questions)} pregunta(s) sin responder."
             )
 
-    # ---- duplicates, and references that point at nothing (scope: validation)
-    # Both are properties of the file as a whole, so they run once every sheet
-    # has been converted rather than inside the per-sheet loop.
-    known = await _known_references(db, clinic_id=scope.clinic_id, converted=converted)
-    for report, rows in converted:
-        duplicates = service.find_duplicates(rows, report.entity)
-        dangling = service.find_dangling_references(rows, report.entity, known=known)
-
-        for row_number, reason in sorted(duplicates.items()):
-            blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
-        for row_number, reason in sorted(dangling.items()):
-            blocking.append(f"{report.sheet}, fila {row_number}: {reason}.")
+    # ---- what would import but needs a warning first (the client's points 8 and 11)
+    replaced, replace_warnings = await _overwrite_warnings(
+        db, clinic_id=scope.clinic_id, converted=converted
+    )
+    warnings = _no_mobile_warnings(converted) + replace_warnings
 
     # A question about the file's shape decides which rows and headings exist at
     # all, so leaving one unanswered would commit a reading nobody confirmed.
@@ -830,6 +945,7 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
         summaries or reports,
         blocking=blocking,
         tolerated=tolerated,
+        warnings=warnings,
         skipped_sheets=skipped_sheets,
     )
     await db.flush()
@@ -841,6 +957,8 @@ async def validate(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep)
         can_commit=not blocking,
         blocking=blocking,
         tolerated=tolerated,
+        warnings=warnings,
+        replaces_existing=replaced,
     )
 
 
@@ -881,6 +999,7 @@ async def get_rows(
     )
     return [
         RowOut(
+            sheet=r.sheet or "",
             row_number=r.row_number,
             status=r.status,
             values={k: str(v) for k, v in (r.normalized or {}).items() if v is not None},
@@ -893,6 +1012,106 @@ async def get_rows(
         )
         for r in rows
     ]
+
+
+async def _error_lines(db: SessionDep, record: Any, clinic_id: uuid.UUID) -> list[ErrorLineOut]:
+    """Every problem that keeps a row out of the import, one line each (point 12a).
+
+    One line per problem cell, from the transform log, plus the row-level reasons no single
+    cell explains (a duplicate, a patient held for review). Read through the same
+    repository calls as the rows and the transform log, so it leaves the same audit
+    entries: it shows the clinic's cédulas, names and phones.
+    """
+    rows = [
+        row
+        for wanted in ("review", "invalid")
+        for row in await repository.staged_rows(
+            db, clinic_id=clinic_id, session_id=record.id, status=wanted, limit=100_000
+        )
+    ]
+    cells: dict[tuple[str, int], list[Any]] = {}
+    for wanted in ("review", "invalid"):
+        for entry in await repository.transform_log(
+            db, clinic_id=clinic_id, session_id=record.id, status=wanted, limit=1_000_000
+        ):
+            cells.setdefault((entry.sheet or "", entry.row_number), []).append(entry)
+
+    lines: list[ErrorLineOut] = []
+    for row in sorted(rows, key=lambda r: (r.sheet or "", r.row_number)):
+        problems = cells.get((row.sheet or "", row.row_number), [])
+        lines += [
+            ErrorLineOut(
+                sheet=row.sheet or "",
+                row_number=row.row_number,
+                column=entry.column_name,
+                value=entry.raw_value or "",
+                status=entry.status,
+                reason=entry.message or "",
+            )
+            for entry in problems
+        ]
+        # A cell's reason is on the row too, as "column: message" (`service.validate`).
+        explained = {f"{entry.column_name}: {entry.message}" for entry in problems}
+        found = row.errors or {}
+        lines += [
+            ErrorLineOut(
+                sheet=row.sheet or "",
+                row_number=row.row_number,
+                column=None,
+                value="",
+                status=row.status,
+                reason=reason,
+            )
+            for reason in [*found.get("errors", []), *found.get("reviews", [])]
+            if reason not in explained
+        ]
+    return lines
+
+
+@router.get(
+    "/uploads/{session_id}/errors",
+    response_model=list[ErrorLineOut],
+    summary="Every row that will not import: sheet, row, column, value and reason",
+)
+async def list_errors(
+    db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep
+) -> list[ErrorLineOut]:
+    """The list the review screen shows right after validation, so no error is hidden."""
+    record, _ = await _load(db, session_id, scope.clinic_id)
+    return await _error_lines(db, record, scope.clinic_id)
+
+
+@router.get(
+    "/uploads/{session_id}/errors.xlsx",
+    summary="The same list as an Excel file the clinic corrects and uploads again",
+)
+async def download_errors(db: SessionDep, session_id: uuid.UUID, scope: ClinicScopeDep) -> Response:
+    """The client's point 12a, as a file. A second sheet lists what blocks the import and
+    what it warns about. Text that looks like a formula stays text (`tabular`)."""
+    record, _ = await _load(db, session_id, scope.clinic_id)
+    state = {"review": "Por revisar", "invalid": "Rechazada"}
+    table: list[list[tabular.Cell]] = [
+        ["Hoja", "Fila", "Columna", "Valor encontrado", "Estado", "Motivo"]
+    ]
+    table += [
+        [
+            line.sheet,
+            line.row_number,
+            line.column or "Toda la fila",
+            line.value,
+            state.get(line.status, line.status),
+            line.reason,
+        ]
+        for line in await _error_lines(db, record, scope.clinic_id)
+    ]
+    stored = record.report or {}
+    notes: list[list[tabular.Cell]] = [["Tipo", "Detalle"]]
+    notes += [["Impide importar", item] for item in stored.get("blocking", [])]
+    notes += [["No se importará", item] for item in stored.get("tolerated", [])]
+    notes += [["Aviso", item] for item in stored.get("warnings", [])]
+    content = tabular.to_xlsx({"Errores": table, "Avisos": notes})
+    stem = record.filename.rsplit(".", 1)[0] or "importacion"
+    return download(content, name=f"errores-{stem}.xlsx")
 
 
 @router.get(
@@ -1001,6 +1220,10 @@ async def commit(
     updated: dict[str, int] = {}
     skipped: dict[str, int] = {}
     conflicts: list[str] = []
+    #: New and replaced records per kind of record, for the plain summary (point 9). A
+    #: sheet of visits writes patients and appointments, so this is counted per row's
+    #: entity, not per sheet.
+    imported: dict[str, int] = {}
 
     # Specialties before doctors, so a doctor can reference the catalogue its
     # own file defines.
@@ -1035,6 +1258,9 @@ async def commit(
             of_entity = [r for r in rows if r.entity is row_entity]
             result = await repository.apply_rows(
                 db, clinic_id=scope.clinic_id, entity=row_entity, rows=of_entity
+            )
+            imported[row_entity.value] = (
+                imported.get(row_entity.value, 0) + result.created + result.updated
             )
             applied = ApplyResult(
                 created=applied.created + result.created,
@@ -1080,26 +1306,11 @@ async def commit(
     }
     await db.flush()
 
-    total_created = sum(created.values())
     total_updated = sum(updated.values())
-    saved = (
-        " Las columnas quedaron guardadas para el próximo archivo con esta forma."
-        if save_profile
-        else ""
-    )
-    if total_created or total_updated:
-        # Overwrites are named, because the clinic cannot see them any other way.
-        written = f"Se crearon {total_created} registro(s)"
-        if total_updated:
-            written += (
-                f" y se reemplazaron {total_updated} que ya existían. Lo que se había "
-                "cambiado a mano en ellos desde la última importación se perdió"
-            )
-        message = f"{written}. Las filas por revisar no se guardaron.{saved}"
-    else:
-        # "Imported." for a commit that wrote nothing tells a receptionist the
-        # opposite of what happened.
-        message = f"No se guardó nada: todas las filas están por revisar o se excluyeron.{saved}"
+    not_imported = sum(skipped.values())
+    message = _commit_summary(imported, not_imported=not_imported, updated=total_updated)
+    if save_profile:
+        message += " Las columnas quedaron guardadas para el próximo archivo con esta forma."
 
     return CommitOut(
         session_id=record.id,
@@ -1109,8 +1320,45 @@ async def commit(
         updated=updated,
         skipped=skipped,
         conflicts=conflicts,
+        imported=imported,
         message=message,
     )
+
+
+#: How each kind of record is named in the summary, singular and plural.
+_RECORD_NOUNS: Final[dict[str, tuple[str, str]]] = {
+    Entity.PATIENT.value: ("paciente", "pacientes"),
+    Entity.DOCTOR.value: ("médico", "médicos"),
+    Entity.SPECIALTY.value: ("especialidad", "especialidades"),
+    Entity.AVAILABILITY.value: ("horario", "horarios"),
+    Entity.APPOINTMENT.value: ("cita", "citas"),
+}
+
+
+def _commit_summary(imported: dict[str, int], *, not_imported: int, updated: int) -> str:
+    """ "Se importaron 6 pacientes, 2 médicos, 20 horarios y 6 citas. 0 filas con errores."
+
+    The client's point 9: the clinic reads what it now has, by kind, rather than a count of
+    records. Replaced records are named, because the clinic cannot see them any other way.
+    """
+    parts = [
+        f"{count} {_RECORD_NOUNS[kind][0 if count == 1 else 1]}"
+        for kind in _RECORD_NOUNS
+        if (count := imported.get(kind, 0))
+    ]
+    if not parts:
+        text = "No se importó nada: todas las filas están por revisar o se excluyeron."
+    else:
+        listed = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} y {parts[-1]}"
+        text = f"Se importaron {listed}."
+    rows = "fila" if not_imported == 1 else "filas"
+    text += f" {not_imported} {rows} con errores no se importaron."
+    if updated:
+        text += (
+            f" {updated} registro(s) ya existían y se reemplazaron con los datos del archivo; "
+            "lo que se había corregido a mano en ellos se perdió."
+        )
+    return text
 
 
 @router.get(

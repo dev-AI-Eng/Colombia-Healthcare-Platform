@@ -883,13 +883,18 @@ async def _apply_appointments(
     # record every visit twice. Keyed on the doctor and the start, which is
     # what identifies an appointment in a file that carries no stable id --
     # `external_ref` is optional and most exports omit it.
-    already = {
-        (row_doctor, row_start)
-        for row_doctor, row_start in (
+    # The patient is kept beside each, so a row met again can say which it is: the same
+    # appointment imported before (the client's point 7, a file uploaded twice), or the
+    # doctor's time taken by somebody else.
+    already: dict[tuple[uuid.UUID, dt.datetime], uuid.UUID] = {
+        (row_doctor, row_start): row_patient
+        for row_doctor, row_start, row_patient in (
             await session.execute(
-                select(Appointment.doctor_id, sa_func.lower(Appointment.during)).where(
-                    Appointment.clinic_id == clinic_id
-                )
+                select(
+                    Appointment.doctor_id,
+                    sa_func.lower(Appointment.during),
+                    Appointment.patient_id,
+                ).where(Appointment.clinic_id == clinic_id)
             )
         ).all()
     }
@@ -920,15 +925,17 @@ async def _apply_appointments(
         start = dt.datetime.combine(on_date, at_time, tzinfo=BOGOTA)
         status = _appointment_status(values.get("status"))
 
-        if (doctor_id, start) in already:
-            # Either the clinic already holds it, or the file lists it twice.
-            # Both are duplicates rather than clashes, and both are reported:
-            # a row that vanishes without a word is how an import quietly
+        if (holder := already.get((doctor_id, start))) is not None:
+            # Either the clinic already holds it, or the file lists it twice. Both are
+            # reported: a row that vanishes without a word is how an import quietly
             # loses data nobody notices.
             skipped += 1
             conflicts.append(
-                f"Fila {row.row_number}: ese médico ya tiene una cita el "
-                f"{start:%d/%m/%Y %H:%M}, así que esta fila no se importó de nuevo."
+                f"Fila {row.row_number}: esta cita ya fue importada (mismo paciente, médico, "
+                f"fecha y hora: {start:%d/%m/%Y %H:%M}), así que no se creó de nuevo."
+                if holder == patient_id
+                else f"Fila {row.row_number}: ese médico ya tiene una cita con otro paciente "
+                f"el {start:%d/%m/%Y %H:%M}, así que esta fila no se importó."
             )
             continue
 
@@ -958,7 +965,7 @@ async def _apply_appointments(
                 )
             )
             await session.flush()
-            already.add((doctor_id, start))
+            already[doctor_id, start] = patient_id
             created += 1
             continue
 
@@ -981,7 +988,7 @@ async def _apply_appointments(
             transcribed=True,
         )
         if result.ok:
-            already.add((doctor_id, start))
+            already[doctor_id, start] = patient_id
             created += 1
         else:
             skipped += 1
