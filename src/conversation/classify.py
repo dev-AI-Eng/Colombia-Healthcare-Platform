@@ -162,6 +162,9 @@ _DECLINES_OFFER: Final[tuple[str, ...]] = (
     r"\bningun[oa]?s?\b",
     r"\botras? (fechas?|opciones|horas|dias)\b",
     r"\botros? horarios?\b",
+    # "más fechas", "mas opciones": how a patient asks in writing for more dates, the one
+    # reply the client wants answered with the closing message in the last group.
+    r"\bmas (fechas?|opciones|horarios?|citas?)\b",
     r"\bno me (sirve|sirven|queda|quedan)\b",
 )
 
@@ -390,15 +393,13 @@ def offer_option(inbound: str, shown: int, *, last: bool = False) -> OfferOption
     follow the `shown` dates of an offer, or neither.
 
     Numbered after the last date, wherever that is: 6 and 7 after five dates, 4
-    and 5 after three. In the last group "cancel" comes first. The same clear-number rule as a pick, so
-    "no la 6" and "6 y 7" are neither.
+    and 5 after three. The last group has only "cancel", on the number after its
+    dates. The same clear-number rule as a pick, so "no la 6" and "6 y 7" are neither.
     """
     if shown <= 0:
         return None
     number = _option_number(inbound)
-    options = (OfferOption.OTHER_DATES, OfferOption.CANCEL)
-    if last:
-        options = options[::-1]
+    options = (OfferOption.CANCEL,) if last else (OfferOption.OTHER_DATES, OfferOption.CANCEL)
     position = (number or 0) - shown
     return options[position - 1] if 1 <= position <= len(options) else None
 

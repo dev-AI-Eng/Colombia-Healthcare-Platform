@@ -1520,7 +1520,7 @@ async def test_a_reply_that_is_no_option_gets_the_last_group_again(session: Asyn
     assert chosen["intent"] is Intent.CHOOSE
 
 
-@pytest.mark.parametrize("reply", ["ninguna", "no", "otras fechas", "7"])
+@pytest.mark.parametrize("reply", ["ninguna", "no", "otras fechas", "quiero más fechas"])
 async def test_turning_down_the_last_group_gets_the_closing_message(
     session: AsyncSession, reply: str
 ) -> None:
@@ -2187,7 +2187,8 @@ async def test_option_six_brings_the_second_group_and_it_is_the_last(
     assert len(_dates(second)) == 5
     assert not set(_dates(first)) & set(_dates(second)), "the second group repeated a date"
     lines = second["outbound_text"].splitlines()
-    assert lines[-2:] == ["6. Cancelar la cita", "7. Otras fechas disponibles"]
+    assert lines[-1] == "6. Cancelar la cita"
+    assert "Otras fechas" not in second["outbound_text"]
     assert second["verified_facts"].last_offer is True
 
 
@@ -2219,6 +2220,25 @@ async def test_option_six_in_the_last_group_cancels(session: AsyncSession) -> No
     assert answer["intent"] is Intent.CANCEL
     await session.refresh(original)
     assert original.status is AppointmentStatus.CANCELLED
+
+
+async def test_seven_in_the_last_group_is_not_an_option(session: AsyncSession) -> None:
+    """The client's decision of 29 December: the second group ends at 6 = cancel. A "7" there
+    is none of the options, so the list comes again with the warning; it neither closes the
+    reschedule nor opens a case."""
+    graph, original, deps, now, _ = await _after_the_first_group(session)
+    second = await _run(session, graph, "6", deps=deps, now=now + dt.timedelta(minutes=1))
+
+    again = await _run(session, graph, "7", deps=deps, now=now + dt.timedelta(minutes=2))
+
+    assert again["stop"] is not Stop.NO_MORE_OFFERS
+    assert again["outbound_text"].startswith(
+        "Señor(a) Ana, debe escoger solo una de las opciones de la lista.\n\n"
+    )
+    assert again["outbound_text"].endswith(second["outbound_text"].splitlines()[-1])
+    assert again.get("escalation_id") is None
+    await session.refresh(original)
+    assert original.status is AppointmentStatus.SCHEDULED
 
 
 @pytest.mark.parametrize(

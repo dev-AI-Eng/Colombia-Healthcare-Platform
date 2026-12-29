@@ -66,8 +66,9 @@ OFFER_MORE_INTRO: Final = (
 )
 
 #: The numbered choices that follow the dates, on the numbers after the last date: 6 and 7
-#: after five dates. The second group is the last one: there "cancel" keeps the 6 the client
-#: gave it, and "other dates" is 7, answered with `NO_MORE_OFFERS`.
+#: after five dates. The second group is the last one and offers only "cancel", on 6 (the
+#: client's decision of 29 December): no third group exists, so the closing message
+#: (`NO_MORE_OFFERS`) answers only a patient who asks for more dates in writing.
 #: `classify.offer_option` reads the reply against exactly this numbering.
 OFFER_OTHER_DATES: Final = "Otras fechas disponibles"
 OFFER_CANCEL: Final = "Cancelar la cita"
@@ -361,8 +362,8 @@ def meta_params(template: str, facts: VerifiedFacts) -> tuple[str, ...]:
 
 def render_offer(facts: VerifiedFacts) -> str:
     """The list of dates, numbered so a reply of "2" is unambiguous: the dates, each with its
-    time and doctor, then "other dates" and "cancel" on the next numbers (the other way round
-    in the last group).
+    time and doctor, then "other dates" and "cancel" on the next numbers (only "cancel" in
+    the last group).
 
     Numbered rather than relying on the patient retyping a date: a reply of
     "2" is a choice this code can resolve against the offer it sent, while
@@ -377,7 +378,6 @@ def render_offer(facts: VerifiedFacts) -> str:
         for slot in facts.offered_slots
     ]
     dates = len(options)
-    extra = [OFFER_OTHER_DATES, OFFER_CANCEL]
-    options += extra[::-1] if facts.last_offer else extra
+    options += [OFFER_CANCEL] if facts.last_offer else [OFFER_OTHER_DATES, OFFER_CANCEL]
     numbered = [f"{number}. {option}" for number, option in enumerate(options, start=1)]
     return "\n".join([*lines, *numbered[:dates], "", *numbered[dates:]])
