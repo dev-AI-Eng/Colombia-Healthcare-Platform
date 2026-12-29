@@ -166,6 +166,7 @@ RESOURCE_ES: Final = {
     "appointment_overrides": "Cita fuera del horario",
     "appointments": "Citas",
     "audit_log": "Bitácora de accesos",
+    "availability_exceptions": "Excepciones del horario de un médico",
     "clinic_protocols": "Protocolos de la clínica",
     "clinic_settings": "Configuración de la clínica",
     "clinics": "Clínica",

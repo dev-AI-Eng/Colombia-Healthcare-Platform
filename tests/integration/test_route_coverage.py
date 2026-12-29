@@ -175,6 +175,12 @@ ROUTES: dict[str, Route] = {
             "export_second_approver": False,
         },
     ),
+    "POST /review/doctors/{doctor_id}/exceptions": Route(
+        Who.ADMIN,
+        "a day off on a doctor's schedule",
+        ("create availability_exceptions",),
+        body=lambda _: {"on_date": "2026-12-24", "kind": "unavailable"},
+    ),
     "GET /review/onboarding-status": Route(Who.ADMIN, note="counts, and the names of files"),
     "GET /onboarding/profiles": Route(Who.ADMIN, note="column names of earlier files"),
     "GET /onboarding/canonical-fields": Route(Who.ADMIN, note="the fields an import can fill"),

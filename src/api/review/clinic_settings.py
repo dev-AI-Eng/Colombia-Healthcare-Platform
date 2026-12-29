@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as dt_time
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -28,12 +29,20 @@ from src.conversation.appointment_facts import (
     CLINIC_PHONE_SETTING,
     DEFAULT_ARRIVE_MINUTES,
 )
+from src.core.timezones import BOGOTA
 from src.exports.service import SECOND_APPROVER_SETTING
 from src.identity.models import Consent, ConsentPurpose
 from src.onboarding import repository as onboarding
 from src.registry import repository as registry
 from src.registry.models import Clinic, Doctor, Location, Patient
-from src.scheduling.models import ACTIVE_STATUSES, Appointment, AppointmentType, AvailabilityRule
+from src.scheduling.models import (
+    ACTIVE_STATUSES,
+    Appointment,
+    AppointmentType,
+    AvailabilityException,
+    AvailabilityRule,
+    ExceptionKind,
+)
 from src.workers.no_response import SMS_SETTING
 
 router = APIRouter(dependencies=[Depends(require_admin)])
@@ -332,4 +341,94 @@ async def setup_status(session: SessionDep, admin: AdminDep) -> SetupOut:
             )
             for run in imports
         ],
+    )
+
+
+class ExceptionIn(BaseModel):
+    """A dated change to a doctor's weekly hours: a day off, or hours added on one date."""
+
+    on_date: date
+    kind: ExceptionKind
+    #: Both or neither. Neither, on a day off, is the whole day.
+    start_time: dt_time | None = None
+    end_time: dt_time | None = None
+
+
+class ExceptionCreatedOut(BaseModel):
+    id: uuid.UUID
+    #: Appointments of that doctor on that date that a day off now leaves outside the hours;
+    #: they appear in the doctor's month as what no longer fits, for staff to move.
+    appointments_on_that_day: int
+
+
+EXCEPTION_TIMES: Final = (
+    "Indique la hora de inicio y la de fin, y que el fin sea después del inicio. Para un día "
+    "libre completo, deje las dos horas vacías."
+)
+
+
+@router.post(
+    "/doctors/{doctor_id}/exceptions",
+    response_model=ExceptionCreatedOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add a day off or extra hours to a doctor's schedule",
+)
+async def add_exception(
+    session: SessionDep, admin: AdminDep, doctor_id: uuid.UUID, body: ExceptionIn
+) -> ExceptionCreatedOut:
+    """The client's point 20: an "Add exception" button on the doctor's page.
+
+    The slot search reads exceptions every time, so a day off takes effect at once. It never
+    moves an appointment already booked: those are counted back, and the doctor's month shows
+    them as what no longer fits, for a person to move.
+    """
+    doctor = await session.scalar(
+        select(Doctor).where(Doctor.clinic_id == admin.clinic_id, Doctor.id == doctor_id)
+    )
+    if doctor is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Ese médico no existe en esta clínica.")
+    paired = (body.start_time is None) == (body.end_time is None)
+    ordered = body.start_time is None or (
+        body.end_time is not None and body.end_time > body.start_time
+    )
+    needs_times = body.kind is ExceptionKind.EXTRA_HOURS and body.start_time is None
+    if not paired or not ordered or needs_times:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, EXCEPTION_TIMES)
+
+    exception = AvailabilityException(
+        clinic_id=admin.clinic_id,
+        doctor_id=doctor_id,
+        on_date=body.on_date,
+        kind=body.kind,
+        start_time=body.start_time,
+        end_time=body.end_time,
+    )
+    session.add(exception)
+    await session.flush()
+    day_start = datetime.combine(body.on_date, dt_time(0), tzinfo=BOGOTA)
+    on_that_day = await session.scalar(
+        select(func.count())
+        .select_from(Appointment)
+        .where(
+            Appointment.clinic_id == admin.clinic_id,
+            Appointment.doctor_id == doctor_id,
+            Appointment.status.in_(ACTIVE_STATUSES),
+            func.lower(Appointment.during) >= day_start,
+            func.lower(Appointment.during) < day_start + timedelta(days=1),
+        )
+    )
+    await record_access(
+        session,
+        AccessAction.CREATE,
+        Access(
+            resource="availability_exceptions",
+            resource_id=str(exception.id),
+            detail={"doctor_id": str(doctor_id), "kind": body.kind.value},
+        ),
+    )
+    return ExceptionCreatedOut(
+        id=exception.id,
+        appointments_on_that_day=(on_that_day or 0)
+        if body.kind is ExceptionKind.UNAVAILABLE
+        else 0,
     )

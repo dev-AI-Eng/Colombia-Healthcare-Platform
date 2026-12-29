@@ -253,3 +253,62 @@ async def test_only_an_administrator_reads_or_changes_them(
     assert client.get("/review/settings").status_code == 403
     assert client.get("/review/onboarding-status").status_code == 403
     assert client.put("/review/settings", json=_wanted(graph)).status_code == 403
+
+
+# ------------------------------------------- a dated change to a doctor's hours (point 20)
+
+
+async def test_a_day_off_takes_the_doctors_times_away_and_counts_what_was_booked(
+    clinic: tuple[TestClient, Graph], session: AsyncSession
+) -> None:
+    from src.scheduling.models import AvailabilityException
+
+    client, graph = clinic
+    answer = client.post(
+        f"/review/doctors/{graph.doctor_id}/exceptions",
+        json={"on_date": "2027-02-10", "kind": "unavailable"},
+    )
+    assert answer.status_code == 201, answer.text
+    assert answer.json()["appointments_on_that_day"] == 0
+    await commit(session, graph)
+    stored = await session.get_one(AvailabilityException, answer.json()["id"])
+    assert (stored.on_date, stored.start_time) == (date(2027, 2, 10), None)
+    entry = await session.scalar(
+        select(AccessLogEntry).where(AccessLogEntry.resource == "availability_exceptions")
+    )
+    assert entry is not None and entry.resource_id == answer.json()["id"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"on_date": "2027-02-10", "kind": "extra_hours"},  # extra hours need their hours
+        {"on_date": "2027-02-10", "kind": "unavailable", "start_time": "09:00"},  # one of two
+        {
+            "on_date": "2027-02-10",
+            "kind": "extra_hours",
+            "start_time": "12:00",
+            "end_time": "09:00",
+        },
+    ],
+)
+def test_an_exception_that_cannot_be_kept_is_refused_in_spanish(
+    clinic: tuple[TestClient, Graph], body: dict[str, Any]
+) -> None:
+    client, graph = clinic
+    answer = client.post(f"/review/doctors/{graph.doctor_id}/exceptions", json=body)
+    assert answer.status_code == 422
+    assert "hora de inicio" in answer.text
+
+
+async def test_another_clinics_doctor_gets_no_exception(
+    clinic: tuple[TestClient, Graph], session: AsyncSession
+) -> None:
+    client, _ = clinic
+    other = await create_graph(session, name="Clínica Vecina")
+    await session.commit()
+    answer = client.post(
+        f"/review/doctors/{other.doctor_id}/exceptions",
+        json={"on_date": "2027-02-10", "kind": "unavailable"},
+    )
+    assert answer.status_code == 404
