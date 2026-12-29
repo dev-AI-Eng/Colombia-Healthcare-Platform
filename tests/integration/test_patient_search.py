@@ -247,3 +247,70 @@ def test_a_patient_with_no_eps_or_secondary_contact_returns_nulls(scoped) -> Non
     assert row["eps"] is None
     assert row["secondary_contact_name"] is None
     assert row["secondary_contact_phone_masked"] is None
+
+
+# ------------------------------------------- one box that suggests while typing (point 13)
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "ana",  # part of the name
+        "gomez ana",  # words in any order, without the accent
+        "2233",  # the end of the phone, no +57
+        "300111",  # the start of the mobile, as people say it
+        "30405",  # part of the cédula
+        "ana 2233",  # a word of the name and part of the phone
+    ],
+)
+def test_one_box_finds_a_patient_by_part_of_any_identifier(scoped, typed: str) -> None:  # type: ignore[no-untyped-def]
+    client, graph = scoped
+    assert str(graph.patient_id) in _ids(client.get("/review/patients", params={"q": typed}))
+
+
+def test_the_box_needs_every_word_to_match(scoped) -> None:  # type: ignore[no-untyped-def]
+    client, graph = scoped
+    assert str(graph.patient_id) not in _ids(
+        client.get("/review/patients", params={"q": "ana 9999"})
+    )
+
+
+async def test_the_box_finds_a_passport_by_its_letters(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    client, graph = scoped
+    patient = await session.get(Patient, graph.patient_id)
+    assert patient is not None
+    patient.document_type = DocumentType.PA
+    patient.document_number = PASSPORT
+    patient.document_number_bidx = blind_index(PASSPORT)
+    await session.commit()
+
+    assert str(graph.patient_id) in _ids(client.get("/review/patients", params={"q": "ab123"}))
+
+
+async def test_the_box_never_reaches_another_clinic_or_a_deleted_patient(
+    scoped,  # type: ignore[no-untyped-def]
+    session: AsyncSession,
+) -> None:
+    import datetime as dt
+
+    client, graph = scoped
+    neighbour: Graph = await create_graph(session, name="Clínica Vecina")
+    await session.commit()
+    assert str(neighbour.patient_id) not in _ids(
+        client.get("/review/patients", params={"q": "2233"})
+    )
+
+    await apply_clinic_scope(session, ClinicScope(clinic_id=graph.clinic_id))
+    patient = await session.get(Patient, graph.patient_id)
+    assert patient is not None
+    patient.deleted_at = dt.datetime.now(tz=dt.UTC)
+    await session.commit()
+    assert str(graph.patient_id) not in _ids(client.get("/review/patients", params={"q": "2233"}))
+
+
+def test_one_letter_is_not_a_search(scoped) -> None:  # type: ignore[no-untyped-def]
+    client, _ = scoped
+    assert client.get("/review/patients", params={"q": "a"}).status_code == 422

@@ -123,6 +123,13 @@ async def list_patients(
             )
         ),
     ] = None,
+    q: Annotated[
+        str | None,
+        Query(
+            description="Part of the name, the document or the phone, as staff type it: the "
+            "search box that suggests while typing. No need for the whole number or the +57."
+        ),
+    ] = None,
 ) -> Page[PatientOut]:
     """Active patients of the clinic, oldest first; by name, the first 20 in name order.
 
@@ -144,6 +151,7 @@ async def list_patients(
         name=_searchable_name(name),
         phone_e164=None if phone is None or not phone.strip() else canonical_phone(phone),
         document_number=_searchable_document(document_number),
+        query=_searchable_name(q),
     )
     today = _today()
     return to_page(result, [PatientOut.build(p, today=today) for p in result.items])

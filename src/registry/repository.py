@@ -103,11 +103,13 @@ async def list_patients(
     name: str | None = None,
     phone_e164: str | None = None,
     document_number: str | None = None,
+    query: str | None = None,
 ) -> PageResult[Patient]:
     """Active patients of the clinic, oldest first; by name, the first matches in name order.
 
     `phone_e164` and `document_number` are exact matches through the blind indexes. `name` is
-    a part of the name (`_named`), and `page` does not apply to it.
+    a part of the name (`_named`), and `query` a part of the name, the document or the phone
+    (`_matching`, the search box that suggests while staff type); `page` applies to neither.
 
     A search is recorded even when it finds nobody, because whether somebody is a patient here
     is itself something a search tells. What was typed is not recorded.
@@ -118,9 +120,13 @@ async def list_patients(
     if document_number:
         statement = statement.where(Patient.document_number_bidx == blind_index(document_number))
 
-    if name:
+    if name or query:
         page = PageRequest(limit=NAME_MATCHES_SHOWN)
-        matches = await _named(session, statement, name)
+        matches = (
+            await _named(session, statement, name)
+            if name
+            else await _matching(session, statement, query or "")
+        )
         total = len(matches)
         shown = await patients_by_id(
             session, clinic_id=clinic_id, patient_ids=matches[: page.limit]
@@ -133,7 +139,12 @@ async def list_patients(
         patients = [row[0] for row in rows]
 
     accesses = [_access(patient) for patient in patients]
-    typed = {"name": name, "phone": phone_e164, "document_number": document_number}
+    typed = {
+        "name": name,
+        "phone": phone_e164,
+        "document_number": document_number,
+        "query": query,
+    }
     if search := ", ".join(field for field, value in typed.items() if value):
         accesses.insert(0, Access(resource="patients", detail={"search": search, "matches": total}))
     await record_accesses(session, AccessAction.READ, accesses)
@@ -164,6 +175,42 @@ async def _named(
     for patient_id, given, family in names.tuples():
         full_name = _plain(f"{given} {family}")
         if all(word in full_name for word in words):
+            matches.append((full_name, patient_id))
+    return [patient_id for _, patient_id in sorted(matches)]
+
+
+async def _matching(
+    session: AsyncSession, statement: Select[tuple[Patient]], query: str
+) -> list[uuid.UUID]:
+    """The patients whose name, document or phone holds every word of `query`, in name order.
+
+    The client's point 13: one box, suggestions while typing, and no need for the whole number
+    or the "+57". A word of digits matches anywhere in the document or the phone ("2233" finds
+    +57 300 111 2233); any other word matches the name or the document ("ab12" finds a
+    passport). Same cost and the same reason as `_named`: an encrypted value has nothing to
+    search by, so the clinic's values are opened in memory and nothing of them is kept.
+    """
+    rows = await session.execute(
+        statement.with_only_columns(
+            Patient.id,
+            Patient.given_names,
+            Patient.family_names,
+            Patient.document_number,
+            Patient.phone_e164,
+        )
+    )
+    words = re.findall(r"\w+", _plain(query))
+    matches = []
+    for patient_id, given, family, document, phone in rows.tuples():
+        full_name = _plain(f"{given} {family}")
+        document_text = _plain(document or "")
+        phone_digits = re.sub(r"\D", "", phone or "")
+        if all(
+            (word in document_text or word in phone_digits)
+            if word.isdigit()
+            else (word in full_name or word in document_text)
+            for word in words
+        ):
             matches.append((full_name, patient_id))
     return [patient_id for _, patient_id in sorted(matches)]
 
