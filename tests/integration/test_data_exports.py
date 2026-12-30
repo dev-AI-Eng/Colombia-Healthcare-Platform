@@ -228,7 +228,10 @@ async def _a_varied_clinic(session: AsyncSession, graph: Graph) -> None:
         )
 
     today = dt.datetime.now(BOGOTA).date()
-    turns_18 = today.replace(year=today.year - 18, day=min(today.day, 28))
+    # Today, 18 years ago (28 February for a 29th). Clamping every day to the 28th made the
+    # "child" already 18 whenever the suite ran on the 29th to the 31st of a month.
+    leap_day = (today.month, today.day) == (2, 29)
+    turns_18 = today.replace(year=today.year - 18, day=28 if leap_day else today.day)
     child = patient(
         "Zoe",
         "1122334455",

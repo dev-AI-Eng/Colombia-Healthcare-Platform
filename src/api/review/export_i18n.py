@@ -174,6 +174,8 @@ _EN: Final[dict[str, str]] = {
     "Autorizaciones": "Authorizations",
     "Conversación": "Conversation",
     "Exportación de datos completos": "Full-data export",
+    "Excepciones del horario de un médico": "Exceptions to a doctor's hours",
+    "Mensaje enviado por el personal": "Message sent by staff",
     "Documentos escaneados": "Scanned documents",
     "Casos pendientes": "Pending cases",
     "Archivo importado": "Imported file",

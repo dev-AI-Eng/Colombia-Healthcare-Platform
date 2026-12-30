@@ -142,7 +142,10 @@ async def test_measure_the_name_export_shapes(scoped: TestClient) -> None:
 #: Asserted rather than printed: these are the numbers the client is given, so a
 #: change in any of them is either a regression or a figure to correct.
 EXPECTED = {
-    "1_clean_ips.xlsx": {"sheets": 3, "rows": 20, "review": 4, "invalid": 0},
+    # 5, not 4: Citas row 6 belongs to Pacientes row 6, which is held for review, so the
+    # appointment waits with it. It used to count as ready and then name a patient the import
+    # never wrote.
+    "1_clean_ips.xlsx": {"sheets": 3, "rows": 20, "review": 5, "invalid": 0},
     # 2 in review, not 3: the last row stops after the name, so its optional
     # columns are absent rather than wrong. An empty optional cell no longer
     # holds a patient back -- there is nothing for a reviewer to decide about a
