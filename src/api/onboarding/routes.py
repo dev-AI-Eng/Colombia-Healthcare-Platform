@@ -1350,9 +1350,13 @@ def _commit_summary(imported: dict[str, int], *, not_imported: int, updated: int
         text = "No se importó nada: todas las filas están por revisar o se excluyeron."
     else:
         listed = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} y {parts[-1]}"
-        text = f"Se importaron {listed}."
-    rows = "fila" if not_imported == 1 else "filas"
-    text += f" {not_imported} {rows} con errores no se importaron."
+        # One thing of one kind takes a singular verb: "Se importó 1 paciente".
+        verb = "importó" if len(parts) == 1 and parts[0].startswith("1 ") else "importaron"
+        text = f"Se {verb} {listed}."
+    if not_imported == 1:
+        text += " 1 fila con errores no se importó."
+    else:
+        text += f" {not_imported} filas con errores no se importaron."
     if updated:
         text += (
             f" {updated} registro(s) ya existían y se reemplazaron con los datos del archivo; "
