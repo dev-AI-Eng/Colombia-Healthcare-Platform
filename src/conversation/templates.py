@@ -159,7 +159,7 @@ EMAIL_REMINDER: Final = (
 #: health: only who is writing and a number to call. Sent only where the patient's
 #: authorization covers it.
 EMERGENCY_CONTACT_NOTICE: Final = (
-    "Le escribimos de {clinic}. Por favor comuníquese con la clínica al {clinic_phone}."
+    "Le escribimos de {clinic}. Por favor comuníquese con la clínica al {clinic_phone}. Gracias."
 )
 
 #: ADR-23's exhaustion path. Carries no appointment facts at all, so it passes
